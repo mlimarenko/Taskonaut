@@ -1,7 +1,7 @@
 """Launch inputs belong to one chat instance; each admitted turn reads its own snapshot."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from cryptography.fernet import InvalidToken
@@ -38,7 +38,7 @@ class ChatInstance:
     connection_ids: tuple[str, ...]
     mission_id: str | None = None
 
-    def check_request(self, body: "NewMessage") -> None:
+    def check_request(self, body: NewMessage) -> None:
         if (body.graph is not None and body.graph != self.graph
                 or body.selection is not None and body.selection != self.selection
                 or body.parameters is not None
@@ -53,7 +53,7 @@ def _read(security: Security, event: Event) -> LaunchInputs:
         raise HTTPException(409, "The recorded process inputs cannot be read.") from None
 
 
-async def chat_instance(database: "Database", db: AsyncSession, session_id: str) -> ChatInstance | None:
+async def chat_instance(database: Database, db: AsyncSession, session_id: str) -> ChatInstance | None:
     row = await db.scalar(select(Event).where(Event.identity == f"process-instance:{session_id}"))
     if row is None:
         member = await database.swarms.member(db, session_id)
@@ -72,8 +72,21 @@ async def chat_instance(database: "Database", db: AsyncSession, session_id: str)
     )
 
 
+async def review_instance(
+    database: Database, db: AsyncSession, instance: ChatInstance | None, body: NewMessage,
+) -> ChatInstance:
+    """Use the explicitly selected default for this root without repinning the chat."""
+    if (instance is None or instance.mission_id or instance.inputs.youtrack_issue is not None
+            or body.graph is None or body.graph.id != instance.graph.id
+            or body.graph.revision < instance.graph.revision or body.selection is not None
+            or instance.selection is not None or body.parameters is not None or body.youtrack_issue is not None
+            or body.graph != await database.graphs.selected(db)):
+        raise HTTPException(409, "Select the current default revision of the original process for review.")
+    return replace(instance, graph=body.graph)
+
+
 def record_inputs(
-    database: "Database", db: AsyncSession, turn: Turn, inputs: LaunchInputs, *, start_instance: bool,
+    database: Database, db: AsyncSession, turn: Turn, inputs: LaunchInputs, *, start_instance: bool,
 ) -> None:
     identity = f"process-instance:{turn.session_id}" if start_instance else f"process-inputs:{turn.id}"
     db.add(Event(
@@ -82,7 +95,7 @@ def record_inputs(
     ))
 
 
-async def admitted_parameters(database: "Database", db: AsyncSession, run_id: str) -> LaunchParameters:
+async def admitted_parameters(database: Database, db: AsyncSession, run_id: str) -> LaunchParameters:
     event = (await db.scalars(select(Event).where(Event.turn_id == run_id, Event.kind == _KIND))).one_or_none()
     if event is not None:
         return _read(database.security, event).parameters
@@ -92,6 +105,6 @@ async def admitted_parameters(database: "Database", db: AsyncSession, run_id: st
     return {}
 
 
-async def questions_allowed(database: "Database", db: AsyncSession, run_id: str) -> bool:
+async def questions_allowed(database: Database, db: AsyncSession, run_id: str) -> bool:
     """A pinned false disables ordinary questions, not approval gates."""
     return (await admitted_parameters(database, db, run_id)).get(INTERACTIVE_PARAMETER) is not False

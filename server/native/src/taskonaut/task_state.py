@@ -7,8 +7,6 @@ delivery records are never consulted, and reading uses the same audience and
 ACL checks as ``GET /api/sessions/{id}``.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 from sqlalchemy import select

@@ -70,6 +70,3 @@ class SessionPrivacy:
             run_id = rows[0]['run_id'] if rows else None
         if run_id:
             self.require_request(request, run_id)
-
-
-from .schema_initializers import initialize_session_privacy as initialize_schema

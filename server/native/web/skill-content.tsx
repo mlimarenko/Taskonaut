@@ -1,6 +1,6 @@
 import React from "react"
 import { FileText } from "lucide-react"
-import { transcriptSkills, type SkillReference } from "./skill-mentions"
+import { skillMentions, type SkillReference } from "./skill-mentions"
 import { t, useI18n } from "./i18n"
 import "./skill-composer.css"
 
@@ -25,7 +25,7 @@ export function SkillMention({ skill }: { skill: SkillReference }) {
 export function SkillMessage({ content }: { content: string }) {
   const parts: React.ReactNode[] = []
   let offset = 0
-  for (const skill of transcriptSkills(content)) {
+  for (const skill of skillMentions(content)) {
     parts.push(content.slice(offset, skill.start), <SkillMention key={skill.start} skill={skill} />)
     offset = skill.end
   }

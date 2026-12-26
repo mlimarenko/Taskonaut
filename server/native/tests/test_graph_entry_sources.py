@@ -131,6 +131,205 @@ def cron_entry(**overrides):
 
 
 class EntryContractTests(unittest.TestCase):
+    def test_github_check_run_example_obeys_shared_event_filters(self):
+        trigger = EventTrigger(
+            provider="github", event="check_run.completed", repository="example/project", repository_id=1,
+            action="completed", branch="release", status="completed", conclusion="failure",
+            sender_type="bot", text_contains="failed", text_starts_with="Build FAILED",
+        )
+        payload = example(trigger)
+        self.assertEqual(payload, {
+            "action": "completed", "repository": {"id": 1, "full_name": "example/project"},
+            "sender": {"type": "Bot"}, "check_run": {
+                "id": 123, "name": "Tests", "status": "completed", "conclusion": "failure",
+                "check_suite": {"head_branch": "release"}, "output": {"summary": "Build FAILED"},
+            },
+        })
+        context = normalize(trigger, payload, event_header="check_run")
+        self.assertIsNotNone(context)
+        expected = {
+            "provider": "github", "event": "check_run.completed", "action": "completed", "item": "1:123",
+            "title": "Tests", "body": "Build FAILED", "url": "", "status": "completed",
+            "conclusion": "failure", "branch": "release", "repository_id": 1,
+            "repository": "example/project", "sha": "",
+        }
+        self.assertEqual({k: context[k] for k in expected}, expected)
+        self.assertEqual(context["state"], "completed")
+        self.assertEqual(context["labels"], [])
+        for name, value in {
+            "event": "check_run.requested", "action": "requested", "branch": "main", "status": "queued",
+            "conclusion": "success", "sender_type": "human", "text_contains": "passed", "text_starts_with": "Tests",
+        }.items():
+            with self.subTest(filter=name):
+                other = EventTrigger.model_validate(trigger.model_dump() | {name: value})
+                self.assertIsNone(normalize(other, payload, event_header="check_run"))
+        self.assertIsNone(normalize(
+            trigger, payload | {"repository": payload["repository"] | {"id": True}}, event_header="check_run",
+        ))
+
+    def test_jira_label_must_be_added_not_merely_present(self):
+        trigger = EventTrigger(provider="jira", event="issue.labeled", project="PROJ", label="triage")
+        payload = example(trigger)
+        fields = payload["issue"]["fields"] | {"labels": ["triage", "other"]}
+        payload = payload | {"issue": payload["issue"] | {"fields": fields}}
+        for before, after, expected in (
+            ("other", "other triage", "issue.labeled"),
+            ("triage", "triage other", None),
+            ("triage other", "triage other", None),
+            ("triage other retired", "triage other", None),
+        ):
+            with self.subTest(before=before, after=after):
+                change = {"field": "labels", "fromString": before, "toString": after}
+                context = normalize(trigger, payload | {"changelog": {"items": [change]}})
+                if expected is None:
+                    self.assertIsNone(context)
+                else:
+                    assert context is not None
+                    self.assertEqual((context["event"], context["item"]), (expected, "PROJ-123"))
+
+    def test_jira_update_classifies_only_matching_transitions(self):
+        for event, changes, rejected in (
+            ("issue.status_changed", {"field": "status", "fromString": "Todo", "toString": "In Progress"},
+             {"fromString": "In Progress"}),
+            ("issue.assigned", {"field": "assignee", "fromString": "Former user", "toString": "Example user",
+                                "to": "user-id"}, {"to": None}),
+        ):
+            with self.subTest(event=event):
+                trigger = EventTrigger(provider="jira", event=event, project="PROJ")
+                payload = example(trigger)
+                unrelated = {"field": "labels", "fromString": "", "toString": "triage"}
+                context = normalize(trigger, payload | {"changelog": {"items": [unrelated, changes]}})
+                assert context is not None
+                self.assertEqual((context["event"], context["status"]), (event, "In Progress"))
+                for change in (unrelated, changes | rejected):
+                    self.assertIsNone(normalize(trigger, payload | {"changelog": {"items": [change]}}))
+                self.assertIsNone(normalize(trigger, payload | {"webhookEvent": "comment_updated"}))
+
+    def test_jira_comment_hooks_keep_comment_body_and_event(self):
+        for event in ("comment.created", "comment.updated"):
+            with self.subTest(event=event):
+                trigger = EventTrigger(provider="jira", event=event, text_starts_with="Please review")
+                payload = example(trigger)
+                context = normalize(trigger, payload)
+                assert context is not None
+                self.assertEqual((context["event"], context["body"]), (event, "Please review"))
+                self.assertIsNone(normalize(trigger, payload | {"webhookEvent": "jira:issue_updated"}))
+
+    def test_linear_issue_creation_requires_create_action(self):
+        trigger = EventTrigger(provider="linear", event="issue.created", team_id=SUPPORT)
+        payload = example(trigger)
+        context = normalize(trigger, payload)
+        assert context is not None
+        self.assertEqual((context["event"], context["item"]), ("issue.created", "TEAM-123"))
+        self.assertIsNone(normalize(trigger, payload | {"action": "update"}))
+        self.assertIsNone(normalize(trigger, payload | {"data": payload["data"] | {"teamId": OTHER}}))
+
+    def test_linear_label_requires_previous_labels_and_a_new_matching_label(self):
+        trigger = EventTrigger(provider="linear", event="issue.labeled", team_id=SUPPORT, label_id=OTHER)
+        payload = example(trigger)
+        foreign_label = "a02bda96-2b11-4af0-94ab-f789fa2994ab"
+        payload["data"]["labelIds"] = [OTHER, foreign_label]
+        for previous, expected in (
+            ({"labelIds": [foreign_label]}, "issue.labeled"),
+            ({"labelIds": [OTHER]}, None),
+            ({"labelIds": [OTHER, foreign_label]}, None),
+            ({}, None),
+        ):
+            with self.subTest(previous=previous):
+                context = normalize(trigger, payload | {"updatedFrom": previous})
+                if expected is None:
+                    self.assertIsNone(context)
+                else:
+                    assert context is not None
+                    self.assertEqual(context["event"], expected)
+
+    def test_linear_update_requires_requested_field_to_change(self):
+        for event, field in (
+            ("issue.assigned", "assigneeId"), ("issue.status_changed", "stateId"),
+            ("issue.priority_changed", "priority"), ("issue.moved", "teamId"),
+        ):
+            with self.subTest(event=event):
+                trigger = EventTrigger(provider="linear", event=event, team_id=SUPPORT)
+                payload = example(trigger)
+                context = normalize(trigger, payload)
+                assert context is not None
+                self.assertEqual((context["event"], context["status"]), (event, "state-new"))
+                self.assertIsNone(normalize(trigger, payload | {"updatedFrom": {}}))
+                self.assertIsNone(normalize(trigger, payload | {"updatedFrom": {field: payload["data"][field]}}))
+                if field == "assigneeId":
+                    for assignee in (None, ""):
+                        unassigned = payload["data"] | {field: assignee}
+                        self.assertIsNone(normalize(trigger, payload | {
+                            "data": unassigned, "updatedFrom": {field: payload["data"][field]},
+                        }))
+
+    def test_slack_thread_reply_requires_opt_in_and_matching_text(self):
+        for include_replies in (False, True):
+            with self.subTest(include_replies=include_replies):
+                trigger = EventTrigger(
+                    provider="slack", event="message.posted", channel_id="C12345678",
+                    text_contains="investigate", include_thread_replies=include_replies,
+                )
+                payload = example(trigger)
+                message = payload["event"]
+                self.assertIsNotNone(normalize(trigger, payload))
+                reply = message | {"thread_ts": "1234567889.123456"}
+                context = normalize(trigger, {"event": reply})
+                if include_replies:
+                    assert context is not None
+                    self.assertEqual((context["event"], context["message_ts"], context["body"]),
+                                     ("message.posted", message["ts"], message["text"]))
+                else:
+                    self.assertIsNone(context)
+                self.assertIsNone(normalize(trigger, {"event": reply | {"text": "Unrelated"}}))
+
+    def test_slack_reaction_matches_emoji_and_message_not_text(self):
+        trigger = EventTrigger(provider="slack", event="reaction.added", channel_id="C12345678", reaction="eyes")
+        payload = example(trigger)
+        reaction = payload["event"]
+        context = normalize(trigger, payload)
+        assert context is not None
+        self.assertEqual((context["event"], context["item"], context["body"]), (
+            "reaction.added", "C12345678:1234567890.123456", "Reaction :eyes: added to this Slack message.",
+        ))
+        self.assertIsNone(normalize(trigger, {"event": reaction | {"reaction": "wave"}}))
+        self.assertIsNone(normalize(trigger, {"event": reaction | {"item": reaction["item"] | {"type": "file"}}}))
+        message_trigger = EventTrigger(provider="slack", event="message.posted", channel_id=trigger.channel_id)
+        self.assertIsNone(normalize(trigger, example(message_trigger)))
+        for field in ("text_contains", "text_starts_with"):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValidationError, "Reaction events support channel and emoji filters"):
+                    EventTrigger.model_validate(trigger.model_dump() | {field: "Reaction"})
+                # Even if model validation is bypassed, the synthetic body is not message text.
+                self.assertIsNone(normalize(trigger.model_copy(update={field: "Reaction"}), payload))
+
+    def test_pylon_tag_added_supports_optional_label_filter(self):
+        trigger = EventTrigger(provider="pylon", event="issue.tag_added", label="triage")
+        unfiltered = EventTrigger(provider="pylon", event="issue.tag_added")
+        payload = example(trigger)
+        context = normalize(trigger, payload)
+        assert context is not None
+        self.assertEqual((context["event"], context["item"], context["status"]),
+                         ("issue.tag_added", "issue-123", "open"))
+        issue = payload["data"] | {"tags": [{"name": "other"}]}
+        aliased = {"event_type": "issue_tag_added", "data": {"issue": issue}}
+        aliased_context = normalize(unfiltered, aliased)
+        assert aliased_context is not None
+        self.assertEqual(aliased_context["labels"], ["other"])
+        self.assertEqual(
+            {k: v for k, v in aliased_context.items() if k != "labels"},
+            {k: v for k, v in context.items() if k != "labels"},
+        )
+        self.assertIsNone(normalize(trigger, aliased))
+        tagged_context = normalize(trigger, aliased | {"tag": "triage"})
+        assert tagged_context is not None
+        self.assertEqual(tagged_context["labels"], ["other"])
+        self.assertEqual(
+            {k: v for k, v in tagged_context.items() if k != "labels"},
+            {k: v for k, v in context.items() if k != "labels"},
+        )
+        self.assertIsNone(normalize(unfiltered, aliased | {"event_type": "issue_created"}))
+
     def test_generic_mapping_projects_a_different_payload_shape_without_code_changes(self):
         source = EventTrigger.model_validate({
             "provider": "webhook", "event": "ready",

@@ -1,4 +1,5 @@
 import type { GraphConfigurationInput, GraphConfigurationOutput, GraphPinnedRevision, GraphPublication, GraphReference, ModelDescriptor, ModelSelectionInput } from "./generated/api"
+import { supportsStep } from "./model-selection"
 
 export function visibleGraphReference(instance: boolean, selected: GraphReference | null | undefined,
   chosen: GraphReference | null | undefined, initial: GraphReference | null | undefined): GraphReference | null {
@@ -47,8 +48,7 @@ function selectEntry(view: GraphEntryView | null, models: readonly ModelDescript
   const supportedEntry = entry?.kind === "agent" || entry?.kind === "deterministic"
     || entry?.kind === "condition" || entry?.kind === "workspace" || entry?.kind === "wait" || entry?.kind === "decision"
   // Keep the two agent blockers apart so the request notice can name the real one.
-  const modelAvailable = entry?.kind === "agent" ? Boolean(descriptor && descriptor.protocol !== "decisions")
-    : entry?.kind === "decision" ? Boolean(descriptor?.protocol === "decisions" && descriptor.decision_bound_configured)
+  const modelAvailable = entry?.kind === "agent" || entry?.kind === "decision" ? Boolean(descriptor && supportsStep(descriptor, entry.kind))
     : true
   // A browser draft has no server-retained pin, so the backend admits its
   // explicit model only while that route is offered for new selections. The
@@ -161,7 +161,9 @@ export type GraphChoice = {
  * of a graph the catalog hides, without adding a discovery row. The valid
  * default leads; an older pin of the same graph stays a distinct row. A missing
  * explicit reference is added as an unavailable row and is never replaced by
- * another revision or dropped in favour of the default.
+ * another revision or dropped in favour of the default. Callers authoring a
+ * mutable target can pass `offerLatestRevisions` to also offer the newest
+ * published revision of a pinned or default graph beside the exact saved row.
  */
 export function graphChoices(
   publications: readonly GraphPublication[],
@@ -170,6 +172,7 @@ export function graphChoices(
   workspaceDefault: GraphReference | null,
   retainedGraphs: readonly GraphReference[] = [],
   pins: readonly GraphPinnedRevision[] = [],
+  offerLatestRevisions = false,
 ): GraphChoice[] {
   const groups = new Map<string, { latest: number; newest: GraphPublication | null }>()
   for (const publication of publications) {
@@ -228,19 +231,22 @@ export function graphChoices(
   }
   for (const reference of retainedGraphs) add(reference, isDefault(reference), true)
   add(pinned, Boolean(pinned && isDefault(pinned)), true)
-  const explicitIds = new Set(choices.map(choice => choice.graph.id))
-  // A missing default is not replaced either: its graph id is not offered another revision.
-  if (workspaceDefault) explicitIds.add(workspaceDefault.id)
+  const explicitIds = offerLatestRevisions ? new Set<string>() : new Set(choices.map(choice => choice.graph.id))
+  // A missing default is not replaced either: its graph id is not offered another revision
+  // unless the caller is authoring a mutable target instead of viewing an immutable pin.
+  if (!offerLatestRevisions && workspaceDefault) explicitIds.add(workspaceDefault.id)
   for (const id of [...groups.keys()].sort()) {
     if (explicitIds.has(id)) continue
     add(groups.get(id)!.newest?.graph ?? null)
   }
   // The exact default (even an unavailable one) leads; every other exact row
-  // keeps graph-ID order, with the stored pin before the transient selection.
+  // keeps graph-ID order, with the stored pin before the transient selection
+  // (or newest revision first when authoring a mutable target).
   return [
     ...choices.filter(choice => choice.workspaceDefault),
     ...choices.filter(choice => !choice.workspaceDefault)
-      .sort((left, right) => left.graph.id.localeCompare(right.graph.id)),
+      .sort((left, right) => left.graph.id.localeCompare(right.graph.id)
+        || (offerLatestRevisions ? right.graph.revision - left.graph.revision : 0)),
   ]
 }
 

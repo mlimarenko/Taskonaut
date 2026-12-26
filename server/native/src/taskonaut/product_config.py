@@ -5,8 +5,6 @@ Validation is not deployment readiness: role ownership and provisioned schemas
 must still be checked by the deployment entrypoint.
 """
 
-from __future__ import annotations
-
 import ipaddress
 import os
 import re

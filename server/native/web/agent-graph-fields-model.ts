@@ -25,7 +25,7 @@ export function newExclusiveSources(binding: GraphNode["inputs"][string], nodes:
 }
 // A gate and a Decisions step are authored in the portable JSON document; the
 // editor reads their contract but never invents a second creation form.
-type SupportedKind = Exclude<GraphNode["kind"], "subworkflow" | "decision" | "evidence_gate">
+type SupportedKind = Exclude<GraphNode["kind"], "subworkflow" | "evidence_gate">
 
 const maxSubworkflowAttempts = 8
 const deliveryOperations = new Set(["gitlab_project", "gitlab_repository_branch", "gitlab_repository_tree", "gitlab_repository_commits", "gitlab_repository_file", "gitlab_create_commit", "gitlab_create_merge_request"])
@@ -154,7 +154,7 @@ export function compoundLiteralError(value: unknown): "invalid" | "precision" | 
   return null
 }
 
-export const supportedGraphNodeKinds: readonly SupportedKind[] = ["agent", "deterministic", "workspace", "condition", "wait"]
+export const supportedGraphNodeKinds: readonly SupportedKind[] = ["agent", "decision", "deterministic", "workspace", "condition", "wait"]
 
 /** One declared child terminal mapping, distinct from the opaque map value type. */
 export function declaredTerminalMap(value: unknown): SubworkflowTerminalMapOutput | null {
@@ -200,6 +200,9 @@ export function createGraphNode(kind: SupportedKind, id: string, model: string):
     limits: { visits: 16, inference_requests: 32, deadline_seconds: 900 },
   }
   switch (kind) {
+    case "decision":
+      return { ...base, kind, selection: { model, effort: null }, instructions: "",
+        outcomes: ["yes", "no"], choices: { yes: "", no: "" } }
     case "agent":
       return { ...base, kind, outcomes: ["done"], selection: { model, effort: null }, instructions: "", tools: [], context: null, connector_tools_default: false, connector_reads_only: false }
     case "deterministic":

@@ -51,6 +51,11 @@ export const topologyMetrics: TopologyMetrics = {
 /** Minimum hit area of a diagram caption. */
 export const captionTouchTarget = 44
 
+export function overviewFitScale(width: number, height: number, viewportWidth: number, viewportHeight: number): number {
+  if (!(width > 0) || !(height > 0) || !(viewportWidth > 0) || !(viewportHeight > 0)) return 1
+  return Math.min(1, viewportWidth / width, viewportHeight / height)
+}
+
 // Room below the last card for a caption that names the outcomes ending a run.
 const tailHeight = 60
 

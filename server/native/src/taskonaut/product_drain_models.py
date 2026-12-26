@@ -1,7 +1,5 @@
 """Versioned maintenance intent and safe-boundary receipts, never agent state."""
 
-from __future__ import annotations
-
 import hashlib
 from collections.abc import Mapping
 from typing import Any

@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -21,6 +22,7 @@ from taskonaut.browser_outcomes import BrowserNotDispatched
 from taskonaut.browser_policy import (
     PERMITTED_ACTIONS,
     BrowserWorkspacePolicy,
+    attach,
     for_scope,
     origin_key,
     prepared,
@@ -34,6 +36,7 @@ from taskonaut.security import Security
 from taskonaut.settings import Settings
 
 GUEST = Path(__file__).resolve().parents[1] / "browser_guest.py"
+CHROME = shutil.which("google-chrome") or shutil.which("chromium")
 
 
 def load_guest():
@@ -72,6 +75,20 @@ class PolicyContractTests(unittest.TestCase):
         self.assertEqual(policy.allowed_origins, ("https|app.internal|443", "https|example.com|443"))
         self.assertEqual(set(policy.permitted_actions), set(PERMITTED_ACTIONS))
         self.assertNotIn("https|neighbour.invalid|443", policy.allowed_origins)
+
+    def test_keyboard_sequence_requires_permitted_key_input(self):
+        sealed = self.policy(mutations=False)
+        self.assertNotIn("key", sealed.permitted_actions)
+        with self.assertRaises(BrowserNotDispatched):
+            attach(sealed, {"action": "inspect", "keyboard_sequence": [{"key": "Tab"}]})
+        # A sequence-free inspect still travels with the read-only policy.
+        attached = attach(sealed, {"action": "inspect"})
+        self.assertEqual(attached["action"], "inspect")
+        self.assertIn("policy", attached)
+        # With mutations permitted the sequence is carried unchanged.
+        carried = attach(self.policy(), {"action": "inspect", "keyboard_sequence": [{"key": "Tab"}]})
+        self.assertEqual(carried["keyboard_sequence"], [{"key": "Tab"}])
+        self.assertIn("policy", carried)
 
     def test_unstructured_and_shell_cdp_actions_are_refused(self):
         policy = self.policy()
@@ -183,6 +200,375 @@ class GuestPolicyTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("link.png", remaining)
             self.assertEqual((keep_dir / "old.png").read_bytes(), b"keep")
             self.assertEqual((sibling / "old.png").read_bytes(), b"keep")
+
+
+class GuestObservationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.guest = load_guest()
+
+    async def test_inspect_rejects_malformed_focus_targets_before_page_access(self):
+        malformed = (
+            None, "textbox:Email", [], {}, {"role": "textbox"},
+            {"name": "Email"}, {"role": "textbox", "name": "Email", "extra": True},
+            {"role": 1, "name": "Email"}, {"role": "textbox", "name": 2},
+            {"role": "not-a-role", "name": "Email"},
+            {"role": "textbox", "name": ""}, {"role": "textbox", "name": "   "},
+            {"role": "textbox", "name": "x" * 301},
+        )
+        for target in malformed:
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                await self.guest.perform(
+                    SimpleNamespace(), {"action": "inspect", "focus_target": target},
+                    time.time() + 10, os.environ, None,
+                )
+        self.assertEqual(
+            self.guest.parse_focus_target({"role": "textbox", "name": "Email"}),
+            ("textbox", "Email"),
+        )
+
+    async def test_inspect_rejects_malformed_keyboard_sequences_before_page_access(self):
+        malformed = (
+            None, "Tab", [], [{}], [{"key": "Control+c"}], [{"key": "Tab", "extra": 1}],
+            [{"key": "Tab", "require_in_view": "yes"}],
+            [{"key": "Tab"} for _ in range(17)],
+        )
+        for sequence in malformed:
+            with self.subTest(sequence=sequence), self.assertRaises(ValueError):
+                await self.guest.perform(
+                    SimpleNamespace(), {"action": "inspect", "keyboard_sequence": sequence},
+                    time.time() + 10, os.environ, None,
+                )
+        with self.assertRaises(ValueError):
+            await self.guest.perform(
+                SimpleNamespace(), {"action": "tabs", "keyboard_sequence": [{"key": "Tab"}]},
+                time.time() + 10, os.environ, None,
+            )
+        self.assertEqual(
+            self.guest.parse_aria_node('- button "Quote \\"Me\\"": X'),
+            ("button", 'Quote "Me"'),
+        )
+        self.assertEqual(self.guest.parse_aria_node("- textbox"), ("textbox", ""))
+
+    async def test_guest_refuses_keyboard_sequence_when_the_policy_withholds_key_input(self):
+        withheld = {
+            "expires_at": time.time() + 60,
+            "allowed_origins": ["https|local.test|443"],
+            "permitted_actions": ["inspect", "tabs"],
+        }
+        with self.assertRaises(ValueError):
+            await self.guest.perform(
+                SimpleNamespace(),
+                {"action": "inspect", "keyboard_sequence": [{"key": "Tab"}], "policy": withheld},
+                time.time() + 10, os.environ, None,
+            )
+
+    async def test_keyboard_sequence_refuses_a_foreign_origin_after_a_press(self):
+        class NavigatingPage:
+            def __init__(self):
+                self.url = "https://local.test/start"
+                self.pressed = []
+
+            @property
+            def keyboard(self):
+                return self
+
+            async def press(self, key):
+                self.pressed.append(key)
+                self.url = "https://neighbour.invalid/after"
+
+        page = NavigatingPage()
+        policy = {
+            "expires_at": time.time() + 60,
+            "allowed_origins": ["https|local.test|443"],
+            "permitted_actions": ["inspect", "key"],
+        }
+        with self.assertRaises(ValueError):
+            await self.guest.observe_keyboard_sequence(
+                page, [{"key": "Enter", "require_in_view": False}], policy=policy,
+            )
+        self.assertEqual(page.pressed, ["Enter"])
+
+    async def test_inspect_reports_the_final_url_after_a_navigating_press(self):
+        class BodyLocator:
+            async def aria_snapshot(self, timeout=None):
+                assert timeout == 5000
+                return "- textbox"
+
+        class FocusLocator:
+            async def count(self):
+                return 0
+
+        class NavigatingPage:
+            def __init__(self):
+                self.url = "https://local.test/form"
+
+            def locator(self, selector):
+                return BodyLocator() if selector == "body" else FocusLocator()
+
+            async def evaluate(self, script):
+                if "document.title" in script:
+                    return "Form"
+                return {"viewport": {"width": 320, "height": 480}, "horizontal_overflow": 0}
+
+            @property
+            def keyboard(self):
+                return self
+
+            async def press(self, key):
+                self.url = "https://local.test/after"
+
+        page = NavigatingPage()
+        policy = {
+            "expires_at": time.time() + 60,
+            "allowed_origins": ["https|local.test|443"],
+            "permitted_actions": ["inspect", "key"],
+        }
+        values = await self.guest.inspect_observation(
+            page, keyboard_sequence=[{"key": "Enter", "require_in_view": False}], policy=policy,
+        )
+        self.assertEqual(values["url"], "https://local.test/after")
+        self.assertFalse(values["url_truncated"])
+        self.assertEqual(len(values["keyboard_results"]), 1)
+
+    async def test_inspect_refuses_when_navigation_changes_the_url(self):
+        class NavigatingPage:
+            url = "https://local.test/before"
+
+            def locator(self, selector):
+                assert selector == "body"
+                return self
+
+            async def aria_snapshot(self, timeout=None):
+                assert timeout == 5000
+                self.url = "https://local.test/after"
+                return "- heading"
+
+        with self.assertRaises(ValueError):
+            await self.guest.inspect_observation(NavigatingPage())
+
+    async def test_inspect_observes_focus_only_when_unique_visible_and_document_focused(self):
+        class Locator:
+            def __init__(self, page, count=1, visible=True, matches=True):
+                self.page, self.focus_count = page, count
+                self.visible, self.matches = visible, matches
+
+            async def count(self):
+                return self.focus_count
+
+            async def is_visible(self):
+                return self.visible
+
+            async def evaluate(self, script):
+                return self.page.document_focused and self.matches
+
+        class FocusPage:
+            def __init__(self, document_focused=True, **locator):
+                self.document_focused = document_focused
+                self.locator = Locator(self, **locator)
+
+            def get_by_role(self, role, name, exact):
+                assert (role, name, exact) == ("textbox", "Email", True)
+                return self.locator
+
+        target = ("textbox", "Email")
+        self.assertEqual(await self.guest.observe_focus(FocusPage(), target), (True, None))
+        self.assertEqual(await self.guest.observe_focus(FocusPage(count=0), target), (False, False))
+        self.assertEqual(await self.guest.observe_focus(FocusPage(count=2), target), (False, False))
+        self.assertEqual(await self.guest.observe_focus(FocusPage(visible=False), target), (False, False))
+        self.assertEqual(await self.guest.observe_focus(FocusPage(matches=False), target), (False, None))
+        page = FocusPage(document_focused=False)
+        self.assertEqual(await self.guest.observe_focus(page, target), (False, None))
+
+
+@unittest.skipUnless(CHROME, "local Chromium is required for inspect observation proof")
+class GuestChromiumObservationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from playwright.async_api import async_playwright
+
+        self.guest = load_guest()
+        self.playwright = await async_playwright().start()
+        self.browser = await self.playwright.chromium.launch(
+            executable_path=CHROME, headless=True,
+        )
+        self.context = await self.browser.new_context(viewport={"width": 320, "height": 480})
+        self.page = await self.context.new_page()
+
+    async def asyncTearDown(self):
+        await self.browser.close()
+        await self.playwright.stop()
+
+    async def inspect(self, **extra):
+        return await self.guest.perform(
+            self.browser, {"action": "inspect", **extra}, time.time() + 15, os.environ,
+            lambda phase: None,
+        )
+
+    async def test_real_chromium_reports_viewport_overflow_and_keyboard_focus(self):
+        await self.page.set_content(
+            "<style>html,body{margin:0}#wide{width:520px;height:40px}</style>"
+            '<input aria-label="Email"><button>Save</button><div id="wide">wide</div>'
+        )
+        target = {"role": "textbox", "name": "Email"}
+        before = await self.inspect(focus_target=target)
+        self.assertEqual(before["viewport"], {"width": 320, "height": 480})
+        self.assertEqual(before["horizontal_overflow"], 200)
+        self.assertFalse(before["focused"])
+
+        plain = await self.inspect()
+        self.assertEqual(plain["viewport"], {"width": 320, "height": 480})
+        self.assertEqual(plain["horizontal_overflow"], 200)
+        self.assertNotIn("focused", plain)
+
+        await self.page.keyboard.press("Tab")
+        focused = await self.inspect(focus_target=target)
+        self.assertTrue(focused["focused"])
+        self.assertEqual(
+            await self.page.evaluate("document.activeElement.getAttribute('aria-label')"),
+            "Email",
+        )
+
+    async def test_real_chromium_rejects_ambiguous_and_hidden_focus_targets(self):
+        await self.page.set_content(
+            '<button>Duplicate</button><button>Duplicate</button>'
+            '<input aria-label="Hidden" style="display:none">'
+        )
+        await self.page.keyboard.press("Tab")
+        self.assertFalse((await self.inspect(focus_target={"role": "button", "name": "Duplicate"}))["focused"])
+        self.assertFalse((await self.inspect(focus_target={"role": "textbox", "name": "Hidden"}))["focused"])
+
+    async def test_rounded_focus_and_rounded_ancestors_at_narrow_viewport(self):
+        target = {"role": "button", "name": "Save"}
+        await self.page.set_content(
+            '<style>#parent{margin:20px;padding:20px;width:180px;height:100px;'
+            'border-radius:24px;overflow:visible}'
+            'button{border-radius:12px}'
+            'button:focus{outline:2px solid black;outline-offset:3px}</style>'
+            '<div id="parent"><button>Save</button></div>'
+        )
+        await self.page.locator("button").focus()
+        result = await self.inspect(focus_target=target, focus_geometry=True)
+        self.assertEqual(result["viewport"]["width"], 320)
+        self.assertTrue(result["focused"])
+        self.assertTrue(result["focus_geometry_in_view"])
+        await self.page.locator("#parent").evaluate("(e) => e.style.overflow = 'auto'")
+        result = await self.inspect(focus_target=target, focus_geometry=True)
+        self.assertTrue(result["focused"])
+        self.assertFalse(result["focus_geometry_in_view"])
+        await self.page.locator("button").evaluate("(e) => { e.style.position = 'relative'; e.style.top = '200px'; }")
+        await self.page.locator("#parent").evaluate("(e) => e.scrollTop = 0")
+        self.assertTrue(await self.page.evaluate(
+            "document.querySelector('button').getBoundingClientRect().top > "
+            "document.querySelector('#parent').getBoundingClientRect().bottom"
+        ))
+        result = await self.inspect(focus_target=target, focus_geometry=True)
+        self.assertTrue(result["focused"])
+        self.assertFalse(result["focus_geometry_in_view"])
+
+    async def test_focus_geometry_at_narrow_and_desktop_and_clipped(self):
+        target = {"role": "button", "name": "Save"}
+        for width in (320, 1440):
+            await self.page.set_viewport_size({"width": width, "height": 480})
+            await self.page.set_content(
+                '<style>button{margin:20px;border-radius:0} '
+                'button:focus{outline:2px solid rgb(0, 0, 0);outline-offset:3px}</style>'
+                '<button>Save</button>'
+            )
+            await self.page.locator("button").focus()
+            result = await self.inspect(focus_target=target, focus_geometry=True)
+            self.assertTrue(result["focused"])
+            self.assertTrue(result["focus_geometry_in_view"], result)
+        await self.page.set_content(
+            '<style>#clip{width:80px;height:60px;overflow:hidden}'
+            'button{margin:10px;width:100px;border-radius:0}'
+            'button:focus{outline:2px solid black;outline-offset:2px}</style>'
+            '<div id="clip"><button>Save</button></div>'
+        )
+        await self.page.locator("button").focus()
+        result = await self.inspect(focus_target=target, focus_geometry=True)
+        self.assertTrue(result["focused"])
+        self.assertFalse(result["focus_geometry_in_view"])
+        await self.page.locator("button").evaluate("(e) => e.style.outline = 'none'")
+        self.assertFalse((await self.inspect(focus_target=target, focus_geometry=True))["focus_geometry_in_view"])
+        await self.page.set_content(
+            '<style>body{margin:0}button{border-radius:0}'
+            'button:focus{outline:2px solid black;outline-offset:3px}</style><button>Save</button>'
+        )
+        await self.page.locator("button").focus()
+        self.assertFalse((await self.inspect(focus_target=target, focus_geometry=True))["focus_geometry_in_view"])
+        await self.page.locator("button").evaluate("(e) => e.style.margin = '20px'")
+        await self.page.locator("button").evaluate("(e) => e.style.transform = 'rotate(1deg)'")
+        self.assertFalse((await self.inspect(focus_target=target, focus_geometry=True))["focus_geometry_in_view"])
+        await self.page.set_content(
+            '<style>#scroll{width:140px;height:80px;overflow:auto}'
+            '#spacer{height:100px}button{margin:10px;border-radius:0}'
+            'button:focus{outline:2px solid black;outline-offset:2px}</style>'
+            '<div id="scroll"><div id="spacer"></div><button>Save</button></div>'
+        )
+        await self.page.locator("button").focus()
+        self.assertTrue((await self.inspect(focus_target=target, focus_geometry=True))["focus_geometry_in_view"])
+        await self.page.locator("#scroll").evaluate("(e) => e.scrollTop = 0")
+        result = await self.inspect(focus_target=target, focus_geometry=True)
+        self.assertTrue(result["focused"])
+        self.assertFalse(result["focus_geometry_in_view"])
+
+    async def test_real_chromium_keyboard_sequence_records_role_name_and_in_view_geometry(self):
+        from taskonaut.browser_policy import BrowserAssertion, BrowserKeyboardStep, evaluate_assertions
+
+        await self.page.set_content(
+            '<style>'
+            'body{margin:16px}'
+            'input,button{display:block;margin:12px;border-radius:0}'
+            'input:focus,button:focus{outline:2px solid rgb(0, 0, 0);outline-offset:2px}'
+            '#no-outline:focus{outline:none}'
+            '</style>'
+            '<input aria-label="Email">'
+            '<button>Save changes</button>'
+            '<button id="no-outline">Cancel</button>'
+        )
+        steps = (
+            BrowserKeyboardStep(key="Tab", role="textbox", expected="Email", require_in_view=True),
+            BrowserKeyboardStep(key="Tab", role="button", expected_pattern=r"^Save\b", require_in_view=True),
+            BrowserKeyboardStep(key="Tab", role="button", expected="Cancel"),
+            BrowserKeyboardStep(key="Shift+Tab", role="button", expected="Save changes", require_in_view=True),
+        )
+        assertion = BrowserAssertion(kind="keyboard_sequence", steps=steps)
+        result = await self.inspect(
+            keyboard_sequence=[step.model_dump(mode="json") for step in steps],
+        )
+        observed = result["keyboard_results"]
+        self.assertEqual(len(observed), 4)
+        self.assertEqual((observed[0]["role"], observed[0]["name"], observed[0]["focus_geometry_in_view"]),
+                         ("textbox", "Email", True))
+        self.assertEqual((observed[1]["role"], observed[1]["name"], observed[1]["focus_geometry_in_view"]),
+                         ("button", "Save changes", True))
+        self.assertEqual((observed[2]["role"], observed[2]["name"], observed[2]["focus_geometry_in_view"]),
+                         ("button", "Cancel", False))
+        self.assertEqual((observed[3]["role"], observed[3]["name"], observed[3]["focus_geometry_in_view"]),
+                         ("button", "Save changes", True))
+        verdict = evaluate_assertions(
+            [assertion], result["url"], result["snapshot"], truncated=False, keyboard_results=observed,
+        )
+        self.assertTrue(verdict["passed"], verdict)
+        strict_cancel = BrowserAssertion(
+            kind="keyboard_sequence",
+            steps=(*steps[:2], BrowserKeyboardStep(key="Tab", role="button", expected="Cancel", require_in_view=True), steps[3]),
+        )
+        self.assertFalse(
+            evaluate_assertions(
+                [strict_cancel], result["url"], result["snapshot"], truncated=False, keyboard_results=observed,
+            )["passed"]
+        )
+
+    async def test_real_chromium_keyboard_sequence_reports_the_final_url(self):
+        await self.page.set_content(
+            '<button>Go</button><script>document.addEventListener("keydown", event => {'
+            'if (event.key === "Enter") location.hash = "#after";});</script>'
+        )
+        before = self.page.url
+        result = await self.inspect(keyboard_sequence=[{"key": "Enter", "require_in_view": False}])
+        self.assertNotEqual(result["url"], before)
+        self.assertTrue(result["url"].endswith("#after"), result["url"])
+        self.assertFalse(result["url_truncated"])
 
 
 class PolicyDatabaseTests(unittest.IsolatedAsyncioTestCase):

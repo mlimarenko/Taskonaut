@@ -50,13 +50,16 @@ export function NavigationDrawerContent({ label, children }: { label: string; ch
   const { t } = useI18n()
   const { compact } = useDrawer("NavigationDrawerContent")
   if (!compact) return <aside id={contentId} className="sidebar" aria-label={label}>{children}</aside>
-  return <DialogPrimitive.Content asChild aria-describedby={undefined} data-slot="navigation-drawer-content">
-    <aside id={contentId} className="navigation-drawer sidebar" tabIndex={-1}>
-      <DialogPrimitive.Title className="visually-hidden">{label}</DialogPrimitive.Title>
-      <DialogPrimitive.Close asChild>
-        <Button type="button" variant="outline" size="icon" className="navigation-drawer-close" aria-label={t("common.closeNavigation")}><X aria-hidden="true" /></Button>
-      </DialogPrimitive.Close>
-      {children}
-    </aside>
-  </DialogPrimitive.Content>
+  return <DialogPrimitive.Portal>
+    <DialogPrimitive.Overlay className="navigation-drawer-overlay" />
+    <DialogPrimitive.Content asChild aria-describedby={undefined} data-slot="navigation-drawer-content">
+      <aside id={contentId} className="navigation-drawer sidebar" tabIndex={-1}>
+        <DialogPrimitive.Title className="visually-hidden">{label}</DialogPrimitive.Title>
+        <DialogPrimitive.Close asChild>
+          <Button type="button" variant="outline" size="icon" className="navigation-drawer-close" aria-label={t("common.closeNavigation")}><X aria-hidden="true" /></Button>
+        </DialogPrimitive.Close>
+        {children}
+      </aside>
+    </DialogPrimitive.Content>
+  </DialogPrimitive.Portal>
 }

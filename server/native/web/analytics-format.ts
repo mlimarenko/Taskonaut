@@ -12,10 +12,18 @@ export function finiteValue(value: unknown): value is number {
 }
 
 export function dollars(value: unknown): string {
-  if (finiteValue(value) && value > 0 && value < .000001) return t("billing.lessThan", { amount: formatNumber(.000001, { style: "currency", currency: "USD", minimumFractionDigits: 6, maximumFractionDigits: 6 }) })
+  if (finiteValue(value) && value > 0 && value < .01) return t("billing.lessThan", { amount: formatNumber(.01, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 }) })
   return finiteValue(value) ? formatNumber(value, {
-    style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6,
+    style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2,
   }) : t("billing.unavailable")
+}
+
+/** Keep the server's decimal string for inspection, not the rounded display value. */
+export function usdTitle(value: unknown): string | undefined {
+  if (typeof value === "string" && value.trim() && finiteValue(Number(value))) {
+    return t("usage.exactUsd", { value })
+  }
+  return undefined
 }
 
 export function spendCount(value: unknown): string {

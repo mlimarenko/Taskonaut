@@ -2,6 +2,9 @@ import type { AutomationDefinition, AutomationHistory, AutomationTiming, Automat
 export const automationSources: Record<string, string>
 export function automationSourceLabel(source: string): string
 export const automationEventFields: Record<string, [string, string, string, boolean?][]>
+export const automationUniversalFilterFields: [string, string, string][]
+export const automationWebhookAuthModes: [string, string][]
+export const automationEnvelopeFields: [string, string, string][]
 export function automationFieldLabel(label: string): string
 export function automationFieldPlaceholder(value: string): string
 export function automationSetupNote(provider: string): string

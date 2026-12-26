@@ -6,8 +6,6 @@ once at creation, stored sealed, and never listed again. Only its owner can read
 change or revoke it, and every path refuses a non-HTTPS or non-public URL.
 """
 
-from __future__ import annotations
-
 import ipaddress
 import secrets
 from typing import TYPE_CHECKING

@@ -1,9 +1,7 @@
 """One durable execution owner. Pydantic AI owns every agent step."""
 
-from __future__ import annotations
-
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
@@ -34,12 +32,10 @@ with workflow.unsafe.imports_passed_through():
     # I/O still runs in the native SDK's activities, never in workflow code.
     import modal  # noqa: F401
     from cryptography.fernet import Fernet  # noqa: F401
-    from pydantic import TypeAdapter
     from pydantic_ai import (
         Conversation,
         ConversationTypeAdapter,
         DeferredToolRequests,
-        DeferredToolResults,
         ModelRequestNode,
         RunCancelled,
     )
@@ -51,11 +47,12 @@ with workflow.unsafe.imports_passed_through():
     from pydantic_ai.output import OutputSpec
     from pydantic_ai.run import AgentRun
     from pydantic_ai.usage import UsageLimits
-    from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
+    from pydantic_ai.workspaces import WorkspaceUnavailableError
 
     from .agent_graph_contracts import (
         AgentNode,
         ConditionNode,
+        ConnectorRetry,
         DecisionNode,
         DeterministicNode,
         EvidenceGateNode,
@@ -79,11 +76,29 @@ with workflow.unsafe.imports_passed_through():
         receipts,
     )
     from .computer_keepalive import Keepalive
-    from .contracts import CompletedTurn, PreparedTurn, RunScope, SteeringInput
+    from .contracts import (
+        DEFERRED_RESULTS,
+        WORKSPACE_REF,
+        CompletedTurn,
+        PreparedTurn,
+        RunScope,
+        SteeringInput,
+    )
     from .deployment_handoff import DeploymentHandoff
-    from .failure_diagnostics import capture_failure, missing_output_notice
+    from .failure_diagnostics import (
+        capture_failure,
+        exhausted_output_error,
+        output_failure_notice,
+        public_runtime_failure_message,
+    )
     from .graph_frontier import GraphFrontier, GraphTerminalReceipt
-    from .history_handoff import AgentCheckpoint, CheckpointSave, HistoryHandoff, HistoryLimits
+    from .history_handoff import (
+        HISTORY_HANDOFF,
+        AgentCheckpoint,
+        CheckpointSave,
+        HistoryHandoff,
+        HistoryLimits,
+    )
     from .images import prompt_content
     from .input_identity import identified_prompt
     from .live_events import public_event_sink
@@ -91,6 +106,24 @@ with workflow.unsafe.imports_passed_through():
     from .product_continuation_errors import public_inference_message, public_preparation_message
     from .product_drain import DrainDecision
     from .runtime import current
+
+
+def _is_missing_durable_reservation(error: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = error
+    for _ in range(8):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        if (
+            isinstance(current, ApplicationError)
+            and current.type == "ToolFailed"
+            and "This connector write has no durable reservation." in str(current)
+        ):
+            return True
+        cause = getattr(current, "cause", None) or current.__cause__
+        current = cause if isinstance(cause, BaseException) else None
+    return False
 
 
 CONTROL = {
@@ -147,7 +180,7 @@ PREDICATE_WAIT_BUDGET_PATCH = "taskonaut-predicate-wait-budget-v1"
 def _decode_history_handoff(value: HistoryHandoff | None) -> HistoryHandoff | None:
     # Temporal drops all hints when the recorded argument count omits a default.
     if isinstance(value, dict):
-        return TypeAdapter(HistoryHandoff).validate_python(value)
+        return HISTORY_HANDOFF.validate_python(value)
     return value
 
 
@@ -430,14 +463,16 @@ class TurnWorkflow(PydanticAIWorkflow):
                 )
 
     @asynccontextmanager
-    async def agent_visit_lifetime(self) -> AsyncIterator[None]:
+    async def agent_visit_lifetime(self) -> AsyncGenerator[None]:
         # Replay older histories with the original SDK close at each visit.
         async with (nullcontext() if self.stream_lives_with_execution else self.events):
             try:
                 yield
-            except BaseException:
+            except BaseException as error:
                 if self.stream_lives_with_execution:
                     self.finished = True
+                if diagnostic := exhausted_output_error(error):
+                    raise diagnostic from None
                 raise
             finally:
                 self.mail_closing = True
@@ -662,11 +697,11 @@ class TurnWorkflow(PydanticAIWorkflow):
             )
             workspace_value = resumed.workspace if resumed else prepared.workspace
             workspace = (
-                TypeAdapter(WorkspaceRef).validate_python(workspace_value)
+                WORKSPACE_REF.validate_python(workspace_value)
                 if workspace_value else None
             )
             deferred_results = (
-                TypeAdapter(DeferredToolResults).validate_python(prepared.deferred_results)
+                DEFERRED_RESULTS.validate_python(prepared.deferred_results)
                 if prepared.deferred_results and resumed is None else None
             )
             initial_requests = conversation.usage.requests
@@ -705,6 +740,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                     # strand the receipt on a hook copy instead of the tool wire.
                     metadata={
                         "taskonaut_turn_id": self.turn_id,
+                        **({"taskonaut_correct_handoff": True} if resumed and resumed.correct_handoff else {}),
                         **({"taskonaut_chat_started_at": prepared.chat_started_at} if prepared.chat_started_at else {}),
                     },
                     workspace=workspace,
@@ -863,7 +899,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                 )
             assert result is not None
             reference = (
-                TypeAdapter(WorkspaceRef).dump_python(result.workspace.ref, mode="json")
+                WORKSPACE_REF.dump_python(result.workspace.ref, mode="json")
                 if result.workspace.ref else None
             )
             return await self.settle_visit(
@@ -958,8 +994,8 @@ class TurnWorkflow(PydanticAIWorkflow):
                 "The agent could not complete this turn. "
                 "Inspect the saved activity before repeating a possibly completed action."
             )
-            message = missing_output_notice(error) or public_preparation_message(error) or message
-            message = public_inference_message(error) or message
+            message = output_failure_notice(error) or public_preparation_message(error) or message
+            message = public_inference_message(error) or public_runtime_failure_message(error) or message
             if prepared is not None:
                 # Capture before failure settlement clears active ownership. A
                 # capture failure must never prevent the original error settling.
@@ -1091,7 +1127,7 @@ class TurnWorkflow(PydanticAIWorkflow):
             result = await handle
         except (ChildWorkflowError, asyncio.CancelledError) as error:
             message = (
-                missing_output_notice(error) or public_preparation_message(error)
+                output_failure_notice(error) or public_preparation_message(error)
                 or public_inference_message(error)
                 or "A root visit ended before its durable result."
             )
@@ -1499,14 +1535,51 @@ class TurnWorkflow(PydanticAIWorkflow):
             try:
                 output = await workflow.execute_activity(
                     "taskonaut_execute_deterministic_node_v1",
-                    args=arguments, result_type=NodeResult, start_to_close_timeout=timeout,
+                    args=arguments, result_type=NodeResult | ConnectorRetry, start_to_close_timeout=timeout,
                     schedule_to_close_timeout=timeout, retry_policy=DETERMINISTIC["retry_policy"],
                 )
-            except ActivityError:
-                output = await workflow.execute_activity(
-                    "taskonaut_recover_deterministic_node_v1",
-                    args=arguments, result_type=NodeResult, **CONTROL,
-                )
+                while isinstance(output, ConnectorRetry):
+                    delay = (output.wake_at - workflow.now()).total_seconds()
+                    if delay > 0:
+                        await workflow.sleep(delay)
+                    remaining = output.deadline - workflow.now()
+                    if remaining <= timedelta(0):
+                        raise ApplicationError("Connector retry window expired.", non_retryable=True)
+                    output = await workflow.execute_activity(
+                        "taskonaut_retry_connector_v1", args=[*arguments, output.next_attempt],
+                        result_type=NodeResult | ConnectorRetry, start_to_close_timeout=remaining,
+                        schedule_to_close_timeout=remaining, retry_policy=DETERMINISTIC["retry_policy"],
+                    )
+            except ActivityError as error:
+                if is_cancelled_exception(error) and (
+                    not workflow.in_workflow() or workflow.patched("connector-cancel-without-recovery-v1")
+                ):
+                    raise asyncio.CancelledError from error
+                cause = error.cause
+                while cause is not None:
+                    if isinstance(cause, ApplicationError) and (
+                        cause.type in {
+                            "GraphBudgetExceeded", "PermissionError", "ValueError", "RuntimeError",
+                        }
+                        or (
+                            cause.type == "PendingEffectError"
+                            and (
+                                not workflow.in_workflow()
+                                or workflow.patched("connector-pending-effect-without-recovery-v1")
+                            )
+                        )
+                    ):
+                        raise
+                    cause = getattr(cause, "cause", None)
+                try:
+                    output = await workflow.execute_activity(
+                        "taskonaut_recover_deterministic_node_v1",
+                        args=arguments, result_type=NodeResult, **CONTROL,
+                    )
+                except ActivityError as recovery_error:
+                    if _is_missing_durable_reservation(recovery_error):
+                        raise error from None
+                    raise
         elif isinstance(node, (ConditionNode, EvidenceGateNode)):
             output = await workflow.execute_activity(
                 "taskonaut_execute_condition_node_v1" if isinstance(node, ConditionNode)
@@ -1675,9 +1748,10 @@ class TurnWorkflow(PydanticAIWorkflow):
                 messages=messages, usage=run.usage, conversation_id=run.conversation_id,
             )).decode(),
             workspace=(
-                TypeAdapter(WorkspaceRef).dump_python(reference, mode="json") if reference else None
+                WORKSPACE_REF.dump_python(reference, mode="json") if reference else None
             ),
             run_step=run.ctx.state.run_step,
             output_retries_used=run.ctx.state.output_retries_used,
             tool_retries=retries,
+            correct_handoff=bool((run.ctx.state.metadata or {}).get("taskonaut_correct_handoff")),
         )

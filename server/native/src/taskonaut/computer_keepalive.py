@@ -4,8 +4,6 @@ Temporal owns the timer. Each tick is a short, independently authorized activity
 it never allocates a computer, restores a snapshot, or repeats an agent action.
 """
 
-from __future__ import annotations
-
 import json
 from dataclasses import dataclass
 

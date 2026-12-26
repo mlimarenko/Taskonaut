@@ -7,15 +7,19 @@ import asyncio
 import re
 import time
 from collections.abc import Callable, Mapping
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 
 import httpx
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from taskonaut.background_stop import pause
 
 from .db import database, now
 from .database import DatabaseError
 from .connector_errors import ConnectorError
+
+SLACK_IDENTITY_OTHER_WORKSPACE = 'Your Slack identity belongs to a different workspace.'
+SLACK_USER_ID_PATTERN = r'[UW][A-Z0-9]{7,30}'
 
 PROFILE_SCOPES = {'users:read', 'users:read.email'}
 # Refresh with headroom for worker delays and retries, without extending the
@@ -77,10 +81,10 @@ class SlackIdentities:
             raise ConnectorError('Reconnect Slack to identify the bot workspace.')
         if user['kind'] == 'slack':
             if user.get('slack_instance_id') != instance_id or user.get('slack_team_id') != team:
-                raise ConnectorError('Your Slack identity belongs to a different workspace.')
+                raise ConnectorError(SLACK_IDENTITY_OTHER_WORKSPACE)
             recipient = user.get('slack_user_id')
-            if not isinstance(recipient, str) or not re.fullmatch(r'[UW][A-Z0-9]{7,30}', recipient):
-                raise ConnectorError('Your Slack identity belongs to a different workspace.')
+            if not isinstance(recipient, str) or not re.fullmatch(SLACK_USER_ID_PATTERN, recipient):
+                raise ConnectorError(SLACK_IDENTITY_OTHER_WORKSPACE)
             return {'user_id': recipient, 'team_id': team, 'email': user['email'], 'name': user['name']}
         email = user['email']
         if not self.settings.organization_identity_allowed(email):
@@ -106,7 +110,7 @@ class SlackIdentities:
             profile = result.get('user') or {}
             recipient = profile.get('id') if isinstance(profile, dict) else None
             if (not result.get('ok') or not isinstance(recipient, str)
-                    or not re.fullmatch(r'[UW][A-Z0-9]{7,30}', recipient) or profile.get('team_id') != team):
+                    or not re.fullmatch(SLACK_USER_ID_PATTERN, recipient) or profile.get('team_id') != team):
                 raise ConnectorError('No Slack account was verified for your work email in this workspace.')
             def remember():
                 with self.store.connect() as conn:
@@ -134,8 +138,8 @@ class SlackIdentities:
             raise ConnectorError('Your Slack account link could not be verified. Check the profile email or refresh the account link.')
         recipient = match.get('slack_user_id')
         if (match.get('slack_instance_id') != instance_id or match.get('slack_team_id') != team
-                or not isinstance(recipient, str) or not re.fullmatch(r'[UW][A-Z0-9]{7,30}', recipient)):
-            raise ConnectorError('Your Slack identity belongs to a different workspace.')
+                or not isinstance(recipient, str) or not re.fullmatch(SLACK_USER_ID_PATTERN, recipient)):
+            raise ConnectorError(SLACK_IDENTITY_OTHER_WORKSPACE)
         await database(self.check_requester, run, installation)
         return {'user_id': recipient, 'team_id': team,
                 'email': email, 'name': user['name']}
@@ -165,17 +169,14 @@ class SlackIdentities:
                 # Retry persisted identities on the next pass. Never log profile
                 # responses or credentials, and never fail Slack session work.
                 pass
-            try:
-                await asyncio.wait_for(self.wake.wait(), timeout=30)
-            except TimeoutError:
-                pass
+            await pause(30, wake=self.wake)
 
     async def sync_due(self):
         async with self.lock:
             await self.sync_profiles_due()
 
     async def sync_profiles_due(self):
-        refresh_before = datetime.fromtimestamp(time.time() - PROFILE_REFRESH_SECONDS, timezone.utc).isoformat()
+        refresh_before = datetime.fromtimestamp(time.time() - PROFILE_REFRESH_SECONDS, UTC).isoformat()
         # Only senders who actually have a session/message, not unrelated
         # channel participants incidentally seen by the Slack event router.
         due = self.store.rows("""SELECT DISTINCT u.slack_instance_id,u.slack_team_id FROM users u
@@ -211,7 +212,7 @@ class SlackIdentities:
                 or row.get('slack_instance_id') != instance_id or row.get('slack_team_id') != team):
             raise ConnectorError('The Slack installation changed. Resolve the identity again.')
         user = row.get('slack_user_id')
-        if not isinstance(user, str) or not re.fullmatch(r'[UW][A-Z0-9]{7,30}', user):
+        if not isinstance(user, str) or not re.fullmatch(SLACK_USER_ID_PATTERN, user):
             await database(self.store.execute, "UPDATE users SET profile_next_check=?,link_status='ineligible',profile_eligible=0 WHERE id=?", (int(time.time()) + 86400, row['id']))
             return
         checked = now()

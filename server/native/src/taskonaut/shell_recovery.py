@@ -5,8 +5,6 @@ activity that owns the pre-dispatch claim records the exact identity its command
 dispatches under, so a repeated delivery observes the runner journal by that
 identity instead of sending the command again.
 """
-from __future__ import annotations
-
 import asyncio
 import json
 import logging

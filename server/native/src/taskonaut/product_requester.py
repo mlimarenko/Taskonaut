@@ -1,7 +1,5 @@
 """Verified human reply identity; the resumed task keeps its original grant."""
 
-from __future__ import annotations
-
 from typing import Any, cast
 
 from fastapi import HTTPException

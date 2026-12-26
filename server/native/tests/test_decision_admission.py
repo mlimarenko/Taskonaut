@@ -214,11 +214,8 @@ class DecisionAdmissionTests(unittest.IsolatedAsyncioTestCase):
             "POST", BASE + path, content=json.dumps(body or decision_body()).encode(),
             headers={"Authorization": "Bearer " + key},
         )
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             response = await self.transport(cost=cost).handle_async_request(request)
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         await response.aread()
         await response.aclose()
         return response

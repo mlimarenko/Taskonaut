@@ -1,7 +1,5 @@
 """Canonical event inbox with native-only routing and Temporal admission."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
@@ -16,21 +14,23 @@ from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 
 with workflow.unsafe.imports_passed_through():
-    from app.automation_sources import (
-        IDENTIFIER,
-        InvalidWebhookInput,
-        example,
-        gitlab_event_matches_installation,
-        normalize,
-        planfix_event_matches_account,
-    )
-    from app.automation_webhook_auth import MAX_BODY, verify_webhook
     from fastapi import APIRouter, HTTPException, Request, Response
     from pydantic import BaseModel, ConfigDict, Field, SecretStr
     from sqlalchemy import func, select, text
     from temporalio.client import WorkflowExecutionStatus
     from temporalio.exceptions import WorkflowAlreadyStartedError
     from temporalio.service import RPCError
+
+    from app.automation_providers import PROVIDERS, default_dedup_key, providers_by_transport
+    from app.automation_sources import (
+        IDENTIFIER,
+        InvalidWebhookInput,
+        WebhookConnector,
+        normalize,
+        planfix_event_matches_account,
+    )
+    from app.automation_webhook_auth import MAX_BODY, verify_webhook
+    from app.integrations.events import gitlab_event_matches_installation
 
     from .models import Event, Message, Session, Turn, User, now
     from .product_automation_context_models import ProductAutomationEventCursor as Cursor
@@ -53,8 +53,23 @@ DISPATCHED = "native_dispatched"
 RESUMED = "resumed"
 REJECTED = "rejected"
 CONTEXT_FORMAT = "taskonaut-automation-context-v2"
-INSTANCE_EVENT_PROVIDERS = frozenset({"slack", "youtrack"})
-CONNECTION_WEBHOOK_PROVIDERS = frozenset({"gitlab", "planfix"})
+INSTANCE_EVENT_PROVIDERS = (
+    providers_by_transport("instance_push") | providers_by_transport("poll") - {"session"}
+)
+CONNECTION_WEBHOOK_PROVIDERS = providers_by_transport("connected_webhook")
+
+
+def _uses_webhook_receiver(provider: str) -> bool:
+    adapter = PROVIDERS.get(provider)
+    return adapter is not None and adapter.uses_receiver
+
+
+def _receiver_providers(definition: Definition) -> set[str]:
+    return {
+        t.event.provider for t in definition.triggers if t.event and _uses_webhook_receiver(t.event.provider)
+    }
+
+
 # Project-scoped YouTrack issue polling reuses the existing event cursor row.
 YOUTRACK_ENGINE = "youtrack"
 YOUTRACK_PAGE_SIZE = 100
@@ -100,6 +115,7 @@ class ProductAutomationWebhookProvider(BaseModel):
     provider: str
     ready: bool
     url: str
+    secret_required: bool
     examples: list[ProductAutomationWebhookExample]
 
 
@@ -175,6 +191,10 @@ class ProductAutomationEvents:
         except InvalidWebhookInput as error:
             raise HTTPException(422, str(error)) from None
         matched = [(key, context) for key, context in matched if context is not None]
+        if provider == "webhook" and len(matched) > 1 and any(
+            trigger.event and trigger.event.webhook_connector is not None for trigger in definition.triggers
+        ):
+            raise HTTPException(422, "More than one connector trigger matched. Make their conditions exclusive.")
         if matched and "inputs" in matched[0][1]:
             from .agent_graph_predicates import validate_json_value
 
@@ -419,7 +439,7 @@ class ProductAutomationEvents:
     async def capture_authority(self, db: AsyncSession, binding: Binding, definition: Definition) -> dict:
         providers = {trigger.event.provider for trigger in definition.triggers if trigger.event}
         result: dict[str, Any] = {"providers": sorted(providers), "webhooks": {}}
-        webhook_providers = providers - INSTANCE_EVENT_PROVIDERS - {"session"}
+        webhook_providers = _receiver_providers(definition)
         keys = await self._webhooks(db, binding.id) if webhook_providers else {}
         for provider in webhook_providers:
             if provider not in keys:
@@ -442,7 +462,7 @@ class ProductAutomationEvents:
         providers = {trigger.event.provider for trigger in definition.triggers if trigger.event}
         if saved.get("providers") != sorted(providers):
             raise HTTPException(409, "Event selections require explicit owner reauthorization.")
-        webhook_providers = providers - INSTANCE_EVENT_PROVIDERS - {"session"}
+        webhook_providers = _receiver_providers(definition)
         keys = await self._webhooks(db, binding.id) if webhook_providers else {}
         if saved.get("webhooks") != {
             provider: hashlib.sha256(keys.get(provider, "").encode()).hexdigest()
@@ -469,7 +489,7 @@ class ProductAutomationEvents:
 
     async def blockers(self, db: AsyncSession, row: dict, definition: Definition) -> list[str]:
         providers = {trigger.event.provider for trigger in definition.triggers if trigger.event}
-        webhook_providers = providers - INSTANCE_EVENT_PROVIDERS - {"session"}
+        webhook_providers = _receiver_providers(definition)
         keys = await self._webhooks(db, row["id"]) if webhook_providers else {}
         blockers = [f"webhook_receiver_not_configured:{provider}" for provider in sorted(
             webhook_providers - set(keys),
@@ -716,13 +736,15 @@ class ProductAutomationEvents:
                         ready = True
                     except (HTTPException, PermissionError, ValueError):
                         ready = False
+                adapter = PROVIDERS[provider]
                 providers.append({
                     "provider": provider, "ready": ready,
+                    "secret_required": adapter.secret_required,
                     "url": service.settings.public_url.rstrip("/") + f"/hooks/automations/{identity}/{provider}"
-                    if provider not in {"slack", "session", "youtrack"} else "",
+                    if adapter.uses_receiver else "",
                     "examples": [{
-                        "trigger_id": t.id, "payload": example(t.event, endpoint=endpoint) if endpoint else example(t.event),
-                        "event_header": t.event.event.split(".")[0] if provider == "github" else "",
+                        "trigger_id": t.id, "payload": adapter.example(t.event, endpoint),
+                        "event_header": adapter.event_header(t.event),
                     } for t in definition.triggers if t.event and t.event.provider == provider],
                 })
             deliveries = [dict(row) for row in (await db.execute(text(
@@ -736,7 +758,8 @@ class ProductAutomationEvents:
         from .product_automations import _definition, _digest
         service = self.service
         supplied = body.secret.get_secret_value()
-        if (supplied and len(supplied) < 16) or (not supplied and body.provider in {"linear", "pagerduty"}):
+        adapter = PROVIDERS.get(body.provider)
+        if (supplied and len(supplied) < 16) or (not supplied and adapter and adapter.secret_required):
             raise HTTPException(422, "Use the provider's signing secret, between sixteen and 512 characters.")
         digest = _digest({
             "action": "webhook_setup", "identity": identity, "revision": body.revision,
@@ -749,7 +772,7 @@ class ProductAutomationEvents:
             row = await service._row(db, identity)
             service._owner(row, principal)
             definition = _definition(row)
-            providers = {t.event.provider for t in definition.triggers if t.event} - {"slack", "session", "youtrack"}
+            providers = _receiver_providers(definition)
             if body.provider not in providers:
                 raise HTTPException(422, "Choose a receiver provider configured in this automation.")
             await service.identity.project_native_user(db, principal)
@@ -821,7 +844,7 @@ class ProductAutomationEvents:
             row = await service._row(db, request.automation_id)
             service._owner(row, principal)
             definition = _definition(row)
-            providers = {t.event.provider for t in definition.triggers if t.event} - {"slack", "session", "youtrack"}
+            providers = _receiver_providers(definition)
             if request.provider not in providers:
                 raise HTTPException(422, "Choose a receiver provider configured in this automation.")
             await service.identity.project_native_user(db, principal)
@@ -878,14 +901,9 @@ class ProductAutomationEvents:
         mapped = bool(context and context.get("provider") in {"webhook", "planfix"} and "inputs" in context)
         if mapped:
             assert context is not None
-            if context.get("provider") == "planfix":
-                inputs = context["inputs"]
-                delivery = (
-                    f"planfix:{instance_id}:{inputs['project_id']}:"
-                    f"{inputs['task_id']}:{inputs['transition_id']}"
-                )
-            else:
-                delivery = "mapped-webhook:" + _event_digest([context["resource"], context["version"]])
+            adapter = PROVIDERS.get(str(context.get("provider", "")))
+            dedup = adapter.dedup_key if adapter is not None else default_dedup_key
+            delivery = dedup(delivery, context, instance_id=instance_id)
             context = {**context, "webhook_fingerprint": _event_digest(context)}
         key = "event:" + row["id"] + ":" + hashlib.sha256(delivery.encode()).hexdigest()
         table = service._table("automation_events")
@@ -1119,13 +1137,20 @@ class ProductAutomationEvents:
             providers = {t.event.provider for t in definition.triggers if t.event}
             if not provider and len(providers) == 1:
                 provider = next(iter(providers))
-            if provider not in providers or provider in {"slack", "session", "youtrack"}:
+            if provider not in providers or not _uses_webhook_receiver(provider):
                 raise HTTPException(404, "Use the configured event source.")
             encrypted = (await self._webhooks(db, identity)).get(provider)
             if not encrypted:
                 raise HTTPException(401, "Webhook is not configured.")
             secret = service.identity.legacy_security.decrypt(encrypted).encode()
-            delivery, payload, header = verify_webhook(provider, secret, body, request.headers)
+            auth_configs = [
+                t.event.webhook_auth for t in definition.triggers
+                if t.event and t.event.provider == provider and t.event.webhook_auth is not None
+            ]
+            if len({cfg.model_dump_json() for cfg in auth_configs}) > 1:
+                raise HTTPException(409, "Conflicting webhook authentication settings for this provider.")
+            webhook_auth = auth_configs[0] if auth_configs else None
+            delivery, payload, header = verify_webhook(provider, secret, body, request.headers, auth=webhook_auth)
             source = None
             if provider in CONNECTION_WEBHOOK_PROVIDERS:
                 try:
@@ -1133,8 +1158,12 @@ class ProductAutomationEvents:
                 except (HTTPException, ValueError):
                     pass  # A revoked source cannot start or resume a graph.
             context = self.match(definition, provider, payload, header, endpoint=source["endpoint"] if source else "")
-            if source and context and (note_id := context.get("note_id")):
-                delivery = f"{provider}:note:" + _event_digest([source["endpoint"], context["repository_id"], note_id])
+            if source and context:
+                adapter = PROVIDERS.get(provider)
+                if adapter is not None:
+                    delivery = adapter.dedup_key(
+                        delivery, context, endpoint=source["endpoint"], instance_id=source["grant_id"],
+                    )
             status = await self.accept_in(
                 db, row, delivery, context, instance_id=source["grant_id"] if source else None,
             )
@@ -1521,6 +1550,12 @@ class ProductAutomationEventWorkflow:
 
 def routes(events: ProductAutomationEvents) -> APIRouter:
     router = APIRouter()
+
+    @router.post("/api/product/automations/validate-connector", operation_id="validateProductWebhookConnector")
+    async def validate_connector(body: WebhookConnector, request: Request) -> WebhookConnector:
+        actor = await events.service.identity.authenticate(request, mutation=True)
+        await events.service.identity.require_current(actor.grant)
+        return body
 
     @router.post("/hooks/automations/{identity}/{provider}", status_code=202,
                  operation_id="receiveProductAutomationWebhook", responses={200: {"model": ProductWebhookReceipt}})

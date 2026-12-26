@@ -18,6 +18,10 @@ from .database import INTEGRITY_ERRORS
 from .db import database, now
 from .security import digest
 
+PERSONAL_SLACK_VERIFIED_ACCOUNT_REQUIRED = 'Sign in with a verified individual work account.'
+PERSONAL_SLACK_NAME_TAKEN = 'Another personal Slack account uses that name.'
+PERSONAL_SLACK_CONNECTION_NOT_FOUND = 'Personal Slack connection not found.'
+
 LIMITATION = 'Personal Slack reads require your private web chat. Start a private chat, or disconnect personal Slack in Settings > Personal Slack to use organization access.'
 FAILURE = 'Personal Slack access failed. Retry, or reconnect personal Slack in Settings > Personal Slack. Organization access was not used.'
 KEYS = ('active_user_id', 'active_message_id', 'owner_id', 'private_owner_id', 'chat_enabled', 'token_hash', 'status', 'plugins', 'slack_instance_id', 'parent_run_id', 'deleted_at', 'deletion_requested_at')
@@ -146,7 +150,7 @@ class PersonalSlack:
                         and user.get('link_status') not in {'review', 'email_changed'}):
                     return None
                 raise ConnectorError('Verify your individual Slack account link before reading Slack.')
-            return self.owner(candidates[0])
+            return self.owner(candidates[0], policy=policy)
         return None
 
     def grants(self, owner, *, connection=None):
@@ -181,7 +185,7 @@ class PersonalSlack:
 
     def create(self, owner, name):
         if not isinstance(owner, str) or not owner:
-            raise ConnectorError('Sign in with a verified individual work account.')
+            raise ConnectorError(PERSONAL_SLACK_VERIFIED_ACCOUNT_REQUIRED)
         name = _name(name)
         instance_id, stamp = str(uuid4()), now()
         try:
@@ -189,35 +193,35 @@ class PersonalSlack:
                 conn.begin_write()
                 if conn.execute('SELECT 1 FROM personal_slack_grants WHERE owner_id=? AND lower(name)=lower(?)',
                                 (owner, name)).fetchone():
-                    raise ConnectorError('Another personal Slack account uses that name.', code=NAME_TAKEN)
+                    raise ConnectorError(PERSONAL_SLACK_NAME_TAKEN, code=NAME_TAKEN)
                 conn.execute("""INSERT INTO personal_slack_grants
                     (owner_id,instance_id,name,revision,encrypted,label,health,enabled,read_only,excluded_tools,policy_audit,created_at,updated_at)
                     VALUES(?,?,?,?,NULL,'','absent',1,1,'[]',NULL,?,?)""",
                     (owner, instance_id, name, secrets.token_hex(24), stamp, stamp))
         except INTEGRITY_ERRORS as error:
-            raise ConnectorError('Another personal Slack account uses that name.', code=NAME_TAKEN) from error
+            raise ConnectorError(PERSONAL_SLACK_NAME_TAKEN, code=NAME_TAKEN) from error
         return self.instance(owner, instance_id)
 
     def rename(self, owner, instance_id, name):
         name = _name(name)
         row = self.grant(owner, instance_id)
         if not row:
-            raise ConnectorError('Personal Slack connection not found.', code=NOT_FOUND)
+            raise ConnectorError(PERSONAL_SLACK_CONNECTION_NOT_FOUND, code=NOT_FOUND)
         try:
             with self.store.connect() as conn:
                 conn.begin_write()
                 if conn.execute('SELECT 1 FROM personal_slack_grants WHERE owner_id=? AND lower(name)=lower(?) '
                                 'AND instance_id!=?', (owner, name, instance_id)).fetchone():
-                    raise ConnectorError('Another personal Slack account uses that name.', code=NAME_TAKEN)
+                    raise ConnectorError(PERSONAL_SLACK_NAME_TAKEN, code=NAME_TAKEN)
                 conn.execute('UPDATE personal_slack_grants SET name=?,updated_at=? WHERE owner_id=? AND instance_id=?',
                              (name, now(), owner, instance_id))
         except INTEGRITY_ERRORS as error:
-            raise ConnectorError('Another personal Slack account uses that name.', code=NAME_TAKEN) from error
+            raise ConnectorError(PERSONAL_SLACK_NAME_TAKEN, code=NAME_TAKEN) from error
         return self.instance(owner, instance_id)
 
     def disconnect(self, owner, instance_id):
         if not self.grant(owner, instance_id):
-            raise ConnectorError('Personal Slack connection not found.', code=NOT_FOUND)
+            raise ConnectorError(PERSONAL_SLACK_CONNECTION_NOT_FOUND, code=NOT_FOUND)
         self.store.execute("UPDATE personal_slack_grants SET encrypted=NULL,label='',health='absent',revision=?,updated_at=? "
                            "WHERE owner_id=? AND instance_id=?",
                            (secrets.token_hex(24), now(), owner, instance_id))
@@ -369,22 +373,22 @@ class PersonalSlack:
             try:
                 owner = self.owner(self.store.identity(self.security.session_info(request)))
             except ConnectorError:
-                raise HTTPException(403, 'Sign in with a verified individual work account.') from None
+                raise HTTPException(403, PERSONAL_SLACK_VERIFIED_ACCOUNT_REQUIRED) from None
             if required and not owner:
-                raise HTTPException(403, 'Sign in with a verified individual work account.')
+                raise HTTPException(403, PERSONAL_SLACK_VERIFIED_ACCOUNT_REQUIRED)
             return sid, owner
 
         def found(owner, instance_id):
             row = self.instance(owner, instance_id)
             if not row:
-                raise HTTPException(404, 'Personal Slack connection not found.')
+                raise HTTPException(404, PERSONAL_SLACK_CONNECTION_NOT_FOUND)
             return row
 
         def failed(error):
             if error.code == NOT_FOUND:
-                return HTTPException(404, 'Personal Slack connection not found.')
+                return HTTPException(404, PERSONAL_SLACK_CONNECTION_NOT_FOUND)
             if error.code == NAME_TAKEN:
-                return HTTPException(409, 'Another personal Slack account uses that name.')
+                return HTTPException(409, PERSONAL_SLACK_NAME_TAKEN)
             if error.code == NAME_INVALID:
                 return HTTPException(422, str(error))
             return HTTPException(409, str(error))

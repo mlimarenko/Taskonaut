@@ -57,16 +57,3 @@ export function skillQueryAllowed(prefix: string): boolean {
   const probe = skillMarker({ reference: "personal:probe", name: "probe" })
   return skillMentions(prefix + probe).some(mention => mention.start === prefix.length)
 }
-
-export function transcriptSkills(value: string): InlineSkill[] {
-  const result = skillMentions(value)
-  // Messages sent by the first slash-picker release retain their scoped text.
-  const legacy = /^\s*\/((?:personal|org|shared|bundled):[A-Za-z0-9][A-Za-z0-9_.-]{0,99})(?=\s|$)/
-  let offset = 0, match
-  while (!value.slice(offset).startsWith("    ") && !value.slice(offset).startsWith("\t") && (match = legacy.exec(value.slice(offset)))) {
-    const start = offset + match[0].indexOf("/")
-    result.push({ start, end: offset + match[0].length, reference: match[1], name: match[1].split(":")[1], icon: "auto" })
-    offset += match[0].length
-  }
-  return result.sort((a, b) => a.start - b.start)
-}

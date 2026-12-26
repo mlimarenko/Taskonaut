@@ -26,6 +26,26 @@ class Settings(BaseSettings):
             init_settings, dotenv_settings, env_settings, file_secret_settings,
         )
     data_dir: Path = Path(".data")
+    taskonaut_wazuh_origin: str = ""
+    taskonaut_wazuh_ca_file: str = ""
+
+    @model_validator(mode="after")
+    def validate_wazuh_origin(self):
+        if bool(self.taskonaut_wazuh_origin) != bool(self.taskonaut_wazuh_ca_file):
+            raise ValueError("Configure both Wazuh origin and CA file.")
+        if self.taskonaut_wazuh_origin:
+            origin = self.taskonaut_wazuh_origin
+            try:
+                url = urlsplit(origin)
+                port = url.port
+            except ValueError:
+                raise ValueError("Invalid Wazuh origin.") from None
+            if (url.scheme != "https" or not url.hostname or url.username is not None
+                    or url.password is not None or url.path or url.query or url.fragment
+                    or port == 0 or origin != origin.lower()
+                    or any(c in origin for c in " %\\\r\n\t")):
+                raise ValueError("Wazuh origin must be an exact HTTPS origin.")
+        return self
     # Release/ownership contracts need these values without importing the new
     # framework into the legacy interpreter. Native validation is stricter at
     # the selected entrypoint; the legacy defaults preserve existing hashes.
@@ -59,7 +79,7 @@ class Settings(BaseSettings):
     bundled_skills_enabled: bool = True
 
     @model_validator(mode='after')
-    def worker_deployment_identity(self) -> "Settings":
+    def worker_deployment_identity(self) -> Settings:
         if bool(self.taskonaut_worker_deployment) != bool(self.taskonaut_worker_build_id):
             raise ValueError('Worker deployment name and build ID must be configured together.')
         if self.taskonaut_worker_adoption_bridge and (

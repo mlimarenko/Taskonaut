@@ -88,16 +88,7 @@ class GlitchTipConnection:
         return replace(self, project_refs=selected.project_refs)
 
 
-def glitchtip_connection(credentials: Mapping[str, object]) -> GlitchTipConnection:
-    """Canonical onboarding/grant validation; no DCR, discovery or REST fallback."""
-    message = "Connect GlitchTip with its HTTPS MCP endpoint, a read-only OAuth token and exact projects."
-    if not isinstance(credentials, Mapping) or credentials.get("enabled") is False:
-        raise failure(message, code="not_configured", dispatched=False)
-    base, token = credentials.get("base_url"), credentials.get("token")
-    refs = credentials.get("project_refs", [])
-    refresh = credentials.get("refresh_token")
-    expires = credentials.get("expires_at")
-    kind = credentials.get("kind", "oauth")
+def _glitchtip_base_url(base: object, message: str) -> str:
     if not isinstance(base, str) or base != base.strip():
         raise failure(message, code="invalid_configuration", dispatched=False)
     try:
@@ -112,6 +103,12 @@ def glitchtip_connection(credentials: Mapping[str, object]) -> GlitchTipConnecti
             or any(part in {".", ".."} for part in path.split("/")) or "//" in path
             or path != "/mcp"):
         raise failure(message, code="invalid_configuration", dispatched=False)
+    return urlunsplit((url.scheme, url.netloc.lower(), path, "", ""))
+
+
+def _glitchtip_token_scope(
+    token: object, refs: object, refresh: object, expires: object, kind: object, message: str,
+) -> tuple[str, tuple[str, ...], str | None, float | None, str]:
     if (not isinstance(token, str) or not 1 <= len(token) <= 4096 or token.lower() == "oauth"
             or any(ord(char) <= 32 or ord(char) >= 127 for char in token)
             or not isinstance(refs, list) or len(refs) > 20
@@ -121,10 +118,22 @@ def glitchtip_connection(credentials: Mapping[str, object]) -> GlitchTipConnecti
             or (expires is not None and (type(expires) is not float or expires <= 0))
             or kind != "oauth"):
         raise failure(message, code="invalid_configuration", dispatched=False)
-    return GlitchTipConnection(
-        urlunsplit((url.scheme, url.netloc.lower(), path, "", "")), tuple(sorted(refs)), token,
-        refresh if isinstance(refresh, str) else None, expires if isinstance(expires, float) else None, kind,
+    return (token, tuple(sorted(refs)), refresh if isinstance(refresh, str) else None,
+            expires if isinstance(expires, float) else None, kind)
+
+
+def glitchtip_connection(credentials: Mapping[str, object]) -> GlitchTipConnection:
+    """Canonical onboarding/grant validation; no DCR, discovery or REST fallback."""
+    message = "Connect GlitchTip with its HTTPS MCP endpoint, a read-only OAuth token and exact projects."
+    if not isinstance(credentials, Mapping) or credentials.get("enabled") is False:
+        raise failure(message, code="not_configured", dispatched=False)
+    base_url = _glitchtip_base_url(credentials.get("base_url"), message)
+    token, refs, refresh, expires, kind = _glitchtip_token_scope(
+        credentials.get("token"), credentials.get("project_refs", []),
+        credentials.get("refresh_token"), credentials.get("expires_at"),
+        credentials.get("kind", "oauth"), message,
     )
+    return GlitchTipConnection(base_url, refs, token, refresh, expires, kind)
 
 
 class ErrorGroups(Args):
@@ -159,6 +168,20 @@ def redact(value, token):
     return value
 
 
+def _any_of_types(options) -> frozenset[str] | None:
+    if not isinstance(options, list) or not options:
+        return None
+    types = set()
+    for option in options:
+        if not isinstance(option, dict) or "$ref" in option or option.get("type") is None:
+            return None
+        declared = option["type"]
+        if not isinstance(declared, str):
+            return None
+        types.add(declared)
+    return frozenset(types)
+
+
 def _declared_types(property_schema) -> frozenset[str] | None:
     """Read a closed scalar type set; refuse refs, unions of objects or unknown forms."""
     if not isinstance(property_schema, dict) or any(
@@ -166,18 +189,7 @@ def _declared_types(property_schema) -> frozenset[str] | None:
     ):
         return None
     if "anyOf" in property_schema:
-        options = property_schema["anyOf"]
-        if not isinstance(options, list) or not options:
-            return None
-        types = set()
-        for option in options:
-            if not isinstance(option, dict) or "$ref" in option or option.get("type") is None:
-                return None
-            declared = option["type"]
-            if not isinstance(declared, str):
-                return None
-            types.add(declared)
-        return frozenset(types)
+        return _any_of_types(property_schema["anyOf"])
     declared = property_schema.get("type")
     return frozenset({declared}) if isinstance(declared, str) else None
 
@@ -216,6 +228,49 @@ def _projects(credentials) -> GlitchTipConnection:
     return glitchtip_connection(credentials)
 
 
+async def _operation_response(response: httpx2.Response) -> httpx2.Response:
+    if response.status_code in {401, 403}:
+        raise failure("GlitchTip denied the read-only OAuth grant.", code="access_denied",
+                      dispatched=True, status_code=response.status_code, rejected=True)
+    if not 200 <= response.status_code < 300:
+        raise failure("GlitchTip rejected the source request.", code="provider_rejected",
+                      dispatched=True, status_code=response.status_code,
+                      retryable=response.status_code == 429 or response.status_code >= 500)
+    raw = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:
+            raise failure("GlitchTip response exceeds the bounded source limit.",
+                          code="response_too_large")
+        raw.extend(chunk)
+    response_headers = {key: value for key, value in response.headers.items()
+                        if key not in {"content-encoding", "content-length"}}
+    return httpx2.Response(response.status_code, headers=response_headers, content=bytes(raw))
+
+
+async def _validate_session(session) -> None:
+    initialized = await session.initialize()
+    if initialized.protocol_version != PROTOCOL_VERSION:
+        raise failure("GlitchTip negotiated an unsupported MCP protocol.", code="protocol_error")
+    listing = await session.list_tools()
+    tools = list(listing.tools)
+    if listing.next_cursor is not None or [tool.name for tool in tools] != [READ_TOOL]:
+        raise failure("GlitchTip OAuth grant lacks the single read-only tool catalog.",
+                      code="scope_denied")
+    tool = tools[0]
+    annotations = tool.annotations
+    if annotations is None or annotations.read_only_hint is not True:
+        raise failure("GlitchTip advertised a non-read-only tool.", code="scope_denied")
+    schema = tool.input_schema if isinstance(tool.input_schema, dict) else {}
+    properties = schema.get("properties")
+    required = schema.get("required", [])
+    if (schema.get("type") != "object" or schema.get("additionalProperties") not in (None, False)
+            or not isinstance(properties, dict) or set(properties) != TOOL_SCHEMA_FIELDS
+            or not isinstance(required, list) or not set(required) <= TOOL_SCHEMA_FIELDS
+            or any(_declared_types(properties[name]) != TOOL_SCHEMA_TYPES[name]
+                   for name in TOOL_SCHEMA_FIELDS)):
+        raise failure("GlitchTip read tool contract changed.", code="protocol_error")
+
+
 class GlitchTip:
     def __init__(self, connectors):
         self.connectors = connectors
@@ -235,46 +290,32 @@ class GlitchTip:
                 httpx2.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client,
                 client.stream(method, config.base_url, headers=selected, content=content) as response,
             ):
-                if response.status_code in {401, 403}:
-                    raise failure("GlitchTip denied the read-only OAuth grant.", code="access_denied",
-                                  dispatched=True, status_code=response.status_code, rejected=True)
-                if not 200 <= response.status_code < 300:
-                    raise failure("GlitchTip rejected the source request.", code="provider_rejected",
-                                  dispatched=True, status_code=response.status_code,
-                                  retryable=response.status_code == 429 or response.status_code >= 500)
-                raw = bytearray()
-                async for chunk in response.aiter_bytes():
-                    if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:
-                        raise failure("GlitchTip response exceeds the bounded source limit.",
-                                      code="response_too_large")
-                    raw.extend(chunk)
-                response_headers = {key: value for key, value in response.headers.items()
-                                    if key not in {"content-encoding", "content-length"}}
-                return httpx2.Response(response.status_code, headers=response_headers, content=bytes(raw))
+                return await _operation_response(response)
         except httpx2.HTTPError:
             raise failure("GlitchTip source transport failed.", code="transport_error", retryable=True) from None
 
+    async def _send_request(self, request, credentials, config, state) -> httpx2.Response:
+        if state["denied"] is not None:
+            raise state["denied"]
+        try:
+            state["requests"] += 1
+            if state["requests"] > MAX_REQUESTS:
+                raise failure("GlitchTip request budget exceeded.", code="request_limit")
+            if str(request.url) != config.base_url:
+                raise failure("GlitchTip transport attempted an unexpected endpoint.",
+                              code="scope_denied", dispatched=False)
+            return await self.request(request.method, credentials=credentials,
+                                      headers=request.headers, content=await request.aread())
+        except Exception as error:
+            state["denied"] = error
+            raise
+
     async def _operation(self, credentials, operation):
         config = _projects(credentials)
-        requests = 0
-        denied = None
+        state = {"requests": 0, "denied": None}
 
         async def send(request):
-            nonlocal requests, denied
-            if denied is not None:
-                raise denied
-            try:
-                requests += 1
-                if requests > MAX_REQUESTS:
-                    raise failure("GlitchTip request budget exceeded.", code="request_limit")
-                if str(request.url) != config.base_url:
-                    raise failure("GlitchTip transport attempted an unexpected endpoint.",
-                                  code="scope_denied", dispatched=False)
-                return await self.request(request.method, credentials=credentials,
-                                          headers=request.headers, content=await request.aread())
-            except Exception as error:
-                denied = error
-                raise
+            return await self._send_request(request, credentials, config, state)
 
         try:
             async with (
@@ -284,32 +325,13 @@ class GlitchTip:
                                        max_sse_event_size=MAX_RESPONSE_BYTES) as streams,
                 ClientSession(*streams, read_timeout_seconds=20) as session,
             ):
-                initialized = await session.initialize()
-                if initialized.protocol_version != PROTOCOL_VERSION:
-                    raise failure("GlitchTip negotiated an unsupported MCP protocol.", code="protocol_error")
-                listing = await session.list_tools()
-                tools = list(listing.tools)
-                if listing.next_cursor is not None or [tool.name for tool in tools] != [READ_TOOL]:
-                    raise failure("GlitchTip OAuth grant lacks the single read-only tool catalog.",
-                                  code="scope_denied")
-                tool = tools[0]
-                annotations = tool.annotations
-                if annotations is None or annotations.read_only_hint is not True:
-                    raise failure("GlitchTip advertised a non-read-only tool.", code="scope_denied")
-                schema = tool.input_schema if isinstance(tool.input_schema, dict) else {}
-                properties = schema.get("properties")
-                required = schema.get("required", [])
-                if (schema.get("type") != "object" or schema.get("additionalProperties") not in (None, False)
-                        or not isinstance(properties, dict) or set(properties) != TOOL_SCHEMA_FIELDS
-                        or not isinstance(required, list) or not set(required) <= TOOL_SCHEMA_FIELDS
-                        or any(_declared_types(properties[name]) != TOOL_SCHEMA_TYPES[name]
-                               for name in TOOL_SCHEMA_FIELDS)):
-                    raise failure("GlitchTip read tool contract changed.", code="protocol_error")
+                await _validate_session(session)
                 result = await operation(session, config)
-                if denied is not None:
-                    raise denied
+                if state["denied"] is not None:
+                    raise state["denied"]
                 return result
         except BaseException as error:
+            denied = state["denied"]
             if denied is not None:
                 raise denied from None
             known = preserved_failure(error)

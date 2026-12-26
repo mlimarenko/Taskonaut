@@ -1,4 +1,4 @@
-import React, { forwardRef, useEffect, useState, useSyncExternalStore } from "react"
+import React, { forwardRef, useEffect, useEffectEvent, useState, useSyncExternalStore } from "react"
 import { FolderCode } from "lucide-react"
 import { Button, Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui"
 import { cn } from "@/lib/utils"
@@ -30,20 +30,22 @@ export function WorkspaceOverlay({
 }: WorkspaceOverlayProps) {
   const compact = useSyncExternalStore(subscribeCompact, compactSnapshot, serverSnapshot)
   const covered = panelExpanded || (compact && panelVisible)
+  const closeOverlay = useEffectEvent(() => onOpenChange(false))
+  const shortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (covered || event.defaultPrevented || event.isComposing || event.repeat || event.altKey
+      || !(event.metaKey || event.ctrlKey) || event.key !== ".") return
+    if (document.querySelector('[data-slot="dialog-content"][data-state="open"]')) return
+    event.preventDefault()
+    onOpenChange(!open)
+  })
   useEffect(() => {
-    if (open && covered) onOpenChange(false)
-  }, [open, covered, onOpenChange])
+    if (open && covered) closeOverlay()
+  }, [open, covered])
   useEffect(() => {
-    const shortcut = (event: KeyboardEvent) => {
-      if (covered || event.defaultPrevented || event.isComposing || event.repeat || event.altKey
-        || !(event.metaKey || event.ctrlKey) || event.key !== ".") return
-      if (document.querySelector('[data-slot="dialog-content"][data-state="open"]')) return
-      event.preventDefault()
-      onOpenChange(!open)
-    }
-    window.addEventListener("keydown", shortcut)
-    return () => window.removeEventListener("keydown", shortcut)
-  }, [open, covered, onOpenChange])
+    const onKeyDown = (event: KeyboardEvent) => shortcut(event)
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [])
   return <Dialog modal={false} open={open && !covered} onOpenChange={onOpenChange}>{children}</Dialog>
 }
 

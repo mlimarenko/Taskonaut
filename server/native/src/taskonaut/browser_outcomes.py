@@ -1,6 +1,4 @@
 """Trusted browser dispatch evidence, separate from untrusted page content."""
-from __future__ import annotations
-
 from typing import Any, Literal
 
 from pydantic_ai.exceptions import ToolFailed

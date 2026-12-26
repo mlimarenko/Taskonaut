@@ -113,7 +113,7 @@ class NotionBlock(Args):
     rich_text: list[NotionText] = Field(default_factory=list, max_length=100)
     checked: bool | None = None
     language: Literal['plain text', 'python', 'javascript', 'typescript', 'bash', 'json', 'sql', 'html', 'css', 'markdown'] | None = None
-    children: list['NotionBlock'] = Field(default_factory=list, max_length=100)
+    children: list[NotionBlock] = Field(default_factory=list, max_length=100)
 
     @model_validator(mode='after')
     def supported_block(self):

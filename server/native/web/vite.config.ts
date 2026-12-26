@@ -1,24 +1,23 @@
 import { defineConfig } from "vite"
 import tailwindcss from "@tailwindcss/vite"
 import { resolve } from "node:path"
-import { mkdtempSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { bundledNotices, noticesFileName } from "../../scripts/bundled-notices-vite.mjs"
 
 const appVersion = process.env.VITE_APP_VERSION?.trim() ?? ""
 
 export default defineConfig({
-  root: __dirname,
-  cacheDir: mkdtempSync(resolve(tmpdir(), "taskonaut-vite-")),
-  publicDir: resolve(__dirname, "public"),
+  root: import.meta.dirname,
+  publicDir: resolve(import.meta.dirname, "public"),
   define: {
     __APP_VERSION__: JSON.stringify(appVersion),
   },
   plugins: [
+    bundledNotices(),
     tailwindcss(),
   ],
-  resolve: { alias: { "@": resolve(__dirname, "../../frontend") } },
+  resolve: { alias: { "@": resolve(import.meta.dirname, "../../frontend") } },
   build: {
-    license: { fileName: "assets/licenses.md" },
+    license: { fileName: noticesFileName },
     sourcemap: true,
     outDir: "../src/taskonaut/static",
     emptyOutDir: true,

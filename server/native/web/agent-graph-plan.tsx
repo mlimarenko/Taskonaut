@@ -5,7 +5,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui"
 import { previewAgentGraphPlan, type AgentGraphDefinitionOutput } from "./generated/api"
 import { ApiError } from "./api"
-import { formatNumber, useI18n } from "./i18n"
+import { formatNumber, localizedError, useI18n } from "./i18n"
 import { PlanToolGapLine } from "./agent-graph-plan-gap"
 import "./agent-graph-plan.css"
 
@@ -63,6 +63,12 @@ function PlanNodeRow({ node, labels, artifactNames }: {
         wait={wait} labels={labels} artifactNames={artifactNames} />)
       : <p className="agent-graph-plan-wait">{t("editor.planWaitGeneric")}</p>)}
   </li>
+}
+
+/** Only an API failure has an owned localized explanation; anything else keeps the generic notice. */
+export function PlanFailure({ reason }: { reason: unknown }) {
+  const { t } = useI18n()
+  return <p>{reason instanceof ApiError ? localizedError(reason) : t("editor.planError")}</p>
 }
 
 /**
@@ -228,7 +234,7 @@ export function GraphPlanButton({ definition, disabled = false }: { definition: 
             {!savedEntry ? <p className="agent-graph-plan-empty" role="status">{t("editor.planUnavailable")}</p>
               : current.status === "loading" ? <p className="agent-graph-plan-loading" role="status">{t("editor.planLoading")}</p>
                 : current.status === "error" ? <div className="agent-graph-plan-error" role="alert">
-                  <p>{current.reason instanceof ApiError ? current.reason.message : t("editor.planError")}</p>
+                  <PlanFailure reason={current.reason} />
                   <Button type="button" variant="outline" size="sm" onClick={retry}>{t("editor.planRetry")}</Button>
                 </div>
                   : <>{activeEntry !== savedEntry && <p className="agent-graph-plan-dry-run-note" role="status">

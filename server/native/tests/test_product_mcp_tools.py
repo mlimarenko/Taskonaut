@@ -120,8 +120,17 @@ class ProductMcpToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(member[0].input_schema["additionalProperties"], False)
 
         admin = mcp_tools.available_tools(Reader(_user("admin")))
-        self.assertEqual(admin[-1].name, mcp_tools.ANALYTICS_TOOL)
+        self.assertEqual(
+            [tool.name for tool in admin[-2:]],
+            [mcp_tools.ANALYTICS_TOOL, mcp_tools.OPERATIONAL_STATUS_TOOL],
+        )
         self.assertTrue(all(tool.annotations.read_only_hint for tool in admin))
+
+        portal_member = mcp_tools.available_tools(Reader(_user()), portal=True)
+        portal_names = {tool.name for tool in portal_member}
+        self.assertIn(mcp_tools.RUN_OVERVIEW_TOOL, portal_names)
+        self.assertIn(mcp_tools.WAIT_FOR_RUN_TOOL, portal_names)
+        self.assertNotIn(mcp_tools.OPERATIONAL_STATUS_TOOL, portal_names)
 
     async def test_unknown_and_unauthorized_tools_are_refused(self):
         runtime = _runtime(_Graphs([]))
@@ -132,6 +141,10 @@ class ProductMcpToolsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as forbidden:
             await mcp_tools.call_tool(runtime, Reader(_user()), mcp_tools.ANALYTICS_TOOL, {})
         self.assertEqual(forbidden.exception.status_code, 403)
+
+        with self.assertRaises(HTTPException) as forbidden_ops:
+            await mcp_tools.call_tool(runtime, Reader(_user()), mcp_tools.OPERATIONAL_STATUS_TOOL, {})
+        self.assertEqual(forbidden_ops.exception.status_code, 403)
 
     async def test_invalid_arguments_and_pages_are_rejected(self):
         runtime = _runtime(_Graphs([]))

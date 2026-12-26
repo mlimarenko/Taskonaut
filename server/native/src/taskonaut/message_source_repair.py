@@ -1,14 +1,12 @@
 """Review/apply provenance-validated legacy transcript repair without changing execution inputs."""
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import json
 
 from sqlalchemy import select
 
-from .message_sources import public_message
+from .message_sources import public_messages
 from .models import Message, MessageSource
 
 
@@ -24,9 +22,10 @@ async def repair_page(database, *, apply: bool = False, after: int = 0, limit: i
             Message.id > after, Message.role == "user", Message.author_id.startswith("slack:"),
             ~select(MessageSource.message_identity).where(MessageSource.message_identity == Message.identity).exists(),
         ).order_by(Message.id).limit(limit)))
+        projected = await public_messages(database, db, rows)
         report = []
         for row in rows:
-            content, source = await public_message(database, db, row)
+            content, source = projected[row.id]
             action = "review" if source and source.get("legacy_review_required") else "repair" if source else "unchanged"
             report.append({"message_id": row.id, "session_id": row.session_id, "action": action})
             if apply and source:

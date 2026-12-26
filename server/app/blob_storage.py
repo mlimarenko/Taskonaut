@@ -9,7 +9,7 @@ import stat
 import shutil
 import tempfile
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from email.utils import formatdate
 
 import boto3
@@ -267,7 +267,7 @@ class ArtifactStore:
                 conn.execute('''INSERT INTO artifact_objects(name,reference,size,sha256,created_at) VALUES(?,?,?,?,?)
                     ON CONFLICT(name) DO UPDATE SET reference=excluded.reference,size=excluded.size,
                         sha256=excluded.sha256,created_at=excluded.created_at''',
-                    (name, reference, len(raw), hashlib.sha256(raw).hexdigest(), datetime.now(timezone.utc).isoformat()))
+                    (name, reference, len(raw), hashlib.sha256(raw).hexdigest(), datetime.now(UTC).isoformat()))
             else:
                 path = self.path(name)
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -329,7 +329,7 @@ class ArtifactStore:
                 conn.execute('''INSERT INTO artifact_objects(name,reference,size,sha256,created_at) VALUES(?,?,?,?,?)
                     ON CONFLICT(name) DO UPDATE SET reference=excluded.reference,size=excluded.size,
                         sha256=excluded.sha256,created_at=excluded.created_at''',
-                    (name, reference, size, checksum, datetime.now(timezone.utc).isoformat()))
+                    (name, reference, size, checksum, datetime.now(UTC).isoformat()))
             else:
                 target = self.path(name)
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

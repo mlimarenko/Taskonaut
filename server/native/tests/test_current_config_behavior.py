@@ -28,7 +28,7 @@ class CurrentConfigBehaviorTests(unittest.TestCase):
                     Settings(_env_file=None, litellm_spend_recovery_base=value)
 
     def test_trace_destinations_and_converted_selectors(self):
-        with patch.dict(os.environ, {}, clear=True), tempfile.TemporaryDirectory() as directory:
+        with patch.dict(os.environ, {}, clear=True):
             credentials = dict(langsmith_api_key='test-key', braintrust_api_key='test-key')
             fresh = Settings(_env_file=None, **credentials)
             self.assertEqual(fresh.trace_destinations(), [])

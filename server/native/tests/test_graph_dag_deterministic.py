@@ -42,6 +42,35 @@ FINDINGS = [{"key": "AZ1", "rule": "python:S1", "component": "src/main.py", "lin
 COVERAGE = {"complete": True, "has_more": False, "clean": False}
 
 
+class TrackerOutcomeSummaryTests(unittest.TestCase):
+    def test_tracker_outcomes_and_untrusted_fields(self):
+        cases = (
+            ("youtrack_issue_settle", "Review", "YouTrack issue TSK-9: Review. Target behavior still requires verification."),
+            ("youtrack_issue_settle", "Done", "YouTrack issue TSK-9: Done."),
+            ("youtrack_issue_settle", "Open", "YouTrack issue TSK-9: Open. The result was not accepted; the issue is open for further work."),
+            ("youtrack_issue_stop", "Open", "YouTrack issue TSK-9: Open. The result was not accepted; the issue is open for further work."),
+        )
+        for operation, state, expected in cases:
+            with self.subTest(operation=operation, state=state):
+                node = DeterministicNode(id="outcome", label="Outcome", operation=operation,
+                                         grant_id=GRANT, outputs=("state",), outcomes=("success",))
+                data = {"id_readable": "TSK-9", "state": state, "session_id": "secret",
+                        "remaining_verification": "Live target behavior still requires verification; Review is not Done."}
+                result = AgentGraphs.deterministic_result(node, data)
+                self.assertEqual(result.summary, expected)
+                self.assertEqual(result.data, data)
+
+    def test_missing_or_untrusted_outcome_does_not_leak(self):
+        node = DeterministicNode(id="outcome", label="Outcome", operation="youtrack_issue_stop",
+                                 grant_id=GRANT, outputs=(), outcomes=("success",))
+        for data in ({"state": "Open"}, {"id_readable": "TSK-9\nsecret", "state": "Open"},
+                     {"id_readable": "TSK-9", "state": "Done"},
+                     {"id_readable": "TSK-9", "state": []}):
+            with self.subTest(data=data):
+                self.assertEqual(AgentGraphs.deterministic_result(node, data).summary,
+                                 "The returned YouTrack data did not confirm the issue and state.")
+
+
 def dag_definition() -> AgentGraphDefinition:
     """Entry fans out to an unrelated sibling and the deterministic reader."""
     return AgentGraphDefinition(
@@ -142,6 +171,7 @@ class DagDeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
             sessions=self.sessions,
             security=self.security,
             authorize_scope=AsyncMock(),
+            _authorize_scope=AsyncMock(return_value=([], None, None)),
         )
         self.graphs = AgentGraphs(self.database)
         self.objects = MemoryObjects()

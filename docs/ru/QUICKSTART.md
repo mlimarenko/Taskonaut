@@ -18,7 +18,7 @@ PostgreSQL, приватное S3-совместимое хранилище и T
 Версию определяет тег в URL:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.13/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.1.0/install.sh | bash
 ```
 
 Установщик запросит адрес шлюза, ключ и псевдоним модели, затем проверит
@@ -30,7 +30,7 @@ SHA-256 архива релиза. На машине с Docker откройте 
 
 ### Разработка
 
-Установите Python 3.13, uv, Node.js и npm. Из корня репозитория выполните:
+Установите Python 3.15, uv, Node.js 26 и npm 12. Из корня репозитория выполните:
 
 ```sh
 uv sync --frozen --group server-dev

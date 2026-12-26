@@ -15,7 +15,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
@@ -657,9 +657,8 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
 
         # Exercise the provider entrypoint without relying on the goal allowance:
         # neither a changed allowance nor a second invocation can dispatch a write.
-        executor = CanonicalConnectorExecution(SimpleNamespace(
-            database=self.database, check=AsyncMock(side_effect=PermissionError("fixture barrier")),
-        ))
+        require_grant = Mock(side_effect=PermissionError("fixture barrier"))
+        executor = CanonicalConnectorExecution(SimpleNamespace(database=self.database, require_grant=require_grant))
         child_scope.goal_generation = goal.generation
         commit = {
             "project_id": "123", "start_sha": "a" * 40, "commit_message": "Implement plan",
@@ -680,7 +679,7 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
                     await executor.terminal_delivery_fence(child_scope, grant, name, request)
             fence, _ = await executor.terminal_delivery_fence(child_scope, grant, "gitlab_create_commit", commit)
             dispatch_effect = SimpleNamespace(once_fence=None)
-            with self.assertRaises(PermissionError):
+            with self.assertRaisesRegex(PermissionError, "fixture barrier"):
                 await executor._authorize(child_scope, grant, "gitlab_create_commit", commit, child.id, None, dispatch_effect)
             self.assertEqual(dispatch_effect.once_fence, fence)
             with self.assertRaises(PermissionError):
@@ -817,6 +816,7 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(operation=operation, args=args), self.assertRaises(PermissionError):
                 await executor._authorize(child_scope, grant, operation, args, child.id, None, None)
+        require_grant.assert_called_once_with(child_scope, grant)
 
     async def test_terminal_delivery_authoring_and_admission_fail_closed(self):
         from pydantic import ValidationError
@@ -1747,7 +1747,8 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
         self.settings.model_routes = [
             *self.settings.model_routes,
             InferenceRoute(alias="flash", model="deepseek-flash", transport="litellm",
-                           supported_efforts=("none", "high", "max")),
+                           supported_efforts=("none", "high", "max"),
+                           supports_forced_tool_choice_with_thinking=False),
         ]
         self.settings.provision_models((MODEL, ALTERNATE, "deepseek-flash"))
         async with self.database.sessions() as db:

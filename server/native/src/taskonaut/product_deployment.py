@@ -4,8 +4,6 @@ This is not a release controller. Production core transitions require the
 existing maintenance/release workflow, provisioned schemas and role fences.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from importlib import import_module, metadata
 

@@ -1,4 +1,4 @@
-import type { AgentGraphDefinitionOutput, GraphImport, GraphPortable } from "./generated/api"
+import type { AgentGraphDefinitionOutput, GraphBundleInput, GraphBundleImportRequest, GraphImport, GraphPortable } from "./generated/api"
 import { InterfaceError } from "./i18n.ts"
 import { equal, mergeFields, type RebaseConflict } from "./draft-rebase.ts"
 import { acceptsExclusiveInput, pruneDisconnectedHandoffs } from "./agent-graph-node-wiring-model.ts"
@@ -108,6 +108,25 @@ export function portableImportBody(raw: string, { expected_version, as_copy }: O
   if (!Number.isSafeInteger(expected_version) || expected_version < 0) throw new InterfaceError("editor.invalidVersion")
   const options = JSON.stringify({ expected_version, as_copy })
   return `${options.slice(0, -1)},"document":${raw}}`
+}
+
+export function parseImportDocument(raw: string): GraphBundleInput | GraphPortable {
+  let value: unknown
+  try { value = JSON.parse(raw) } catch { throw new InterfaceError("editor.invalidFile") }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new InterfaceError("editor.invalidFile")
+  if ("format" in value && (value as { format?: unknown }).format === "taskonaut-process-bundle") {
+    const bundle = value as Partial<GraphBundleInput>
+    if (bundle.version !== 1 || typeof bundle.exported_at !== "string" || !Array.isArray(bundle.processes)) {
+      throw new InterfaceError("editor.invalidFile")
+    }
+    return bundle as GraphBundleInput
+  }
+  return parsePortableDocument(raw)
+}
+
+export function bundleImportBody(raw: string, options: Omit<GraphBundleImportRequest, "document">): string {
+  const envelope = JSON.stringify(options)
+  return `${envelope.slice(0, -1)},"document":${raw}}`
 }
 
 /** A new external-event wait is unpinned: the author names the event, its item and the cycle bound. */

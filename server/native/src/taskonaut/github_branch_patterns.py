@@ -1,7 +1,5 @@
 """Bounded GitHub classic-protection pathname matching; unsupported syntax fails closed."""
 
-from __future__ import annotations
-
 import re
 from typing import Literal
 

@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react"
 import { FileText, LoaderCircle, Paperclip, Upload, X } from "lucide-react"
 import { Button } from "@/components/ui"
 import { uploadFile as sendUpload, uploadSessionFile as sendSessionUpload } from "./generated/api"
-import { isFileDrag, isInlineImage, receiveFileDrop } from "./attachment-files"
+import { isFileDrag, isInlineImage, receiveFileDrop, receiveImagePaste } from "./attachment-files"
 import { AttachmentUploads, type DraftFile, type UploadedFile } from "./attachment-uploads"
 import { useI18n, formatNumber, localizedError } from "./i18n"
 import "./attachments.css"
@@ -34,10 +34,7 @@ export function useAttachments(onError: (message: unknown) => void) {
   }
 
   function paste(event: React.ClipboardEvent<HTMLElement>) {
-    const files = Array.from(event.clipboardData.items)
-      .filter(item => item.kind === "file" && item.type.startsWith("image/"))
-      .map(item => item.getAsFile()).filter((file): file is File => file !== null)
-    if (files.length) { event.preventDefault(); void add(files) }
+    receiveImagePaste(event, files => { void add(files) })
   }
 
   return { files, uploading: files.some(file => file.uploadState === "uploading"),

@@ -5,8 +5,6 @@ reports a terminal state, so a lost or refused RPC is reconciled, never retried
 as a new admission.
 """
 
-from __future__ import annotations
-
 import asyncio
 import logging
 from typing import TYPE_CHECKING

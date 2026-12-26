@@ -565,6 +565,39 @@ test("the process library leads with the exact workspace default and keeps unkno
     ["unavailable", "alpha", "default-graph", "zeta"])
 })
 
+test("authoring mode offers the newest published revision beside an older or unavailable pin", () => {
+  const catalog = [
+    revision("agent-graph", 12), revision("agent-graph", 13),
+    revision("default-graph", 4), revision("default-graph", 5),
+    revision("other", 2),
+  ]
+  const pinned = { id: "agent-graph", revision: 12 }
+  const workspaceDefault = { id: "default-graph", revision: 4 }
+  // Default mode preserves immutable pin suppression.
+  assert.deepEqual(graphChoices(catalog, [model], pinned, workspaceDefault).map(choice => choice.graph), [
+    workspaceDefault, pinned, { id: "other", revision: 2 },
+  ])
+  // Authoring mode offers newest published revisions while retaining the exact default and saved rows.
+  const authored = graphChoices(catalog, [model], pinned, workspaceDefault, [], [], true)
+  assert.deepEqual(authored.map(choice => [choice.graph.id, choice.graph.revision, choice.workspaceDefault, choice.available]), [
+    ["default-graph", 4, true, true],
+    ["agent-graph", 13, false, true],
+    ["agent-graph", 12, false, true],
+    ["default-graph", 5, false, true],
+    ["other", 2, false, true],
+  ])
+  // Already-newest pin is not duplicated, and an unavailable pin stays visible beside the newest row.
+  const current = graphChoices(catalog, [model], { id: "agent-graph", revision: 13 }, null, [], [], true)
+  assert.deepEqual(current.filter(choice => choice.graph.id === "agent-graph").map(choice => choice.graph.revision), [13])
+  const missing = graphChoices(catalog, [model], { id: "agent-graph", revision: 9 }, null, [], [], true)
+  assert.deepEqual(missing.filter(choice => choice.graph.id === "agent-graph").map(choice => [choice.graph.revision, choice.available]), [
+    [13, true], [9, false],
+  ])
+  // Even if the graph is hidden from the chooser, keeping the saved pin preserves its newer revision too.
+  const visible = visibleGraphChoices(authored, ["agent-graph"], pinned)
+  assert.deepEqual(visible.filter(choice => choice.graph.id === "agent-graph").map(choice => choice.graph.revision), [13, 12])
+})
+
 function memoryStorage(): DraftStorage & { values: Map<string, string> } {
   const values = new Map<string, string>()
   return {

@@ -1,94 +1,33 @@
 """Canonical finite context requests and host-observed collection results."""
 
-from __future__ import annotations
-
 import json
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import Field, JsonValue, model_validator
 
-from . import github, github_coding, gitlab, ironrag, youtrack_tools
-
-
-class FrozenModel(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", json_schema_serialization_defaults_required=True)
-
-
-class ContextLimits(FrozenModel):
-    requests: int = Field(gt=0, le=10000, strict=True)
-    pages: int = Field(gt=0, le=1000, strict=True)
-    items: int = Field(gt=0, le=100000, strict=True)
-    bytes: int = Field(gt=0, le=20000000, strict=True)
-    seconds: float = Field(gt=0, le=3600, allow_inf_nan=False)
-
-
-class FacetPolicy(FrozenModel):
-    name: str = Field(min_length=1, max_length=128)
-    required: bool = Field(strict=True)
-    max_age_seconds: float = Field(gt=0, allow_inf_nan=False)
-    refresh: Literal["input", "resume", "package"]
-    limits: ContextLimits
-
-
-class GitLabProject(FacetPolicy):
-    operation: Literal["gitlab_project"]
-    arguments: gitlab.Args
-
-
-class GitLabProjects(FacetPolicy):
-    operation: Literal["gitlab_projects"]
-    arguments: gitlab.Projects
-
-
-class GitLabBranch(FacetPolicy):
-    operation: Literal["gitlab_repository_branch"]
-    arguments: gitlab.Branch
-
-
-class GitLabTree(FacetPolicy):
-    operation: Literal["gitlab_repository_tree"]
-    arguments: gitlab.Tree
-
-
-class GitLabCommits(FacetPolicy):
-    operation: Literal["gitlab_repository_commits"]
-    arguments: gitlab.Commits
-
-
-class GitLabFile(FacetPolicy):
-    operation: Literal["gitlab_repository_file"]
-    arguments: gitlab.File
-
-
-class GitLabMergeRequests(FacetPolicy):
-    operation: Literal["gitlab_merge_requests"]
-    arguments: gitlab.MergeRequests
-
-
-class GitLabMergeRequest(FacetPolicy):
-    operation: Literal["gitlab_merge_request"]
-    arguments: gitlab.MergeRequest
-
-
-class GitLabMergeRequestDiffs(FacetPolicy):
-    operation: Literal["gitlab_merge_request_diffs"]
-    arguments: gitlab.Diffs
-
-
-class GitLabPipelines(FacetPolicy):
-    operation: Literal["gitlab_pipelines"]
-    arguments: gitlab.Pipelines
-
-
-class GitLabPipeline(FacetPolicy):
-    operation: Literal["gitlab_pipeline"]
-    arguments: gitlab.Pipeline
-
-
-class GitLabPipelineJobs(FacetPolicy):
-    operation: Literal["gitlab_pipeline_jobs"]
-    arguments: gitlab.Jobs
+from . import github, github_coding
+from .context_policy import ContextLimits, FacetPolicy, FrozenModel
+from .integrations.context import (
+    GitLabBranch,
+    GitLabCommits,
+    GitLabFile,
+    GitLabMergeRequest,
+    GitLabMergeRequestDiffs,
+    GitLabMergeRequests,
+    GitLabPipeline,
+    GitLabPipelineJobs,
+    GitLabPipelines,
+    GitLabProject,
+    GitLabProjects,
+    GitLabTree,
+    IronRAGRead,
+    IronRAGSearch,
+    YouTrackArticle,
+    YouTrackArticleSearch,
+    YouTrackIssue,
+    YouTrackIssueSearch,
+)
 
 
 class GitHubRepositories(FacetPolicy):
@@ -149,36 +88,6 @@ class GitHubWorkflowRuns(FacetPolicy):
 class GitHubWorkflowJobs(FacetPolicy):
     operation: Literal["github_workflow_jobs"]
     arguments: github.WorkflowJobs
-
-
-class YouTrackIssue(FacetPolicy):
-    operation: Literal["youtrack_issue_read"]
-    arguments: youtrack_tools.IssueRead
-
-
-class YouTrackArticle(FacetPolicy):
-    operation: Literal["youtrack_article_read"]
-    arguments: youtrack_tools.ArticleRead
-
-
-class YouTrackIssueSearch(FacetPolicy):
-    operation: Literal["youtrack_issue_search"]
-    arguments: youtrack_tools.Search
-
-
-class YouTrackArticleSearch(FacetPolicy):
-    operation: Literal["youtrack_article_search"]
-    arguments: youtrack_tools.Search
-
-
-class IronRAGRead(FacetPolicy):
-    operation: Literal["ironrag_read_document"]
-    arguments: ironrag.ReadDocument
-
-
-class IronRAGSearch(FacetPolicy):
-    operation: Literal["ironrag_search_documents"]
-    arguments: ironrag.SearchDocuments
 
 
 ContextFacet = Annotated[

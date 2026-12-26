@@ -6,8 +6,6 @@ https://docs.github.com/en/rest/commits/statuses
 No provider URL, redirect, pagination link, CLI or environment credential is used.
 """
 
-from __future__ import annotations
-
 import asyncio
 import copy
 import hashlib
@@ -222,15 +220,16 @@ class PullRequestService:
                 Message.session_id.in_(ids), Message.role.in_(["user", "assistant"]),
             ).subquery()
             messages = list(await db.scalars(select(Message).join(ranked, ranked.c.id == Message.id).where(ranked.c.position <= 100)))
-            from .message_sources import public_message
-            public_messages = [(row.session_id, (await public_message(self.runtime.database, db, row))[0]) for row in messages]
+            from .message_sources import public_messages
+            projected = await public_messages(self.runtime.database, db, messages)
         for row in links:
             try:
                 pr = parse_pr_url(row.url)
                 discovered[row.session_id][pr.url] = {"url": pr.url, "origin": "attached"}
             except HTTPException:
                 continue
-        for session_id, content in public_messages:
+        for row in messages:
+            content, _ = projected[row.id]
             for match in PR_MENTION.finditer(content):
                 # Do not treat a malicious longer path or identifier as a PR.
                 suffix = content[match.end():match.end() + 1]
@@ -240,7 +239,7 @@ class PullRequestService:
                     pr = parse_pr_url(match.group())
                 except HTTPException:
                     continue
-                found = discovered[session_id]
+                found = discovered[row.session_id]
                 if pr.url not in found and sum(x["origin"] == "mentioned" for x in found.values()) < 30:
                     found[pr.url] = {"url": pr.url, "origin": "mentioned"}
         return {sid: list(found.values()) for sid, found in discovered.items()}
@@ -664,6 +663,10 @@ PullRequestDetail = Annotated[
 ]
 
 
+_PULL_REQUEST_DETAIL = TypeAdapter(PullRequestDetail)
+_PULL_REQUEST_STATUSES = TypeAdapter(dict[str, list[PullRequestStatus]])
+
+
 class PullRequestStatusRequest(BaseModel):
     session_ids: list[str] = Field(max_length=100)
 
@@ -677,7 +680,7 @@ def routes(runtime: Runtime, actor, *, service: PullRequestService | None = None
         body: PullRequestStatusRequest, response: Response, user: User = Depends(actor),
     ) -> dict[str, list[PullRequestStatus]]:
         response.headers["Cache-Control"] = "no-store"
-        return TypeAdapter(dict[str, list[PullRequestStatus]]).validate_python(
+        return _PULL_REQUEST_STATUSES.validate_python(
             await service.statuses(user, list(dict.fromkeys(body.session_ids)))
         )
 
@@ -687,7 +690,7 @@ def routes(runtime: Runtime, actor, *, service: PullRequestService | None = None
         refresh: bool = False, tab: Tab = "overview", user: User = Depends(actor),
     ) -> PullRequestDetail:
         response.headers["Cache-Control"] = "no-store"
-        return TypeAdapter(PullRequestDetail).validate_python(
+        return _PULL_REQUEST_DETAIL.validate_python(
             await service.detail(user, session_id, url, tab, refresh)
         )
 

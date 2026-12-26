@@ -7,6 +7,7 @@ state, and another person's private run must not be readable.
 
 import asyncio
 import copy
+import hashlib
 import json
 import os
 import tempfile
@@ -23,7 +24,7 @@ from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from psycopg import sql
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 from test_graph_historical_integrity import OLD_GRAPH, historical_digest
 
 from taskonaut.acceptance_models import AcceptanceDispatch, AcceptanceSubmission
@@ -41,20 +42,25 @@ from taskonaut.database import Database
 from taskonaut.delegation_models import DelegatedSession
 from taskonaut.effects import confirm_effect
 from taskonaut.goal_models import Goal
+from taskonaut.message_source_repair import repair_page
+from taskonaut.message_sources import REFERENCE, REFERENCE_END
 from taskonaut.models import (
     Artifact,
     Base,
     Effect,
     Event,
     Message,
+    MessageSource,
     ProductTurnAuthority,
     Session,
     SessionPreference,
+    SlackThread,
     Turn,
     User,
 )
 from taskonaut.product_identity import ProductPrincipal
-from taskonaut.product_routes import ProductReadService, Reader, SearchTarget
+from taskonaut.product_machine import MachineOutputDenied
+from taskonaut.product_routes import CIPHER_CHARS, SEARCH_BATCH, ProductReadService, Reader, SearchTarget
 from taskonaut.product_routes import routes as history_routes
 from taskonaut.product_runs import routes
 from taskonaut.security import Security
@@ -542,6 +548,164 @@ class RunStatusTests(RunFixture):
         self.assertEqual(response.status_code, 404)
 
 
+class HistoryMessagePageTests(RunFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.service = ProductReadService(SimpleNamespace(database=self.database, product_identity=None))
+        messages = [
+            Message(session_id="session-a", turn_id="run-a", author_id="owner", role="user",
+                    identity=f"history-{i}", content=self.security.seal(f"body-{i}"))
+            for i in range(6)
+        ]
+        messages.append(Message(
+            session_id="session-b", turn_id="run-c", author_id="other", role="user",
+            identity="foreign-history", content=self.security.seal("foreign"),
+        ))
+        await self.seed(messages, [
+            MessageSource(message_identity=row.identity, kind="web", mirror=True,
+                          data=self.security.seal({"kind": "web"}))
+            for row in messages
+        ])
+
+    def source_reads(self):
+        reads = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().lower().startswith("select") and "taskonaut_message_sources" in statement.lower():
+                reads.append((statement, parameters))
+
+        event.listen(self.database.engine.sync_engine, "before_cursor_execute", capture)
+        self.addCleanup(event.remove, self.database.engine.sync_engine, "before_cursor_execute", capture)
+        return reads
+
+    async def test_source_reads_are_batched_and_limited_to_the_returned_page(self):
+        reads = self.source_reads()
+        counts = []
+        for limit in (1, 3, 5):
+            reads.clear()
+            page = await self.service.messages(Reader(self.owner), "session-a", "native", limit=limit)
+            self.assertEqual([row["content"] for row in page["messages"]],
+                             [f"body-{i}" for i in range(limit)])
+            self.assertTrue(page["has_more"])
+            self.assertEqual(page["next_offset"], limit)
+            counts.append(len(reads))
+            parameters = [value for _, values in reads for value in values]
+            self.assertNotIn(f"history-{limit}", parameters)
+            self.assertNotIn("foreign-history", parameters)
+        self.assertEqual(counts, [1, 1, 1], f"MessageSource SELECT counts by limit 1, 3, 5: {counts}")
+
+    async def test_search_reads_only_admitted_sources_and_keeps_latest_valid_match(self):
+        async with self.database.sessions.begin() as db:
+            (await db.get(MessageSource, "history-5")).data = self.security.seal("not json")
+        reads = self.source_reads()
+        result = await self.service.native_search(Reader(self.owner), "BODY", limit=10, offset=0)
+        self.assertTrue(result["search_limited"])
+        self.assertEqual([(row["id"], row["match"]["snippet"]) for row in result["sessions"]],
+                         [("session-a", "body-4")])
+        self.assertEqual(len(reads), 1)
+        self.assertCountEqual(reads[0][1], [f"history-{i}" for i in range(6)])
+
+    async def test_search_stops_before_reading_sources_outside_either_budget(self):
+        async with self.database.sessions() as db:
+            size = len(await db.scalar(select(Message.content).where(Message.identity == "history-5")))
+        reads = self.source_reads()
+        for budget, limit in (("SEARCH_ROWS", 2), ("SEARCH_BYTES", 2 * size)):
+            with self.subTest(budget=budget), patch(f"taskonaut.product_routes.{budget}", limit):
+                reads.clear()
+                result = await self.service.native_search(Reader(self.owner), "body-3", limit=10, offset=0)
+                self.assertEqual(result["sessions"], [])
+                self.assertTrue(result["search_limited"])
+                self.assertEqual(len(reads), 1)
+                self.assertCountEqual(reads[0][1], ["history-5", "history-4"])
+
+    async def test_search_rechecks_live_access_between_partitions(self):
+        await self.seed([
+            Message(session_id="session-a", turn_id="run-a", role="assistant",
+                    identity=f"recent-{i}", content=self.security.seal("recent"))
+            for i in range(SEARCH_BATCH)
+        ])
+        reads = self.source_reads()
+        original = self.database.allowed_session
+
+        async def revoke_after_first_read(*args, **kwargs):
+            if reads:
+                raise MachineOutputDenied()
+            return await original(*args, **kwargs)
+
+        with patch.object(self.database, "allowed_session", revoke_after_first_read):
+            result = await self.service.native_search(Reader(self.owner), "body", limit=10, offset=0)
+        self.assertEqual(result["sessions"], [])
+        self.assertEqual(len(reads), 1)
+        self.assertCountEqual(reads[0][1], [f"recent-{i}" for i in range(SEARCH_BATCH)])
+
+    async def test_oversized_ciphertext_is_skipped_before_loading_provenance(self):
+        async with self.database.sessions.begin() as db:
+            row = await db.scalar(select(Message).where(Message.identity == "history-4"))
+            row.content = self.security.seal("x" * CIPHER_CHARS)
+        reads = self.source_reads()
+        reader = Reader(self.owner)
+        page = await self.service.messages(reader, "session-a", "native", offset=4)
+        oversized, last = page["messages"]
+        self.assertTrue(oversized["content_unavailable"])
+        self.assertEqual(last["content"], "body-5")
+        result = await self.service.native_search(reader, "body-3", limit=10, offset=0)
+        self.assertTrue(result["search_limited"])
+        self.assertEqual(result["sessions"][0]["match"]["snippet"], "body-3")
+        self.assertEqual(len(reads), 2)
+        for _, parameters in reads:
+            self.assertNotIn("history-4", parameters)
+
+    async def test_verified_slack_reference_is_not_public_or_searchable(self):
+        actor = User(id="slack:T1:U1", username="slack", display_name="Slack", password="unused", role="member")
+        admitted = turn("slack-run", "session-a", actor=actor.id)
+        context = {"team_id": "T1", "channel_id": "C1", "thread_ts": "1.0", "message_ts": "2.0"}
+        admitted.request_key = "slack-message:" + hashlib.sha256(json.dumps(["T1", "C1", "2.0"]).encode()).hexdigest()
+        thread = SlackThread(instance_id="workspace", session_id="session-a", team_id="T1",
+                             channel_id="C1", thread_ts="1.0")
+        content = "authored" + REFERENCE + json.dumps(context) + REFERENCE_END
+        await self.seed([actor], [admitted, thread], [
+            Message(session_id="session-a", turn_id=admitted.id, author_id=actor.id, role="user",
+                    identity=f"user:{admitted.id}", content=self.security.seal(content))
+        ])
+        reader = Reader(self.owner)
+        page = await self.service.messages(reader, "session-a", "native", offset=6)
+        message, = page["messages"]
+        self.assertEqual((message["content"], message["source"], message["source_timestamp"]),
+                         ("authored", "slack", "2.0"))
+        result = await self.service.native_search(reader, "message_ts", limit=10, offset=0)
+        self.assertFalse(result["search_limited"])
+        self.assertEqual(result["sessions"], [])
+        preview = await repair_page(self.database)
+        self.assertEqual(preview["messages"], [
+            {"message_id": message["id"], "session_id": "session-a", "action": "repair"},
+        ])
+        self.assertEqual((await repair_page(self.database, apply=True))["messages"], preview["messages"])
+        self.assertEqual((await repair_page(self.database))["messages"], [])
+        repaired = await self.service.messages(reader, "session-a", "native", offset=6)
+        self.assertEqual(repaired, page)
+
+    async def test_bad_rows_do_not_hide_healthy_neighbors(self):
+        async with self.database.sessions.begin() as db:
+            (await db.get(MessageSource, "history-1")).data = "not-a-fernet-token"
+            (await db.get(MessageSource, "history-2")).data = self.security.seal("not json")
+            row = await db.scalar(select(Message).where(Message.identity == "history-3"))
+            row.content = "not-a-fernet-token"
+        page = await self.service.messages(Reader(self.owner), "session-a", "native", limit=5)
+        rows = page["messages"]
+        self.assertEqual([row["content"] for row in rows], ["body-0", "", "", "", "body-4"])
+        self.assertEqual([row.get("content_unavailable", False) for row in rows],
+                         [False, True, True, True, False])
+        self.assertEqual([rows[0]["author_name"], rows[4]["author_name"]], ["Owner", "Owner"])
+        self.assertTrue(page["has_more"])
+
+    async def test_inaccessible_session_does_not_read_provenance(self):
+        reads = self.source_reads()
+        with self.assertRaises(HTTPException) as denied:
+            await self.service.messages(Reader(self.owner), "session-b", "native")
+        self.assertEqual(denied.exception.status_code, 404)
+        self.assertEqual(reads, [])
+
+
 class SessionPlacementTests(RunFixture):
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -591,6 +755,20 @@ class SessionPlacementTests(RunFixture):
             self.assertEqual((await client.get(path, params=query | {"source": "legacy"})).status_code, 422)
             for invalid in ([""], ["x" * 37], ["run-a"] * 101):
                 self.assertEqual((await client.get(path, params=query | {"turn_id": invalid})).status_code, 422)
+
+    async def test_history_routes_expose_only_the_canonical_legacy_surface(self):
+        app = FastAPI()
+        app.include_router(history_routes(self.service.runtime, lambda: self.owner))
+        paths = set(app.openapi()["paths"])
+        self.assertTrue({
+            "/api/history/sessions/{run_id}/messages",
+            "/api/history/sessions/{run_id}/messages/{message_id}",
+            "/api/history/sessions/{run_id}/children",
+            "/api/history/sessions/{run_id}/read",
+        } <= paths)
+        self.assertFalse(any(path.startswith("/api/product/sessions") for path in paths))
+        self.assertNotIn("/api/product/search", paths)
+        self.assertNotIn("/api/product/folders", paths)
 
     async def test_personal_placement_keeps_authorized_ancestry_outside_the_page(self):
         service = self.service

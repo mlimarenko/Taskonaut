@@ -21,6 +21,7 @@ import { parseRouteHash } from "./route-hash"
 import { expectedBillingScope, personalCsvAccountId, reportStateDecision } from "./analytics-access"
 import { PersonalCsvButton, type PersonalCsvContext } from "./personal-csv-button"
 import { dollars, elapsed, finiteValue, spendCount } from "./analytics-format"
+import { UsdAmount } from "./usd-amount"
 import { combinedUserRows, modelHistory, partialCost, prStates, reportedCostPerMerge, sortUserRows, validPRDistribution } from "./analytics-data"
 import type { AnalyticsReport, ReportSummary, ReportUser, UserSort, UserSortKey } from "./analytics-data"
 import "./analytics.css"
@@ -35,7 +36,7 @@ type ReportState = ReportRequest & { data?: AnalyticsReport; billing?: BillingRe
 const allFilters: Filters = ALL_ANALYTICS_FILTERS
 const statuses = ANALYTICS_STATUSES
 const localDate = (value: string, timeZone?: string) => Number.isFinite(Date.parse(value)) ? formatDate(value, { dateStyle: "medium", timeStyle: "medium", timeZone }) : t("usage.notRecorded")
-const amountText = (value: string | null | undefined) => value == null || value === "" ? t("usage.unavailable") : dollars(Number(value))
+const amountText = (value: string | null | undefined) => value == null || value === "" ? t("usage.unavailable") : <UsdAmount value={value} />
 const costStateKey = {
   final: "usage.chargeFinal", estimated: "usage.chargeEstimated", pending: "usage.chargePending", missing: "usage.chargeMissing",
 } as const
@@ -127,6 +128,11 @@ function useReport(
   return { ...current, discard }
 }
 
+function standingAmount(value: string): string {
+  const numeric = Number(value)
+  return Number.isFinite(numeric) ? dollars(numeric) : `USD ${value}`
+}
+
 function StandingBudget({ budget }: { budget: NonNullable<BillingReport["standing_budget"]> }) {
   const { t } = useI18n()
   const reason = budget.block_reason === "incomplete_coverage" ? t("budget.reasonIncomplete")
@@ -134,27 +140,37 @@ function StandingBudget({ budget }: { budget: NonNullable<BillingReport["standin
     : budget.block_reason === "no_fitting_reservation" ? t("budget.reasonNoFit")
     : null
   const since = budget.since && Number.isFinite(Date.parse(budget.since)) ? new Date(budget.since).toISOString() : null
+  const hasAlert = budget.coverage === "incomplete" || budget.admission_blocked || budget.exhausted || budget.unknown_dispatched_count > 0 || (budget.coverage === "complete" && budget.remaining_usd === null)
   return <section className="analytics-section analytics-budget" aria-labelledby="standing-budget-heading">
     <h2 id="standing-budget-heading">{t("budget.title")}</h2>
-    <p>{t("budget.projection")}</p>
-    {budget.since !== null && <p>{t("budget.windowNotice")}</p>}
+    <p className="analytics-muted">{t("budget.projection")}</p>
     <dl className="analytics-budget-values">
-      <div><dt>{t("budget.ceiling")}</dt><dd>USD {budget.ceiling_usd}</dd></div>
-      <div><dt>{t("budget.actual")}{budget.coverage === "incomplete" ? t("budget.knownSubtotal") : ""}</dt><dd>USD {budget.settled_usd}</dd></div>
-      <div><dt>{t("budget.reservations")}</dt><dd>USD {budget.open_reservations_usd}</dd></div>
-      <div><dt>{t("budget.committed")}{budget.coverage === "incomplete" ? t("budget.knownSubtotal") : ""}</dt><dd>USD {budget.committed_usd}</dd></div>
-      <div><dt>{t("budget.remaining")}</dt><dd>{budget.coverage === "incomplete" || budget.remaining_usd === null ? t("usage.unavailable") : `USD ${budget.remaining_usd}`}</dd></div>
+      <div><dt>{t("budget.ceiling")}</dt><dd title={`USD ${budget.ceiling_usd}`}>{standingAmount(budget.ceiling_usd)}</dd></div>
+      <div><dt>{t("budget.actual")}{budget.coverage === "incomplete" ? t("budget.knownSubtotal") : ""}</dt><dd title={`USD ${budget.settled_usd}`}>{standingAmount(budget.settled_usd)}</dd></div>
+      <div><dt>{t("budget.reservations")}</dt><dd title={`USD ${budget.open_reservations_usd}`}>{standingAmount(budget.open_reservations_usd)}</dd></div>
+      <div><dt>{t("budget.committed")}{budget.coverage === "incomplete" ? t("budget.knownSubtotal") : ""}</dt><dd title={`USD ${budget.committed_usd}`}>{standingAmount(budget.committed_usd)}</dd></div>
+      <div><dt>{t("budget.remaining")}</dt><dd title={budget.remaining_usd === null ? undefined : `USD ${budget.remaining_usd}`}>{budget.coverage === "incomplete" || budget.remaining_usd === null ? t("usage.unavailable") : standingAmount(budget.remaining_usd)}</dd></div>
     </dl>
-    <p>{t(budget.coverage === "incomplete" ? "budget.incomplete" : "budget.complete")}</p>
-    {budget.coverage === "complete" && budget.remaining_usd === null && <p>{t("budget.remainingMissing")}</p>}
-    <p>{t("budget.unknownRequests", { count: budget.unknown_dispatched_count })}</p>
-    <p>{t("budget.subscriptionRequests", { count: budget.excluded_subscription_requests })}</p>
-    <p>{t(budget.admission_blocked ? "budget.admissionBlocked" : "budget.admissionNotBlocked")} {reason}</p>
-    <p>{t(budget.exhausted ? "budget.exhausted" : "budget.notExhausted")}</p>
-    <p>{t("budget.permissionNotice")}</p>
-    <p>{t("budget.accountingNotice")}</p>
-    <p>{t("budget.since")}: {budget.since === null ? t("budget.allHistory") : since ? <time dateTime={since} title={since}>{formatDate(since, { dateStyle: "medium", timeStyle: "long", timeZone: "UTC" })}</time> : t("budget.invalidTimestamp")}</p>
-    <p>{t("budget.digest")}: <code>{budget.budget_digest}</code></p>
+    {hasAlert && <div className="analytics-budget-alerts">
+      {budget.coverage === "incomplete" && <p className="analytics-warning" role="status">{t("budget.incomplete")}</p>}
+      {budget.coverage === "complete" && budget.remaining_usd === null && <p className="analytics-warning">{t("budget.remainingMissing")}</p>}
+      {budget.unknown_dispatched_count > 0 && <p className="analytics-warning">{t("budget.unknownRequests", { count: budget.unknown_dispatched_count })}</p>}
+      {budget.admission_blocked && <p className="analytics-warning" role="status">{t("budget.admissionBlocked")} {reason}</p>}
+      {budget.exhausted && <p className="analytics-warning" role="status">{t("budget.exhausted")}</p>}
+    </div>}
+    <details className="analytics-budget-details">
+      <summary>{t("budget.details")}</summary>
+      {budget.since !== null && <p>{t("budget.windowNotice")}</p>}
+      {budget.coverage !== "incomplete" && <p>{t("budget.complete")}</p>}
+      {budget.unknown_dispatched_count === 0 && <p>{t("budget.unknownRequests", { count: budget.unknown_dispatched_count })}</p>}
+      <p>{t("budget.subscriptionRequests", { count: budget.excluded_subscription_requests })}</p>
+      {!budget.admission_blocked && <p>{t("budget.admissionNotBlocked")} {reason}</p>}
+      {!budget.exhausted && <p>{t("budget.notExhausted")}</p>}
+      <p>{t("budget.permissionNotice")}</p>
+      <p>{t("budget.accountingNotice")}</p>
+      <p>{t("budget.since")}: {budget.since === null ? t("budget.allHistory") : since ? <time dateTime={since} title={since}>{formatDate(since, { dateStyle: "medium", timeStyle: "long", timeZone: "UTC" })}</time> : t("budget.invalidTimestamp")}</p>
+      <p>{t("budget.digest")}: <code>{budget.budget_digest}</code></p>
+    </details>
   </section>
 }
 
@@ -164,7 +180,7 @@ function ReportSelect({ label, value, onChange, options }: { label: string; valu
 
 function Cost({ row, compact = false }: { row: { cost_usd?: number | null; cost_usd_exact?: string | null; pricing_status?: string; unpriced_requests?: number; unpriced_turns?: number; unknown_request_turns?: number; capture_gap_turns?: number; cost_coverage?: number | null }; compact?: boolean }) {
   const { t } = useI18n()
-  return <><span title={row.cost_usd_exact ? t("usage.exactUsd", { value: row.cost_usd_exact }) : undefined}>{dollars(row.cost_usd)}</span>{finiteValue(row.cost_usd) && partialCost(row) && <small className="analytics-warning" title={t("usage.partialHint")}>{t(compact ? "usage.partial" : "usage.incomplete")}</small>}</>
+  return <><UsdAmount value={row.cost_usd} exact={row.cost_usd_exact} />{finiteValue(row.cost_usd) && partialCost(row) && <small className="analytics-warning" title={t("usage.partialHint")}>{t(compact ? "usage.partial" : "usage.incomplete")}</small>}</>
 }
 
 function CostCoverage({ data }: { data: AnalyticsReport }) {
@@ -359,7 +375,7 @@ function OverallReport({ data }: { data: AnalyticsReport }) {
   const prLine = { key: "prs_merged", label: t("usage.mergedRange"), line: true }
   return <>
     <AnalyticsMetrics items={[
-      [t("usage.modelSpend"), dollars(data.summary.cost_usd)],
+      [t("usage.modelSpend"), <UsdAmount value={data.summary.cost_usd} exact={data.summary.cost_usd_exact} />],
       [t("usage.requests"), spendCount(data.summary.requests), data.summary.unknown_requests || data.summary.unknown_request_turns ? t("usage.incomplete") : undefined],
       [t("usage.tokens"), spendCount(data.summary.total_tokens), finiteValue(data.summary.token_coverage) && data.summary.token_coverage < 1 ? t("usage.incomplete") : undefined],
     ]} /><CostCoverage data={data} />
@@ -431,7 +447,7 @@ export function UsersReport({ data, search, sort, onSort }: {
                 <TableCell>{spendCount(prAvailable ? row.prs_created : null)}</TableCell>
                 <TableCell>{prAvailable ? <PRDistribution row={row} /> : <span className="analytics-muted">{t("usage.unavailable")}</span>}</TableCell>
                 <TableCell>{spendCount(prAvailable ? row.prs_merged : null)}</TableCell>
-                <TableCell>{dollars(prAvailable ? reportedCostPerMerge(row) : null)}
+                <TableCell><UsdAmount value={prAvailable ? reportedCostPerMerge(row) : null} />
                   {prAvailable && reportedCostPerMerge(row) === null && <small>{t(row.prs_merged === 0 ? "usage.noMerges" : finiteValue(row.prs_merged) ? "usage.coverageIncomplete" : "usage.prDataUnavailable")}</small>}
                 </TableCell>
               </TableRow>)}
@@ -454,7 +470,7 @@ function UsageHistory({ data, exportUrl }: { data: AnalyticsReport; exportUrl: (
   return <>
     <section className="analytics-section">
       <h2>{t("usage.modelSpend")}</h2>
-      <strong className="analytics-total">{dollars(data.summary.cost_usd)}</strong>
+      <strong className="analytics-total"><UsdAmount value={data.summary.cost_usd} exact={data.summary.cost_usd_exact} /></strong>
       {data.by_model ? <>
         <AnalyticsLegend series={history.series} cumulative={history.cumulative} />
         <AnalyticsChart rows={history.rows} series={history.series} title={t("usage.spendChart")} money cumulative={history.cumulative} cumulativeKey="cumulative_cost_usd" />
@@ -467,7 +483,7 @@ function UsageHistory({ data, exportUrl }: { data: AnalyticsReport; exportUrl: (
         : <p className="analytics-status">{t("usage.noModels")}</p>}
     </section>
     <details className="analytics-breakdown"><summary>{t("usage.dailyBreakdown")}</summary><ReportTable label={t("usage.dailyBreakdown")} columns={[t("usage.dateUtc"), t("usage.requests"), t("usage.tokens"), t("usage.unpricedRequests"), t("usage.reportedCost"), t("usage.cumulativeSubtotal")]}>
-      {data.series.map(day => <TableRow key={day.date}><TableCell>{formatDate(day.date, { timeZone: "UTC", dateStyle: "medium" })}</TableCell><TableCell>{spendCount(day.requests)}</TableCell><TableCell>{spendCount(day.total_tokens)}</TableCell><TableCell>{spendCount(day.unpriced_requests)}</TableCell><TableCell><Cost row={day} /></TableCell><TableCell>{dollars(day.cumulative_cost_usd)}{day.cumulative_pricing_status === "partial" && <small className="analytics-warning">{t("usage.partial")}</small>}</TableCell></TableRow>)}
+      {data.series.map(day => <TableRow key={day.date}><TableCell>{formatDate(day.date, { timeZone: "UTC", dateStyle: "medium" })}</TableCell><TableCell>{spendCount(day.requests)}</TableCell><TableCell>{spendCount(day.total_tokens)}</TableCell><TableCell>{spendCount(day.unpriced_requests)}</TableCell><TableCell><Cost row={day} /></TableCell><TableCell><UsdAmount value={day.cumulative_cost_usd} />{day.cumulative_pricing_status === "partial" && <small className="analytics-warning">{t("usage.partial")}</small>}</TableCell></TableRow>)}
     </ReportTable></details>
   </>
 }
@@ -489,7 +505,7 @@ function TurnTable({ data, performance, onOffset, loading }: { data: AnalyticsRe
           <TableCell><small>{t("usage.receiptWorker")}: {elapsed(row.queue_pickup_ms ?? row.api_to_worker_ms)}</small>{row.queue_timing_status !== "measured" && <small>{timingReason(row.queue_timing_status)}</small>}<small>{t("usage.workerBroker")}: {elapsed(row.worker_to_broker_ms)}</small><small>{t("usage.brokerDispatch")}: {elapsed(row.broker_preparation_ms ?? row.broker_to_dispatch_ms)}</small>{row.broker_timing_status !== "measured" && <small>{timingReason(row.broker_timing_status)}</small>}</TableCell>
           <TableCell>{elapsed(row.computer_ready_ms)}<small>{stateLabel(row.computer_mode)}{row.computer_status ? ` · ${stateLabel(row.computer_status)}` : ""}</small><small>{timingReason(row.computer_timing_status)}</small></TableCell>
           <TableCell>{elapsed(row.total_ms)}<small>{t("usage.acceptedFinished")}: {elapsed(row.latency_ms)}</small></TableCell>
-        </> : <><TableCell>{spendCount(row.requests)}</TableCell><TableCell>{spendCount(row.total_tokens)}</TableCell><TableCell>{dollars(row.cost_usd)}<small>{stateLabel(row.pricing_status)}</small></TableCell></>}
+        </> : <><TableCell>{spendCount(row.requests)}</TableCell><TableCell>{spendCount(row.total_tokens)}</TableCell><TableCell><UsdAmount value={row.cost_usd} /><small>{stateLabel(row.pricing_status)}</small></TableCell></>}
       </TableRow>)}
     </ReportTable>
     <ReportPager label="usage.turnPage" offset={data.offset} limit={data.limit}
@@ -703,7 +719,7 @@ export function AnalyticsPage({ kind, productMode, role, headingRef }: { kind: R
           {admin && acceptedBilling?.standing_budget && <StandingBudget budget={acceptedBilling.standing_budget} />}
           {kind === "performance" ? <>
             <PerformanceReport data={acceptedActivity!} empty={emptyReport} filtered={filtersActive} />
-            {!emptyReport && <ProcessExplorer range={range} filters={filters} revision={revision} />}
+            <ProcessExplorer key={JSON.stringify({ range, filters })} range={range} filters={filters} revision={revision} />
           </> : activeView === "overall"
             ? admin ? <OverallReport data={acceptedActivity!} /> : <PersonalOverview billing={acceptedBilling!} csv={personalCsv} />
             : activeView === "users" ? <UsersReport data={acceptedActivity!} search={search} sort={userSort} onSort={setUserSort} />

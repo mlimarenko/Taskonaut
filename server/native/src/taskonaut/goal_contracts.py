@@ -4,15 +4,20 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Literal
 
+from app.connector_outcomes import GoalEffect
+from app.integrations.effects import OPERATION_EFFECTS
 from app.mcp_tools import MCP_NAMES, is_catalog_request
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import MISSING, AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .acceptance_contracts import (
     DeliverableKind,
+    DeliveryAcceptancePolicy,
     DeploymentAcceptancePolicy,
+    GitAcceptancePolicy,
     OperationAcceptancePolicy,
     OwnerAcceptancePolicy,
     RequiredDeliverable,
+    ReviewCompletion,
     RuntimeRequirement,
 )
 
@@ -21,7 +26,6 @@ OPERATOR_VERIFICATION_PHASES = frozenset({"runtime", "runnable", "operation"})
 # One truthful plan can exceed a terse chat message; the delivery objective and
 # its source artifact share this single bound.
 MAX_GOAL_OBJECTIVE_CHARS = 8000
-GoalEffect = Literal["read", "write", "publish", "deploy", "delete"]
 Target = Annotated[str, Field(min_length=1, max_length=550, pattern=r"^(?:grant|workspace):[^\s]+$")]
 
 
@@ -61,6 +65,8 @@ GOAL_CONTROL_TOOLS = frozenset({
 })
 WORKSPACE_TOOL_EFFECTS: dict[str, GoalEffect] = {
     "read_file": "read", "list_files": "read", "grep": "read",
+    "code_outline": "read", "code_find_references": "read",
+    "code_diagnostics": "read", "code_impact": "read",
     "write_file": "write", "edit_file": "write",
     "workspace_command": "write",
     # The browser is the session workspace's own surface: navigation and
@@ -73,21 +79,7 @@ WORKSPACE_TOOL_EFFECTS: dict[str, GoalEffect] = {
 }
 # Unlisted mutations are refused even if a connector later adds them to its catalog.
 CONNECTOR_WRITE_EFFECTS: dict[str, GoalEffect] = {
-    "gitlab_play_review_job": "deploy",
-    "gitlab_create_commit": "write",
-    "gitlab_api_write": "write",
-    "gitlab_create_merge_request": "publish", "gitlab_update_merge_request": "write",
-    "gitlab_comment_merge_request": "publish", "youtrack_article_create": "write",
-    "youtrack_article_update": "write",
-    "youtrack_issue_create": "write", "youtrack_issue_update": "write",
-    "youtrack_issue_comment": "publish",
-    "youtrack_issue_find_or_create": "write",
-    "youtrack_issue_claim": "write",
-    "youtrack_issue_stop": "write",
-    "youtrack_issue_settle": "write",
-    "youtrack_issue_close_duplicate": "write",
-    "gitlab_merge_merge_request": "publish", "gitlab_create_release": "publish",
-    "sonarqube_quality_gate_select": "write", "sonarqube_project_exclusions_set": "write",
+    **{name: rule.effect for name, rule in OPERATION_EFFECTS.items() if rule.goal_allowed},
     "slack_send": "publish", "slack_reply": "publish", "slack_edit_message": "write",
     "slack_delete_message": "delete", "slack_reaction": "write",
     "ssh_identity": "read", "ssh_service_status": "read", "ssh_journal": "read",
@@ -170,6 +162,46 @@ class EngineeringGoalTerms(BaseModel):
             raise ValueError("Only a target acceptance phase may carry target requirements.")
         return self
 
+    @property
+    def review_completion(self) -> ReviewCompletion | None:
+        if self.deployment is not None and self.deployment.review_completion is not MISSING:
+            return self.deployment.review_completion
+        return None
+
+    @model_validator(mode="after")
+    def review_completion_requires_runtime(self):
+        if self.review_completion is not None:
+            policy = self.acceptance_policy
+            if (self.acceptance_phase != "runtime" or self.deadline is None
+                    or not isinstance(policy, GitAcceptancePolicy) or policy.pipeline_source != "push"
+                    or set(self.allowed_effects) != {"read", "write"}):
+                raise ValueError("Review completion requires a deadline, runtime push checks and only read/write allowances.")
+        return self
+
+    @property
+    def plays_push_checks(self) -> bool:
+        if isinstance(self.acceptance_policy, DeliveryAcceptancePolicy):
+            push = self.acceptance_policy.default_branch_push
+            return push is not None and push.manual_check_jobs is not MISSING
+        return False
+
+    @model_validator(mode="after")
+    def manual_check_jobs_require_deploy(self):
+        if self.plays_push_checks and "deploy" not in self.allowed_effects:
+            raise ValueError("Default-branch push manual check jobs require the explicit deploy effect.")
+        return self
+
+    @model_validator(mode="after")
+    def review_return_requires_deadline_and_grant_effects(self):
+        policy = self.acceptance_policy
+        if isinstance(policy, DeliveryAcceptancePolicy) and policy.review_return is not None:
+            if self.deadline is None or self.acceptance_phase != "source":
+                raise ValueError("Review return requires a finite deadline and source acceptance.")
+            if not {"read", "write", "publish"} <= set(self.allowed_effects):
+                raise ValueError(
+                    "Review return requires explicit read, write and publish allowances.")
+        return self
+
     @field_validator("allowed_targets", "allowed_effects")
     @classmethod
     def unique_values(cls, values: tuple) -> tuple:
@@ -179,6 +211,29 @@ class EngineeringGoalTerms(BaseModel):
 
     def expired(self, at: datetime) -> bool:
         return self.deadline is not None and at >= self.deadline
+
+
+class FolderDelivery(BaseModel):
+    """Owner-configured defaults for an explicitly selected reviewed goal."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    folder_id: str = Field(min_length=1, max_length=36)
+    graph_id: str = Field(min_length=1, max_length=64)
+    revision: int = Field(strict=True, ge=1)
+    terms: EngineeringGoalTerms
+
+    @model_validator(mode="after")
+    def reviewed_source(self):
+        policy = self.terms.acceptance_policy
+        if (not isinstance(policy, DeliveryAcceptancePolicy) or self.terms.acceptance_phase != "source"
+                or not policy.expected_target_protected or self.terms.deadline is None
+                or not {"read", "write", "publish"} <= set(self.terms.allowed_effects)
+                or "delete" in self.terms.allowed_effects):
+            raise ValueError("Folder delivery requires protected, time-bounded reviewed source terms.")
+        if f"grant:{policy.grant_id}" not in self.terms.allowed_targets:
+            raise ValueError("Folder delivery must include its GitLab grant in allowed targets.")
+        return self
 
 
 class GoalContractSnapshot(BaseModel):

@@ -43,14 +43,12 @@ are read on every check when present. Upstream IdP revocation still follows the
 existing validated assertion/cookie policy; this is not an IdP introspection API.
 """
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -70,6 +68,8 @@ from .models import User
 if TYPE_CHECKING:
     from app.config import Settings as ProductSettings
 
+
+ACCESS_CHANGED_MESSAGE = "Your access changed. Sign in again."
 
 class ProductAuthorityBusy(SQLAlchemyError):
     """A transient gate wait, never an authorization denial or permission change."""
@@ -222,7 +222,7 @@ class ProductIdentityAdapter:
         return f'"{self.schema}"."{name}"' if self.schema else f'"{name}"'
 
     @asynccontextmanager
-    async def _reader(self, engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
+    async def _reader(self, engine: AsyncEngine) -> AsyncGenerator[AsyncSession]:
         async with engine.connect() as connection, connection.begin():
             if engine.dialect.name == "postgresql":
                 await connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -565,7 +565,7 @@ class ProductIdentityAdapter:
         else:
             principal = await self.current(info["user_id"])
             if principal.native_auth_version != info["auth_version"] or principal.role != info["role"]:
-                raise HTTPException(401, "Your access changed. Sign in again.")
+                raise HTTPException(401, ACCESS_CHANGED_MESSAGE)
         if method in {"oidc", "cloudflare"} and principal.email != info["identity"]["email"].strip().lower():
             raise HTTPException(401, "The product identity mapping changed.")
         if principal.method != method:
@@ -735,7 +735,7 @@ class ProductIdentityAdapter:
         if principal.kind != "local" and user.username != username:
             raise HTTPException(409, "Product identity conflicts with an existing native account.")
         if not user.enabled or user.auth_version != principal.native_auth_version:
-            raise HTTPException(401, "Your access changed. Sign in again.")
+            raise HTTPException(401, ACCESS_CHANGED_MESSAGE)
         # Request-only values must never flush over a concurrent profile/revocation
         # write. The response middleware rechecks this original grant after awaits.
         db.expunge(user)
@@ -761,7 +761,7 @@ class ProductIdentityAdapter:
             user = await db.scalar(select(User).where(User.id == fresh.id).with_for_update()
                                    .execution_options(populate_existing=True))
             if not user or not user.enabled or user.auth_version != fresh.native_auth_version:
-                raise HTTPException(401, "Your access changed. Sign in again.")
+                raise HTTPException(401, ACCESS_CHANGED_MESSAGE)
             granted = cast(_GrantedUser, user)
             granted.product_grant = fresh.grant
             granted.product_principal = fresh

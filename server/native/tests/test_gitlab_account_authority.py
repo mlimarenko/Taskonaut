@@ -46,7 +46,7 @@ NAMES = {
 
 
 class AccountAuthorityFixture(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
+    async def asyncSetUp(self, *, pin_generic_api=True):
         from app.capabilities import CapabilityDescriptor
         from app.connectors import TOOLS
 
@@ -55,7 +55,8 @@ class AccountAuthorityFixture(unittest.IsolatedAsyncioTestCase):
         # fixture classification and restore it after each case. Capability
         # refusal cases keep the production classification.
         pin_generic = (
-            "unknown_and_inference" not in self._testMethodName
+            pin_generic_api
+            and "unknown_and_inference" not in self._testMethodName
             and "refusal_preserves" not in self._testMethodName
         )
         operations = (
@@ -165,7 +166,7 @@ class AccountAuthorityFixture(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(f"Unexpected synthetic GitLab request: {request.method} {path}")
 
         transport = httpx.MockTransport(respond)
-        self.client_patch = patch("app.gitlab.httpx.AsyncClient", side_effect=lambda **kw: original_client(transport=transport, **kw))
+        self.client_patch = patch("app.integrations.gitlab.httpx.AsyncClient", side_effect=lambda **kw: original_client(transport=transport, **kw))
         self.client_patch.start()
         self.addCleanup(self.client_patch.stop)
         self.original_client = original_client

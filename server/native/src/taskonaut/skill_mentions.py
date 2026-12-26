@@ -4,8 +4,6 @@ The API authors the display name/icon from the authorized catalog. The marker is
 never an HTML link and never contains instructions or credentials.
 """
 
-from __future__ import annotations
-
 import re
 from dataclasses import dataclass
 from urllib.parse import quote, unquote

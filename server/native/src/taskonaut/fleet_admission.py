@@ -1,7 +1,5 @@
 """Keep a sealed service generation sealed across process restarts."""
 
-from __future__ import annotations
-
 import asyncio
 import os
 import re
@@ -89,6 +87,9 @@ class FleetAdmission:
         with product.store.connect() as connection:
             connection.check_owner()
             registry = FleetRegistry(connection.raw, schema=self.schema)
+            # One existence probe resolves both optional tables for this
+            # observation; the scope and adoption reads reuse the result.
+            registry.probe_installed()
             scope = registry.scope(product.settings.taskonaut_database_schema, lock=starting)
             if scope is None or not scope["enabled"]:
                 if self.required or self.registered:

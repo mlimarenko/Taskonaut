@@ -1,11 +1,13 @@
 import React from "react"
-import { Button } from "@/components/ui"
+import { Button, TableCell, TableHead, TableRow } from "@/components/ui"
 import type { GraphStep } from "./generated/api"
 import { formatDate, formatNumber, useI18n } from "./i18n"
 import { formatDuration } from "./agent-graph-run-presentation"
+import { ProductRecordTable } from "./product-list"
 import {
-  buildRunTimeline, timelinePoint, timelinePosition, type ProductRunWindow, type RunTimeline,
-  type RunWork, type TimelineAttempt, type TimelineOperation, type TimelineVisit,
+  buildRunTimeline, connectorAttemptCopy, connectorTiming, timelinePoint, timelinePosition,
+  type ProductRunWindow, type RunTimeline, type RunWork, type TimelineAttempt,
+  type TimelineConnectorAttempt, type TimelineOperation, type TimelineVisit,
 } from "./agent-graph-timeline-model"
 import { toolLabel } from "./tool-labels"
 
@@ -81,6 +83,46 @@ function ModelInterval({ attempt, timeline }: { attempt: TimelineAttempt; timeli
   </li>
 }
 
+function ConnectorWaitInterval({ attempt, timeline }: { attempt: TimelineConnectorAttempt; timeline: RunTimeline }) {
+  const { t, locale } = useI18n()
+  const copy = connectorAttemptCopy(locale)
+  const missing = attempt.waitInconsistent ? t("graphRun.timelineEndBeforeStart")
+    : attempt.waitBeforeMs === null ? t("workspace.notRecorded") : formatDuration(attempt.waitBeforeMs)
+  return <li data-kind="connector-wait">
+    <span className="agent-graph-timeline-interval-title">
+      <span>{copy.timeline.wait}</span>
+      <span className={attempt.waitInconsistent || attempt.waitBeforeMs === null ? "agent-graph-timeline-span is-unknown" : "agent-graph-timeline-span"}>
+        {missing}
+      </span>
+    </span>
+    {attempt.waitBeforeMs !== null && !attempt.waitInconsistent && <IntervalTrack timeline={timeline}
+      start={attempt.waitStart} end={attempt.waitEnd} className="is-operation" />}
+  </li>
+}
+
+function ConnectorAttemptInterval({ attempt, timeline }: { attempt: TimelineConnectorAttempt; timeline: RunTimeline }) {
+  const { t, locale } = useI18n()
+  const copy = connectorAttemptCopy(locale)
+  const end = attempt.endKnown ? attempt.end : null
+  const details = [
+    copy.outcomes[attempt.outcome],
+    attempt.reason ? copy.reasons[attempt.reason] : null,
+    attempt.statusCode === null ? null : `HTTP ${formatNumber(attempt.statusCode)}`,
+  ].filter((part): part is string => part !== null).join(" · ")
+  return <li data-kind="connector">
+    <span className="agent-graph-timeline-interval-title">
+      <span>{copy.timeline.attempt(formatNumber(attempt.attempt))} · {details}</span>
+      <span className={end === null || attempt.inconsistent ? "agent-graph-timeline-span is-unknown" : "agent-graph-timeline-span"}>
+        {attempt.inconsistent ? t("graphRun.timelineEndBeforeStart") : spanText(t, attempt.start, end)}
+      </span>
+    </span>
+    {!attempt.inconsistent && <IntervalTrack timeline={timeline} start={attempt.start} end={end} className="is-attempt" />}
+    {attempt.outcome === "retry" && attempt.retryAt !== null && <span className="agent-graph-timeline-observation">
+      {copy.timeline.planned(formatDate(attempt.retryAt, { dateStyle: "medium", timeStyle: "medium" }))}
+    </span>}
+  </li>
+}
+
 function OperationInterval({ operation, timeline, label }: {
   operation: TimelineOperation
   timeline: RunTimeline
@@ -132,8 +174,12 @@ function VisitRow({ visit, timeline, label, selected, onSelect }: {
         {t("graphRun.timelineObservedAt", { time: clockText(t, visit.observedAt) })}
       </span>}
     </Button>
-    {(visit.attempts.length > 0 || visit.operations.length > 0) && <ul className="agent-graph-timeline-intervals">
+    {(visit.attempts.length > 0 || visit.connectorAttempts.length > 0 || visit.operations.length > 0) && <ul className="agent-graph-timeline-intervals">
       {visit.attempts.map(attempt => <ModelInterval key={attempt.id} attempt={attempt} timeline={timeline} />)}
+      {visit.connectorAttempts.map(attempt => <React.Fragment key={`connector-${attempt.attempt}`}>
+        {attempt.waitExpected && <ConnectorWaitInterval attempt={attempt} timeline={timeline} />}
+        <ConnectorAttemptInterval attempt={attempt} timeline={timeline} />
+      </React.Fragment>)}
       {visit.operations.map(operation => <OperationInterval key={`${operation.turnId}:${operation.kind}:${operation.id}`} operation={operation}
         timeline={timeline} label={operation.kind === "tool" ? toolLabel(operation.name) : operation.name} />)}
     </ul>}
@@ -150,7 +196,8 @@ export function AgentGraphTimeline({ steps, work, turnId, runWindow, open, selec
   labelFor: (step: GraphStep) => string
   onSelect: (ordinal: number) => void
 }) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
+  const copy = connectorAttemptCopy(locale)
   const timeline = buildRunTimeline({ steps, work, turnId, window: runWindow, open })
   const labels = new Map(steps.map(step => [step.ordinal, labelFor(step)]))
   const start = timeline.domainStart
@@ -168,6 +215,13 @@ export function AgentGraphTimeline({ steps, work, turnId, runWindow, open, selec
         <div><dt>{t("graphRun.timelineSpan")}</dt>
           <dd>{timeline.durationMs !== null ? formatDuration(timeline.durationMs)
             : timeline.open ? t("graphRun.timelineSpanOpen") : t("graphRun.timelineUnknown")}</dd></div>
+        {timeline.connectorTime && <>
+          <div><dt>{copy.title}</dt><dd>{formatNumber(timeline.connectorTime.attempts)}</dd></div>
+          <div><dt>{copy.calls}</dt><dd>{timeline.connectorTime.callsMs === null
+            ? t("graphRun.timelineUnknown") : formatDuration(timeline.connectorTime.callsMs)}</dd></div>
+          <div><dt>{copy.wait}</dt><dd>{timeline.connectorTime.waitMs === null
+            ? t("graphRun.timelineUnknown") : formatDuration(timeline.connectorTime.waitMs)}</dd></div>
+        </>}
       </dl>
     </header>
     {timeline.admittedAt === null && <p className="muted" role="status">{t("graphRun.timelineNoStart")}</p>}
@@ -193,5 +247,42 @@ export function AgentGraphTimeline({ steps, work, turnId, runWindow, open, selec
       </ul>
     </section>}
     <p className="muted agent-graph-timeline-note">{t("graphRun.timelineScaleNote")}</p>
+    {timeline.connectorTime && <p className="muted agent-graph-timeline-note">{copy.note} {copy.parallelNote}</p>}
+  </section>
+}
+
+/** One visit's recorded connector calls and timing, shared by run history and the step inspector. */
+export function ConnectorAttemptDetails({ attempts }: { attempts: GraphStep["connector_attempts"] }) {
+  const { t, locale } = useI18n()
+  const copy = connectorAttemptCopy(locale)
+  const timing = connectorTiming(attempts)
+  if (!timing) return null
+  const timeText = (value: number) => formatDate(value, { dateStyle: "medium", timeStyle: "medium" })
+  const duration = (value: number | null, missing: string, inconsistent = false) =>
+    inconsistent ? t("graphRun.timelineEndBeforeStart") : value === null ? missing : formatDuration(value)
+  return <section aria-label={copy.title}>
+    <h4>{copy.title}</h4>
+    <dl>
+      <dt>{copy.attempts}</dt><dd>{formatNumber(timing.attempts)}</dd>
+      <dt>{copy.calls}</dt><dd>{duration(timing.callsMs, t("workspace.notRecorded"))}</dd>
+      <dt>{copy.wait}</dt><dd>{duration(timing.waitMs, t("workspace.notRecorded"))}</dd>
+      <dt>{copy.outcome}</dt><dd>{copy.outcomes[timing.latestOutcome]}</dd>
+      {timing.nextRetryAt !== null && <><dt>{copy.planned}</dt><dd>{timeText(timing.nextRetryAt)}</dd></>}
+    </dl>
+    <ProductRecordTable className="agent-graph-attempts" label={copy.title} headings={[
+      copy.columns.attempt, copy.columns.outcome, copy.columns.reason, copy.columns.status,
+      copy.columns.call, copy.columns.waitBefore, copy.columns.planned,
+    ]}>
+      {timing.rows.map(attempt => <TableRow key={attempt.attempt}>
+        <TableHead scope="row">{formatNumber(attempt.attempt)}</TableHead>
+        <TableCell>{copy.outcomes[attempt.outcome]}</TableCell>
+        <TableCell>{attempt.reason ? copy.reasons[attempt.reason] : copy.none}</TableCell>
+        <TableCell>{attempt.statusCode === null ? copy.none : `HTTP ${formatNumber(attempt.statusCode)}`}</TableCell>
+        <TableCell>{duration(attempt.callMs, copy.none, attempt.inconsistent)}</TableCell>
+        <TableCell>{attempt.waitExpected ? duration(attempt.waitBeforeMs, copy.none, attempt.waitInconsistent) : copy.none}</TableCell>
+        <TableCell>{attempt.outcome === "retry" && attempt.retryAt !== null ? timeText(attempt.retryAt) : copy.none}</TableCell>
+      </TableRow>)}
+    </ProductRecordTable>
+    <p className="muted">{copy.note}</p>
   </section>
 }

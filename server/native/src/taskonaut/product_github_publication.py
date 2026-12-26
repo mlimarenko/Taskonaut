@@ -1,11 +1,9 @@
 """Canonical publication schemas and safeguards on native intent/effect receipts."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -156,7 +154,7 @@ class Publications:
             raise ToolFailed("This publication attempt was refused or replaced. It will not dispatch a write.")
 
     @asynccontextmanager
-    async def attempt(self, ctx: RunContext[RunScope], kind: str, request) -> AsyncIterator[Operation]:
+    async def attempt(self, ctx: RunContext[RunScope], kind: str, request) -> AsyncGenerator[Operation]:
         row = await self.operation(ctx, kind, request)
         try:
             yield row

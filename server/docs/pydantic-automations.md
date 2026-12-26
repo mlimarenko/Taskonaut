@@ -147,6 +147,12 @@ project's Webhooks settings, and enable the required event types. An existing
 GitLab receiver without a connection binding needs explicit reauthorization;
 enrolling a connection alone does not activate anything.
 
+For reviews on open, select **Merge request**, set action to `open`, and
+put `main, release/*` in the target branch filter. The branch filter checks
+the source branch independently. A missing target never matches a target
+filter, even `*`. Use **Test event filters** to try both branches before
+enabling the automation.
+
 To start on a request in a comment, select **MR comment** and enter the exact
 `@username`. The mention must be in the prose of a new comment on an open MR,
 not in code, a quote or a link. Edits, system notes, bot comments and comments
@@ -155,6 +161,57 @@ from a different installation or project are ignored.
 Repeated deliveries of the same note in the receiver's retention window do not
 start another run, even if the delivery IDs differ. The graph receives the MR
 ID, IID, head SHA and note ID; none of them authorize a tool or a write.
+
+### Custom event connectors
+
+Choose **Generic webhook** and apply a connector description. For example,
+to handle only critical notifications grouped by severity, use this JSON:
+
+```json
+{
+  "name": "On-call alerts",
+  "envelope": {
+    "title": ["commonLabels", "alertname"],
+    "body": ["commonAnnotations", "summary"],
+    "state": ["status"],
+    "resource_id": ["groupKey"]
+  },
+  "events": [
+    {"id": "alert.firing", "label": "Critical alert", "where": [
+      {"path": ["status"], "one_of": ["firing"]},
+      {"path": ["commonLabels", "severity"], "one_of": ["critical"]}
+    ]},
+    {"id": "alert.resolved", "label": "Recovery", "where": [
+      {"path": ["status"], "one_of": ["resolved"]},
+      {"path": ["commonLabels", "severity"], "one_of": ["critical"]}
+    ]}
+  ]
+}
+```
+
+Select **Critical alert** and save paused. In the filter test, try
+`{"status":"firing","commonLabels":{"severity":"critical","alertname":"DatabaseDown"}}`.
+Change `critical` to `warning` or `firing` to `resolved`: neither should
+match. The test does not start a run. Configure the receiver, set the
+sender's URL and authentication, then enable the automation.
+
+- Each `path` lists JSON object keys, not expressions or array indexes.
+  Every condition must match. `one_of` accepts exact strings, safe integers
+  and booleans. Missing keys, `null` and a different type never match.
+  For grouped alerts the conditions apply to the notification as a whole,
+  not to each member of `alerts`.
+- `envelope` determines which fields reach the workflow. The selected ID
+  supplies the event type. Do not include credentials in the description or
+  sample. A connector supplies no tool permissions or typed graph inputs.
+- Paste the same description in another automation or a graph's event input.
+  If the graph declares inputs, pin the same connector, event and filters.
+  Each automation keeps its own copy and receiver secret. To handle recovery
+  too, add another trigger on the same connector and authentication. A
+  delivery matching two connector triggers is rejected with HTTP 422.
+  Schedule triggers can coexist with these event triggers.
+- A body-only HMAC uses the JSON payload for deduplication, not an unsigned
+  delivery header. Use Taskonaut HMAC to sign a distinct delivery ID when
+  identical payloads should start separate runs.
 
 ### Mapped webhook input
 
@@ -241,7 +298,7 @@ Admission selects the step from the trusted source, never from a request field:
   same node, and an explicit selection for that source is refused.
 - A connected event matches one declaration whose `connection_id` is the
   connection confirmed by verified ingress and whose event equals the authorized
-  trigger. A mapped webhook matches its exact authored event without a
+  trigger. A mapped webhook or custom connector matches its exact authored event without a
   connection. It cannot reach an instance-bound entry. A payload field, a
   sibling account, a full grant list or an API call never selects another
   source's step.

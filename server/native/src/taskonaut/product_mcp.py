@@ -1,7 +1,5 @@
 """Stateless Streamable HTTP for a personal Taskonaut client."""
 
-from __future__ import annotations
-
 import json
 import logging
 from typing import TYPE_CHECKING, Any, cast
@@ -33,6 +31,30 @@ def _request(context: ServerRequestContext[Any, Any]) -> Request:
 
 def _error(message: str) -> types.CallToolResult:
     return types.CallToolResult(is_error=True, content=[types.TextContent(text=message)])
+
+
+def _validation_message(error: ValidationError | RequestValidationError) -> str:
+    """Return bounded field paths and messages without echoing caller inputs."""
+    raw_errors = (
+        error.errors(include_url=False, include_context=False, include_input=False)
+        if isinstance(error, ValidationError)
+        else error.errors()
+    )
+    parts: list[str] = []
+    for item in raw_errors[:3]:
+        raw_loc = item.get("loc") or ()
+        loc_parts = [str(part) for part in raw_loc if isinstance(part, (str, int))]
+        if isinstance(error, RequestValidationError) and loc_parts and loc_parts[0] in {"body", "query"}:
+            loc_parts = loc_parts[1:]
+        loc = ".".join(loc_parts)[:64]
+        msg = " ".join(str(item.get("msg") or "Invalid value").split())[:120]
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    if not parts:
+        return "Check the tool arguments and try again."
+    text = "Invalid tool arguments: " + "; ".join(parts)
+    if len(text) > 400:
+        return text[:397] + "..."
+    return text
 
 
 class PersonalMcp:
@@ -72,8 +94,8 @@ class PersonalMcp:
             else:
                 result = await call_tool(self.runtime, reader, params.name, params.arguments or {}, portal=portal)
             text = json.dumps(result, ensure_ascii=False, allow_nan=False)
-        except (ValidationError, RequestValidationError):
-            return _error("Check the tool arguments and try again.")
+        except (ValidationError, RequestValidationError) as error:
+            return _error(_validation_message(error))
         except HTTPException as error:
             if error.status_code == 422:
                 return _error("Check the tool arguments and try again.")
@@ -82,7 +104,7 @@ class PersonalMcp:
             if error.status_code == 409:
                 return _error("Conflict. Check the current version or original request before retrying.")
             return _error("Taskonaut could not complete this operation.")
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - never expose provider exceptions to MCP clients
             # The MCP SDK otherwise forwards exception text, including provider details.
             logging.getLogger(__name__).error("MCP operation failed: %s", type(error).__name__)
             return _error("Taskonaut could not complete this operation.")

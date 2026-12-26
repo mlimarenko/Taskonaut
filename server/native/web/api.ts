@@ -225,9 +225,17 @@ async function probeAuthority(requestScope: string, requestCredential: string): 
   return next.csrf !== requestCredential
 }
 
+const abortedRequest = (error: unknown, signal?: AbortSignal | null) =>
+  Boolean(signal?.aborted) || (error instanceof Error && error.name === "AbortError")
+
+/** Chromium and Fetch reject transport interruptions as TypeError or NetworkError. */
+const transportFailure = (error: unknown) =>
+  error instanceof TypeError || (typeof error === "object" && error !== null && "name" in error
+    && (error.name === "TypeError" || error.name === "NetworkError"))
+
 /**
  * The single transport for /api: CSRF headers, one attempt, and ApiError on any
- * failure. Shared by the generated client (api-client.ts) and legacy api<T>().
+ * failure. Shared by the generated client (api-client.ts).
  * One attempt only: callers must not silently replay a possibly accepted write.
  * A 401/403 is checked against the current session before it is reported, which
  * lets an earlier tab follow a same-actor rotation without a page reload.
@@ -244,7 +252,7 @@ export async function send(input: string | Request, init: RequestInit = {}): Pro
   try {
     response = await (typeof input === "string" ? fetch(input, { ...init, headers }) : fetch(input))
   } catch (error) {
-    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error
+    if (abortedRequest(error, signal)) throw error
     const failure = new ApiError("", 0, "network")
     failure.traceId = traceIdOf(requestTraceId)
     throw failure
@@ -254,7 +262,7 @@ export async function send(input: string | Request, init: RequestInit = {}): Pro
   try {
     value = await response.json()
   } catch (error) {
-    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error
+    if (abortedRequest(error, signal)) throw error
     // Error pages and empty error bodies must retain their HTTP status. Never
     // show their raw text/HTML (which may contain proxy or backend details).
   }
@@ -276,7 +284,9 @@ export async function readJson(response: Response, signal?: AbortSignal | null):
   try {
     return await response.json()
   } catch (error) {
-    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error
+    if (abortedRequest(error, signal)) throw error
+    if (response.status >= 400) throw new ApiError("", response.status, "http")
+    if (transportFailure(error)) throw new ApiError("", 0, "network")
     throw new ApiError("", response.status, "response")
   }
 }
@@ -291,18 +301,4 @@ export async function sendJson(input: string | Request, init: RequestInit = {}):
     await readJson(response.clone(), typeof input === "string" ? init.signal : input.signal)
   }
   return response
-}
-
-/** Legacy: `T` is an unchecked cast. New code calls the generated SDK from ./generated/api. */
-export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers)
-  if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json")
-  const response = await send(`/api${path}`, { ...options, headers })
-  if (response.status === 204 || response.status === 205 || options.method === "HEAD") return undefined as T
-  return await readJson(response, options.signal) as T
-}
-
-/** Legacy: see apiRequest. */
-export function api<T>(path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
-  return apiRequest<T>(path, { method, signal, body: body === undefined ? undefined : JSON.stringify(body) })
 }

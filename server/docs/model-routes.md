@@ -59,6 +59,10 @@ route. Reading the catalog never grants a role or widens authority.
 | `selectable` | Defaults to `true`. `false` removes a route from new model choices without changing its execution authority |
 | `protocol` | `responses` (default) or `decisions`; an agent step accepts only `responses` |
 | `decision_bound` | Required for admitted Decisions inference; absent keeps the route visible but refused |
+| `supports_images` | Defaults to `false`. Admits validated inline user images on a gateway Responses route with an admitted native tariff window |
+| `thinking_enabled_by_default` | Defaults to `false`. Enables reasoning by default in the Responses model profile |
+| `supports_forced_tool_choice_with_thinking` | Defaults to `true`. Set `false` when the provider rejects forced tool choice with thinking enabled |
+| `send_reasoning_ids` | Defaults to `false`. Sends typed reasoning IDs so LiteLLM can resume a tool call after reasoning |
 
 Use `selectable: false` to stop offering a model without invalidating published
 graphs, saved entry choices or admitted runs. The catalog retains its descriptor
@@ -174,8 +178,11 @@ protected operating grant. Follow [Amend one operating API
 allowance](../deploy/docker/README.md#amend-one-operating-api-allowance); do not
 edit a running environment variable.
 
-In a serial root process draft, use `kind: "decision"` in the JSON editor to
-route the original request text. The node does not send results from earlier
+In an existing **Decision** step, select the model under **Task**. Use
+**Add choice** to define a criterion and its destination. See the
+[decision guide](../../docs/en/FLOWS.md#add-a-decision-choice).
+In a serial root process, `kind: "decision"` routes the original request
+text. The node does not send results from earlier
 nodes, steering messages, or attachments. For example, a node using the
 `classifier` alias is:
 
@@ -358,11 +365,21 @@ the user can select. Verify each effort through the gateway before enabling it.
 Included-only routes require an explicit effort, even as a fallback. Metered
 routes can use the provider default unless the node requires a specific effort.
 
-DeepSeek Flash thinking mode does not support forced tool choice. A Flash
-evidence decider must explicitly select `none` because it must record a decision
-first. With thinking enabled, Taskonaut keeps reasoning separate from assistant
-text so LiteLLM can return it with the tool result. The graph still validates
-the structured node result.
+Gateway Responses routes declare their provider-specific response capabilities
+explicitly instead of relying on a model name. Verify each capability through
+the gateway before enabling it. A route whose provider does not support forced
+tool choice with thinking sets `supports_forced_tool_choice_with_thinking: false`;
+an evidence decider on that route must explicitly select `none` because it must
+record a decision first. With `send_reasoning_ids` enabled, Taskonaut keeps
+reasoning separate from assistant text so LiteLLM can return it with the tool
+result. The graph still validates the structured node result. Image input
+requires both `supports_images: true` on the route and an admitted native tariff
+window.
+
+A route's `supports_forced_tool_choice_with_thinking: false` also lowers a
+`tool_choice: required` wire request to `auto` when the selected effort is not
+`none`, matching the Responses model profile; explicit forced tool dictionaries
+remain untouched and fail closed.
 
 An empty node tool list means no callable task tools. Tool lists narrow existing
 actor/connection grants; they do not create grants or place credentials in agent

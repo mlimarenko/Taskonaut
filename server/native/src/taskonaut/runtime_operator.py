@@ -1,7 +1,5 @@
 """Protected operator evidence ingress for native runtime acceptance."""
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import json
@@ -14,7 +12,7 @@ from pathlib import Path
 from .deployment_config import InstallationError, configuration, read_state
 
 
-def read_runtime_evidence(path: str | Path, expected_sha256: str) -> dict:
+def read_pinned_bytes(path: str | Path, expected_sha256: str) -> bytes:
     """Read one private, pinned file without following path components."""
     error = "The operator evidence file is unavailable, unsafe or does not match its digest."
     try:
@@ -55,6 +53,16 @@ def read_runtime_evidence(path: str | Path, expected_sha256: str) -> dict:
                 os.close(fd)
         finally:
             os.close(directory)
+        return content
+    except (OSError, ValueError, TypeError):
+        raise InstallationError(error) from None
+
+
+def parse_runtime_evidence(content: bytes) -> dict:
+    try:
+        if len(content) > 65536:
+            raise ValueError
+
         def object_pairs(pairs: list[tuple[str, object]]) -> dict:
             result = {}
             for key, value in pairs:
@@ -70,8 +78,12 @@ def read_runtime_evidence(path: str | Path, expected_sha256: str) -> dict:
         if not isinstance(evidence, dict):
             raise TypeError
         return evidence
-    except (OSError, ValueError, TypeError, UnicodeError):
-        raise InstallationError(error) from None
+    except (ValueError, TypeError, RecursionError):
+        raise InstallationError("The operator evidence is not a valid bounded JSON object.") from None
+
+
+def read_runtime_evidence(path: str | Path, expected_sha256: str) -> dict:
+    return parse_runtime_evidence(read_pinned_bytes(path, expected_sha256))
 
 
 @asynccontextmanager

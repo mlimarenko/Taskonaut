@@ -11,6 +11,17 @@ import {
 
 type Definition = AgentGraphDefinitionOutput
 
+test("required agent artifacts use the actual model output key and preserve unrelated fields", () => {
+  const producer = { ...createGraphNode("agent", "agent", "model"), outputs: ["note"] }
+  const source = buildGraph([producer], [edge("done", "agent", "done", null)])
+  const file = { node_id: "agent", id: "report", name: "result.md", type: "file" as const }
+  const required = connectArtifactOutput(source, file, [], true)
+  assert.deepEqual(required.nodes[0].outputs, ["note", "report"])
+  assert.deepEqual(connectArtifactOutput(required, file, [], true).nodes[0].outputs, ["note", "report"])
+  assert.deepEqual(connectArtifactOutput(required, file, [], false).nodes[0].outputs, ["note"])
+  assert.deepEqual(removeArtifactOutput(required, file.id), source)
+})
+
 const limits = { visits: 32, transitions: 32, model_steps: 100, inference_requests: 100, tool_calls: 256, deadline_seconds: 3600 }
 
 function edge(id: string, source: string, outcome: string, target: string | null) {

@@ -4,8 +4,6 @@ Provisioning is an explicit operator action. Runtime reads use the existing
 fleet-registry connection; this module creates no pools and changes no routing.
 """
 
-from __future__ import annotations
-
 import os
 import re
 from dataclasses import asdict, dataclass
@@ -97,9 +95,9 @@ class WorkerAdoption:
         self.registry, self.connection = registry, registry.connection
 
     def installed(self) -> bool:
-        return self.connection.execute(
-            "SELECT to_regclass(%s)", (self.registry.schema + ".worker_adoption",),
-        ).fetchone()[0] is not None
+        # The observation transaction batches both existence probes through
+        # the registry; every other caller still probes freshly at its read.
+        return self.registry.relation_exists("worker_adoption")
 
     def initialize(self) -> None:
         """Explicit extension of the admission schema; never called at startup."""

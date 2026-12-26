@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react"
+import React, { useEffect, useEffectEvent, useRef, useState } from "react"
 import { Button, Input } from "@/components/ui"
 import { getAgentGraphConnections, type GraphReference, type NewMessage } from "./generated/api"
 import { useResource } from "./settings-state"
@@ -32,8 +32,7 @@ export function useTaskConnections(
   const [issueDraft, setIssueDraft] = useState<{ key: string | null; value: string }>({ key: null, value: "" })
   const hydrated = useRef(false)
   const previousGraphKey = useRef("")
-  const onChangeRef = useRef(persistence?.onChange)
-  onChangeRef.current = persistence?.onChange
+  const clearPersistence = useEffectEvent(() => persistence?.onChange?.(null))
 
   useEffect(() => {
     if (!graphKey) return
@@ -48,7 +47,7 @@ export function useTaskConnections(
     if (previousGraphKey.current && previousGraphKey.current !== graphKey) {
       previousGraphKey.current = graphKey
       setIssueDraft({ key: issueScopeKey, value: "" })
-      onChangeRef.current?.(null)
+      clearPersistence()
     }
   }, [graphKey, issueScopeKey, persistence?.initial])
 
@@ -64,7 +63,7 @@ export function useTaskConnections(
   return { preview, issueText, issue, issueValid, grant, issueConnection: eligible.length === 1 ? eligible[0] : null,
     setIssue: (value: string) => {
       setIssueDraft({ key: issueScopeKey, value })
-      if (graphKey) onChangeRef.current?.(value ? { graphKey, value } : null)
+      if (graphKey) persistence?.onChange?.(value ? { graphKey, value } : null)
     } }
 }
 

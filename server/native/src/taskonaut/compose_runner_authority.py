@@ -15,8 +15,6 @@ and subject to the installation identity from its own runtime configuration, so
 current evidence from another installation on the same mount is still refused.
 """
 
-from __future__ import annotations
-
 import argparse
 import hashlib
 import json
@@ -35,6 +33,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from .runner_auth import AUDIENCE, RunnerAuthority
+
+INVALID_READINESS_DOCUMENT = "Invalid public readiness document"
 
 READINESS_SCHEMA = "taskonaut-runner-readiness-v1"
 PUBLIC_AUTHORITY_NAME = "runner-authority.json"
@@ -259,13 +259,13 @@ def read_public_readiness(
         raise ValueError("Public readiness must be a regular file")
     data = evidence.read_bytes()
     if not data or len(data) > READINESS_MAX_BYTES:
-        raise ValueError("Invalid public readiness document")
+        raise ValueError(INVALID_READINESS_DOCUMENT)
     try:
         document = json.loads(data)
     except ValueError as exc:
-        raise ValueError("Invalid public readiness document") from exc
+        raise ValueError(INVALID_READINESS_DOCUMENT) from exc
     if not isinstance(document, dict) or frozenset(document) != _READINESS_FIELDS:
-        raise ValueError("Invalid public readiness document")
+        raise ValueError(INVALID_READINESS_DOCUMENT)
     if document["schema"] != READINESS_SCHEMA:
         raise ValueError("Unsupported public readiness schema")
     for name in ("issuer", "subject"):

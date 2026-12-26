@@ -8,19 +8,11 @@
 .home-privacy-toggle { color: var(--ui-muted); font-size: 13px; min-height: 36px; padding-inline: 8px; }
 .home-privacy-toggle:hover { color: var(--ui-foreground); }
 .home-privacy-toggle[data-private="true"] { color: var(--ui-primary); background: var(--ui-secondary); }
-.home-starters { display: flex; flex-wrap: wrap; gap: 2px 6px; margin-block-start: 10px; }
-.home-starters[hidden] { display: none; }
-.home-starters > button {
-  justify-content: flex-start; min-height: 36px; height: auto; padding: 6px 12px;
-  gap: 9px; text-align: start; white-space: normal; font-size: 14px;
-}
-.home-starters > button > svg { width: 14px; height: 14px; color: var(--ui-muted); }
 @container chat-home (max-width: 440px) {
-  .home-starters:not([hidden]) { display: grid; }
-  .home-starters > button, .home-privacy-toggle { min-height: 44px; }
+  .home-privacy-toggle { min-height: 44px; }
 }
 @media (pointer: coarse) {
-  .home-starters > button, .home-privacy-toggle { min-height: 44px; }
+  .home-privacy-toggle { min-height: 44px; }
 }
 @media (max-width: 600px) {
   .home { padding-block-start: var(--mobile-nav-reserve); }

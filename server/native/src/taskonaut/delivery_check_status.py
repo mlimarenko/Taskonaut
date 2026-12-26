@@ -1,7 +1,5 @@
 """Read-only status of the local GitLab delivery check service."""
 
-from __future__ import annotations
-
 from pathlib import Path
 from typing import Literal
 

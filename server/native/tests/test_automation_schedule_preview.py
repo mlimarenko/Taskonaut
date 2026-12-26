@@ -234,6 +234,30 @@ class SchedulePreviewAssemblyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result["last_outcome"]["admitted_at"])
         self.assertEqual(result["last_outcome"]["recorded_at"], "2026-01-02T08:16:00+00:00")
 
+    async def test_last_receipt_projects_terminal_turn_status(self):
+        from taskonaut.models import Turn
+        from taskonaut.product_automation_models import ProductAutomationTurn
+
+        async with self.engine.begin() as connection:
+            await connection.run_sync(Turn.__table__.create)
+            await connection.run_sync(ProductAutomationTurn.__table__.create)
+        async with self.sessions.begin() as db:
+            db.add(Turn(
+                id="turn-1", session_id="sess-1", actor_id="owner", model="deepseek-flash",
+                status="completed", request_key="req-1", request_fingerprint="fp-1", prompt="sealed",
+                workflow_id="wf-1",
+            ))
+        occurrence = ProductAutomationOccurrence(
+            occurrence=f"native:{'a' * 32}:t1:2026-01-02T08:00:00+00:00", automation_id="a" * 32,
+            generation=1, source_revision=1, trigger_id="t1", owner_id="owner",
+            status="admitted", detail="Admitted to the native execution core.",
+            session_id="sess-1", turn_id="turn-1", created_at="2026-01-02T08:00:01+00:00",
+        )
+        result = await self.view(occurrence=occurrence)
+        self.assertEqual(result["last_outcome"]["outcome"], "admitted")
+        self.assertEqual(result["last_outcome"]["status"], "completed")
+        self.assertEqual(result["last_outcome"]["admitted_at"], "2026-01-02T08:00:01+00:00")
+
 
 class AutomationPreviewPinTests(unittest.IsolatedAsyncioTestCase):
     """The automation preview projects its own saved exact pin, not a catalog."""

@@ -41,15 +41,24 @@ html[data-brand-accent="teal"] .agent-graph-topology {
 }
 
 .agent-graph-topology-controls {
+  container-type: inline-size;
   grid-area: views;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  gap: 6px 10px;
+  min-block-size: 46px;
   padding: 6px 12px;
   border-bottom: 1px solid var(--ui-border);
   background: var(--agent-graph-surface);
+}
+.agent-graph-topology-primary {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 .agent-graph-topology-options,
 .agent-graph-topology-view-toggle {
@@ -57,6 +66,21 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   flex-wrap: wrap;
   align-items: center;
   gap: 2px;
+}
+.agent-graph-topology-options { gap: 6px; margin-inline-start: auto; min-width: 0; }
+.agent-graph-zoom { display: flex; align-items: center; font-variant-numeric: tabular-nums; }
+.agent-graph-zoom [data-slot="button"] { min-width: 36px; padding-inline: 6px; }
+.agent-graph-zoom [data-slot="button"]:nth-child(2) { min-width: 64px; }
+@container (max-width: 600px) {
+  .agent-graph-topology-options :is(.agent-graph-overview-toggle, .agent-graph-legend-toggle) {
+    min-width: 44px;
+    min-height: 44px;
+    padding-inline: 0;
+  }
+  .agent-graph-topology-options :is(.agent-graph-overview-toggle, .agent-graph-legend-toggle) > span { display: none; }
+}
+@media (any-pointer: coarse) {
+  .agent-graph-zoom [data-slot="button"] { min-width: 44px; min-height: 44px; }
 }
 .agent-graph-topology-view-toggle [data-slot="button"] {
   flex: none;
@@ -110,7 +134,21 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   pointer-events: none;
   content: "";
 }
+/* Clip the untransformed layout box so it cannot produce phantom scrollbars. */
+.agent-graph-topology-viewport[data-scaled] .agent-graph-pan-plane {
+  min-block-size: 0;
+  margin: auto;
+  overflow: clip;
+}
+.agent-graph-topology-viewport[data-scaled] .agent-graph-pan-plane::after { content: none; }
+.agent-graph-topology-viewport[data-scaled] .agent-graph-topology-canvas {
+  inset-inline-start: 0;
+  inset-block-start: 0;
+  margin: 0;
+  transform-origin: 0 0;
+}
 .agent-graph-legend-toggle:focus-visible,
+.agent-graph-overview-toggle:focus-visible,
 .agent-graph-legend-body:focus-visible,
 .agent-graph-topology-viewport:focus-visible {
   outline: 2px solid var(--ui-primary);
@@ -433,8 +471,9 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   background: color-mix(in srgb, var(--ui-danger) 12%, var(--ui-background));
 }
 .agent-graph-topology .agent-graph-node-unvisited {
-  opacity: 0.72;
-  border-style: dashed;
+  opacity: 1;
+  border: 1px dashed var(--ui-control-border);
+  background: var(--ui-subtle);
 }
 .agent-graph-node-badge-unvisited {
   color: var(--ui-muted);
@@ -494,7 +533,7 @@ svg[data-block-kind], .agent-graph-kind-key svg, .agent-graph-kind, .agent-graph
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.agent-graph-node-action, [data-emphasize-action] .agent-graph-node-name:has(+ .agent-graph-node-action) {
+.agent-graph-node-action {
   font-size: 12px;
   font-weight: 450;
   line-height: 16px;
@@ -505,8 +544,6 @@ svg[data-block-kind], .agent-graph-kind-key svg, .agent-graph-kind, .agent-graph
   overflow: hidden;
   text-overflow: ellipsis;
 }
-[data-emphasize-action] .agent-graph-node-name:has(+ .agent-graph-node-action) { order: 1; }
-[data-emphasize-action] .agent-graph-node-action { color: var(--ui-foreground); font-size: 13px; font-weight: 600; }
 .agent-graph-list-node .agent-graph-node-action { overflow-wrap: anywhere; }
 .agent-graph-node-icons {
   display: flex;
@@ -764,6 +801,7 @@ svg[data-block-kind], .agent-graph-kind-key svg, .agent-graph-kind, .agent-graph
   .agent-graph-node:focus-visible,
   .agent-graph-edge-caption:focus-visible,
   .agent-graph-legend-toggle:focus-visible,
+  .agent-graph-overview-toggle:focus-visible,
   .agent-graph-legend-body:focus-visible,
   .agent-graph-topology-viewport:focus-visible {
     outline: 3px solid Highlight;

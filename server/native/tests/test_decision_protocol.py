@@ -12,7 +12,7 @@ from openai import AsyncOpenAI
 from pydantic_ai.exceptions import ContentFilterError, UnexpectedModelBehavior
 from pydantic_ai.models.decision import ChoiceAnswer, ChoiceQuestion, DecisionRequest
 from pydantic_ai.models.openai_decisions import OpenAIDecisionsModel
-from pydantic_ai.providers.openai_decisions import OpenAIDecisionsProvider
+from pydantic_ai.providers.openai import OpenAIProvider
 
 BASE = "https://gateway.test/v1"
 MODEL = "gpt-6-luna"
@@ -58,7 +58,7 @@ class DecisionProtocolProof(unittest.IsolatedAsyncioTestCase):
             max_retries=0,
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
         )
-        provider = OpenAIDecisionsProvider(openai_client=client)
+        provider = OpenAIProvider(openai_client=client)
         return OpenAIDecisionsModel(MODEL, provider=provider), calls
 
     @staticmethod

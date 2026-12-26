@@ -12,18 +12,18 @@ product records (``taskonaut`` and ``uvicorn`` loggers) reach the exporter, so
 transport diagnostics cannot feed back into the log pipeline.
 """
 
-from __future__ import annotations
-
 import logging
 import os
 import threading
 from urllib.parse import urlsplit
 
 from opentelemetry.exporter.otlp.proto.http import Compression
-from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+from opentelemetry.instrumentation.log_utils import std_to_otel
+from opentelemetry.logs import LogRecord
 from opentelemetry.metrics import NoOpMeterProvider
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
 
 from .lens import LensSession
@@ -31,10 +31,10 @@ from .structured_logging import (
     JsonFormatter,
     RedactionFilter,
     _span_ids,
-    resource_attributes,
-    request_id,
     redact_text,
     redact_value,
+    request_id,
+    resource_attributes,
 )
 
 _REQUEST_BYTES = 256 * 1024
@@ -89,15 +89,25 @@ def _resource(environment: dict[str, str] | None = None) -> Resource:
 class _ProductRecords(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         name = record.name
-        return name == "taskonaut" or name.startswith("taskonaut.") or name.startswith("uvicorn")
+        return name == "taskonaut" or name.startswith(("taskonaut.", "uvicorn"))
 
 
-class _OtlpLogHandler(LoggingHandler):
+class _OtlpLogHandler(logging.Handler):
     """Translate one bounded product record without ambient exception text."""
 
-    @staticmethod
-    def _get_attributes(record: logging.LogRecord):
-        attributes: dict[str, object] = {}
+    def __init__(self, logger_provider: LoggerProvider):
+        super().__init__()
+        self.provider = logger_provider
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.provider.get_logger(record.name).emit(self._translate(record))
+        except Exception:  # noqa: BLE001 - optional telemetry must not break product requests
+            # Export failures must not leak the unfiltered record via handleError.
+            return
+
+    def _translate(self, record: logging.LogRecord) -> LogRecord:
+        attributes = {}
         fields = getattr(record, "taskonaut_fields", None)
         if isinstance(fields, dict):
             for key, value in fields.items():
@@ -116,7 +126,13 @@ class _OtlpLogHandler(LoggingHandler):
             attributes["span_id"] = span_id
         if request_id.get():
             attributes["request_id"] = request_id.get()
-        return attributes
+        return LogRecord(
+            timestamp=int(record.created * 1_000_000_000),
+            severity_number=std_to_otel(record.levelno),
+            severity_text=record.levelname,
+            body=self.format(record),
+            attributes=attributes,
+        )
 
 
 def _build(endpoint: str) -> tuple[LoggerProvider, logging.Handler]:
@@ -180,7 +196,7 @@ def configure() -> None:
 
 
 def shutdown() -> None:
-    global _PROVIDER, _HANDLER, _ENDPOINT
+    global _PROVIDER, _ENDPOINT
     with _LOCK:
         _detach_locked()
         if _PROVIDER is not None:

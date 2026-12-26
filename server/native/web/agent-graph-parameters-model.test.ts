@@ -53,6 +53,8 @@ test("false, zero and empty string stay real defaults", () => {
   assert.equal(setParameterDefault(boolean, true).default, false)
   assert.equal(setParameterDefault(integer, true).default, 0)
   assert.equal(setParameterDefault(string, true).default, "")
+  assert.equal(setParameterDefault({ ...integer, choices: [7, 8] }, true).default, 7)
+  assert.equal(setParameterDefault({ ...boolean, choices: [true] }, true).default, true)
   assert.equal(setParameterDefault(boolean, false).default, null)
 })
 

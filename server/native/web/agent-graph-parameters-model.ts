@@ -78,7 +78,7 @@ export function setParameterDefault(parameter: GraphParameter, enabled: boolean)
   if (!enabled) return { ...parameter, default: null }
   return {
     ...parameter,
-    default: parameter.type === "string" ? "" : parameter.type === "integer" ? 0 : false,
+    default: parameter.choices[0] ?? (parameter.type === "string" ? "" : parameter.type === "integer" ? 0 : false),
   }
 }
 

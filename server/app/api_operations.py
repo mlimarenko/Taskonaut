@@ -5,8 +5,6 @@ result. Paths stay inside the narrowed prefix, redirects are never followed and
 DELETE is not reachable from this module.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json as jsonlib
 import posixpath

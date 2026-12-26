@@ -9,11 +9,11 @@ from unittest.mock import AsyncMock, patch
 
 import httpx2
 from app.connector_errors import ConnectorError
-from app.ironrag import (
+from app.integrations.catalog import PROVIDER_METERED
+from app.integrations.ironrag import (
     MAX_RESPONSE_BYTES,
     MCP_OPERATION,
     PROTOCOL_VERSION,
-    PROVIDER_METERED,
     READS,
     SOURCE_KINDS,
     TOOLS,
@@ -82,7 +82,7 @@ class IronRAGStreamingTests(unittest.IsolatedAsyncioTestCase):
         client = _Client(upstream)
         adapter = IronRAG(SimpleNamespace())
 
-        with patch("app.ironrag.httpx2.AsyncClient", return_value=client):
+        with patch("app.integrations.ironrag.httpx2.AsyncClient", return_value=client):
             response = await adapter.request(
                 "POST", "/v1/mcp", credentials=CREDENTIALS, content=b"{}",
             )
@@ -102,7 +102,7 @@ class IronRAGStreamingTests(unittest.IsolatedAsyncioTestCase):
         client = _Client(upstream)
         adapter = IronRAG(SimpleNamespace())
 
-        with patch("app.ironrag.httpx2.AsyncClient", return_value=client):
+        with patch("app.integrations.ironrag.httpx2.AsyncClient", return_value=client):
             response = await adapter.request(
                 "POST", "/v1/mcp", credentials=CREDENTIALS, content=b"{}",
             )
@@ -120,7 +120,7 @@ class IronRAGStreamingTests(unittest.IsolatedAsyncioTestCase):
         client = _Client(upstream)
         adapter = IronRAG(SimpleNamespace())
 
-        with patch("app.ironrag.httpx2.AsyncClient", return_value=client):
+        with patch("app.integrations.ironrag.httpx2.AsyncClient", return_value=client):
             with self.assertRaises(ConnectorError) as error:
                 await adapter.request(
                     "POST", "/v1/mcp", credentials=CREDENTIALS, content=b"{}",
@@ -187,7 +187,7 @@ class IronRAGMCPTests(unittest.IsolatedAsyncioTestCase):
                 return original(**kwargs)
             return original(transport=httpx2.MockTransport(upstream), **kwargs)
 
-        self.client = patch("app.ironrag.httpx2.AsyncClient", side_effect=factory)
+        self.client = patch("app.integrations.ironrag.httpx2.AsyncClient", side_effect=factory)
         self.client.start()
         self.addCleanup(self.client.stop)
         adapter = IronRAG(SimpleNamespace(credentials=AsyncMock(return_value=MCP_CREDENTIALS)))

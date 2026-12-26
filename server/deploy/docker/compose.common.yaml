@@ -52,10 +52,10 @@ services:
             raise SystemExit(0)
         if enabled != "true" or platform.machine() != "x86_64":
             raise SystemExit("Set TASKONAUT_TOOLBOX_ENABLED=true only on Linux amd64.")
-        url = "https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/linux/amd64/toolbox"
+        url = "https://storage.googleapis.com/mcp-toolbox-for-databases/v1.21.0/linux/amd64/toolbox"
         def verified(path):
             with path.open("rb") as binary:
-                return hashlib.file_digest(binary, "sha256").hexdigest() == "b4bd7d2499822ad0274dc1d5a5a69c9230c870885e2501ed5670d76bdb76e1a9"
+                return hashlib.file_digest(binary, "sha256").hexdigest() == "0bcb17a6ba7090ab4d794668ce6f7d5b8899ccb51b446af8679fea22a8d1e4ca"
         if dest.exists() and verified(dest):
             raise SystemExit(0)
         dest.unlink(missing_ok=True)

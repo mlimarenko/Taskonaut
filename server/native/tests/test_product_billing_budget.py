@@ -343,6 +343,62 @@ class BillingBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["total"]["requests"], 2)
         self.assertEqual(report["coverage"]["deduplicated_observations"], 1)
 
+    async def test_native_admission_join_and_cross_midnight_counterpart_closure(self):
+        # Legacy row falls just before midnight; native row with admission falls just after midnight.
+        # Reading only day two must pull the cross-midnight legacy counterpart and attribute
+        # the charge to day one (legacy admission clock) without double-counting.
+        before = "2026-11-18T23:59:58+00:00"
+        after = "2026-11-19T00:00:02+00:00"
+        source = Path(self.directory.name) / "source.sqlite"
+        writer = create_async_engine(f"sqlite+aiosqlite:///{source}")
+        async with writer.begin() as conn:
+            await conn.execute(text(
+                "INSERT INTO model_requests VALUES ('cross-midnight', 'alice-model', :time, 'completed', 'alice', 'alice', '0.40')"
+            ), {"time": before})
+        await writer.dispose()
+        async with self.native.begin() as conn:
+            await conn.execute(text("INSERT INTO taskonaut_sessions VALUES ('cross-s', 'alice', 'shared')"))
+            await conn.execute(ProductInferenceRequest.__table__.insert().values(
+                id="cross-midnight", request_key="cross-native", logical_key="cross-midnight",
+                session_id="cross-s", turn_id="t1", actor_id="alice", authority_version="v",
+                model="alice-model", gateway_scope="g", key_hash="k", status="completed",
+                created_at=after, owner_pid=1, owner_started=after,
+            ))
+            await conn.execute(InferenceUsage.__table__.insert().values(
+                id="cross-native", request_key="cross-native", model="alice-model", created_at=after,
+                status="completed", session_id="cross-s", turn_id="t1", actor_id="alice",
+                provider_scope="g", cost_usd="0.40", cost_status="actual", cost_source="gateway",
+            ))
+            await conn.execute(ProductInferenceRequest.__table__.insert().values(
+                id="solo-adm", request_key="solo-native", logical_key="solo-adm",
+                session_id="cross-s", turn_id="t2", actor_id="alice", authority_version="v",
+                model="alice-model", gateway_scope="g", key_hash="k", status="completed",
+                created_at=after, owner_pid=1, owner_started=after,
+            ))
+            await conn.execute(InferenceUsage.__table__.insert().values(
+                id="solo-native", request_key="solo-native", model="alice-model", created_at=after,
+                status="completed", session_id="cross-s", turn_id="t2", actor_id="alice",
+                provider_scope="g", cost_usd="0.15", cost_status="actual", cost_source="gateway",
+                input_tokens=100, output_tokens=50, total_tokens=150,
+            ))
+        self.service.mappings = IdentityMappings("fixture", "synthetic", actors={
+            SourceRef("native", "alice"): "legacy:alice",
+        }, sessions={SourceRef("native", "cross-s"): "legacy:alice"})
+        self.service.observation_links = (ObservationLink(
+            SourceRef("legacy", "cross-midnight"), SourceRef("native", "cross-native"), "fixture", "v1",
+        ),)
+        day_one = await self.service.report(
+            preset="custom", start="2026-11-18T00:00:00Z", end="2026-11-19T00:00:00Z", viewer_id="alice",
+        )
+        day_two = await self.service.report(
+            preset="custom", start="2026-11-19T00:00:00Z", end="2026-11-20T00:00:00Z", viewer_id="alice",
+        )
+        self.assertEqual(day_one["total"]["spend"], "0.40")
+        self.assertEqual(day_one["total"]["requests"], 1)
+        self.assertEqual(day_two["total"]["spend"], "0.15")
+        self.assertEqual(day_two["total"]["requests"], 1)
+        self.assertEqual(day_two["total"]["total_tokens"], 150)
+
     async def test_blank_provenance_is_not_a_recorded_actual_cost(self):
         self.assertIsNone(actual_cost("0", "actual", " \t"))
         self.assertEqual(str(actual_cost("0", "actual", "gateway")), "0")

@@ -8,8 +8,6 @@ browser beacon calls it. Unknown fields are ignored and the body is capped
 before parsing.
 """
 
-from __future__ import annotations
-
 import json
 from typing import Any
 from urllib.parse import urlsplit
@@ -23,7 +21,6 @@ MAX_EVENTS = 50
 VITAL_METRICS = frozenset({"LCP", "CLS", "INP", "TTFB", "FCP"})
 VITAL_RATINGS = frozenset({"good", "needs-improvement", "poor"})
 ERROR_SOURCES = frozenset({"js", "api"})
-CONSENT_STATES = frozenset({"granted", "denied"})
 ERROR_TYPES = frozenset({"error", "rejection", "http", "network"})
 
 
@@ -72,10 +69,6 @@ def _emit(event: dict[str, Any]) -> None:
             route=route,
             status=status or 0, duration_ms=duration,
         )
-    elif kind == "consent":
-        state = event.get("state")
-        if isinstance(state, str) and state in CONSENT_STATES:
-            log_event("rum.consent", f"consent {state}", state=state)
     # Unknown event types and fields are ignored deliberately.
 
 
@@ -101,11 +94,13 @@ def same_origin(request: Request, origin: str | None, public_url: str = "") -> b
     return parsed.hostname == forwarded.hostname
 
 
-def routes(public_url: str = "") -> APIRouter:
+def routes(public_url: str = "", *, enabled: bool = True) -> APIRouter:
     router = APIRouter()
 
     @router.post("/api/telemetry/rum", include_in_schema=False, status_code=204)
     async def ingest(request: Request) -> Response:
+        if not enabled:
+            return Response(status_code=204)
         if not same_origin(request, request.headers.get("origin"), public_url):
             return Response(status_code=403)
         fetch_site = request.headers.get("sec-fetch-site")

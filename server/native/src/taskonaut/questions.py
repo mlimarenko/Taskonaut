@@ -1,14 +1,14 @@
 """Clarification answers and optional deadlines around the native deferred protocol."""
 
-from __future__ import annotations
-
 import json
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
-from pydantic_ai import ConversationTypeAdapter, DeferredToolRequests, DeferredToolResults
+from pydantic_ai import ConversationTypeAdapter, DeferredToolRequests
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import (
     TIMED_OUT,
     AskUserAnswer,
@@ -18,12 +18,32 @@ from pydantic_ai_harness.ask_user import (
 )
 from sqlalchemy import select
 
+from .contracts import DEFERRED_RESULTS
 from .models import Event, Session, Turn, User, now
 
 if TYPE_CHECKING:
     from .database import Database
 
 OPTIONAL_EVENT = "optional_question"
+ASK_USER_RESPONSE = TypeAdapter(AskUserResponse)
+
+
+def question_answers(
+    questions: Mapping[str, ToolCallPart], answers: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Resolve ordinary questions only; approvals and sign-in stay with their own handlers."""
+    calls = {}
+    for identity, value in answers.items():
+        call = questions.get(identity)
+        if call is None or call.tool_name != "ask_user_question":
+            raise HTTPException(422, "Unknown question.")
+        try:
+            calls[identity] = ask_user_result(
+                AskUserRequest.from_tool_call(call), ASK_USER_RESPONSE.validate_python(value),
+            )
+        except ValueError as error:
+            raise HTTPException(422, "Provide a valid response to each question.") from error
+    return calls
 
 
 def pending_questions(database: Database, turn: Turn) -> DeferredToolRequests | None:
@@ -55,7 +75,7 @@ def text_results(pending: DeferredToolRequests, value: str) -> dict[str, Any]:
         result = pending.build_results(calls={request.id: ask_user_result(request, response)})
     except ValueError:
         raise HTTPException(422, "Enter a nonempty text answer without control characters.") from None
-    return TypeAdapter(DeferredToolResults).dump_python(result, mode="json")
+    return DEFERRED_RESULTS.dump_python(result, mode="json")
 
 
 def optional_questions(pending: DeferredToolRequests | None) -> bool:
@@ -115,7 +135,7 @@ async def expire_deferred_requests(database: Database, *, after: int = 0) -> int
             )
             await database.resume(
                 actor, turn.session_id, turn.id, f"question-timeout:{turn.id}",
-                TypeAdapter(DeferredToolResults).dump_python(result, mode="json"),
+                DEFERRED_RESULTS.dump_python(result, mode="json"),
                 _trusted_wait_expiry=graph_wait,
             )
         except PermissionError:

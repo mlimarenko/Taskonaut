@@ -29,11 +29,31 @@ function IntegerValueField({ id, label, value, disabled, onChange, report }: {
     }} />
 }
 
-function ParameterValue({ type, label, value, disabled, onChange, report }: {
+function ParameterValue({ type, label, value, disabled, onChange, report, choices = [] }: {
+  choices?: GraphParameter["choices"]
   type: GraphParameter["type"]; label: string; value: GraphParameterValue; disabled: boolean
   onChange: (value: GraphParameterValue) => void; report: PendingChange
 }) {
   const id = useId()
+  const { t } = useI18n()
+  if (choices.length) {
+    const options = [...new Set(choices)]
+    const current = options.indexOf(value)
+    return <div className="ns-field"><Label htmlFor={id}>{label}</Label>
+      <Select value={String(current)} disabled={disabled} onValueChange={key => {
+        const next = options[Number(key)]
+        if (next !== undefined) onChange(next)
+      }}>
+        <SelectTrigger id={id} aria-invalid={current < 0}><SelectValue /></SelectTrigger>
+        <SelectContent>
+          {current < 0 && <SelectItem value="-1" disabled>{JSON.stringify(value)}</SelectItem>}
+          {options.map((choice, index) => <SelectItem key={index} value={String(index)}>
+            {choice === "" ? t("parameters.emptyString") : String(choice)}
+          </SelectItem>)}
+        </SelectContent>
+      </Select>
+    </div>
+  }
   if (type === "boolean") {
     return <div className="ns-field"><Label htmlFor={id}>{label}</Label>
       <Select value={String(value)} disabled={disabled} onValueChange={value => onChange(value === "true")}>
@@ -92,8 +112,11 @@ function ParameterRow({ parameter, parameters, definition, disabled, onChange, o
     </div>
     <label className="agent-graph-check"><Checkbox checked={parameter.required} onChange={event => onChange({ required: event.target.checked })} /><span>{t("parameters.required")}</span></label>
     <p className="ns-muted">{t("parameters.requiredHelp")}</p>
+    {parameter.type === "string" && parameter.choices.length === 0 && (
+      <label className="agent-graph-check"><Checkbox checked={Boolean(parameter.multiline)} onChange={event => onChange({ multiline: event.target.checked })} /><span>{t("parameters.multiline")}</span></label>
+    )}
     <label className="agent-graph-check"><Checkbox checked={parameter.default !== null} onChange={event => onChange(setParameterDefault(parameter, event.target.checked))} /><span>{t("parameters.useDefault")}</span></label>
-    {parameter.default !== null && <ParameterValue type={parameter.type} label={t("parameters.defaultValue")} value={parameter.default}
+    {parameter.default !== null && <ParameterValue type={parameter.type} choices={parameter.choices} label={t("parameters.defaultValue")} value={parameter.default}
       report={report} disabled={disabled} onChange={value => onChange(setParameterDefaultValue(parameter, value))} />}
     <section className="agent-graph-node-fields">
       <h3>{t("parameters.choices")}</h3>

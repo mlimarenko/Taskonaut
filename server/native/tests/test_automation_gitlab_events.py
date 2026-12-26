@@ -3,7 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from app.automation_sources import EVENT_CHOICES, EventTrigger, example
+from app.automation_sources import EVENT_CHOICES, EventTrigger, TriggerFilters, example
+from app.integrations.events import gitlab_extract
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -50,6 +51,25 @@ def delivery(payload, credential=RECEIVER_CREDENTIAL):
 
 
 class GitLabEventMatchingTests(unittest.TestCase):
+    def test_merge_request_matches_both_branches_on_the_verified_project(self):
+        trigger = EventTrigger(
+            provider="gitlab", event="merge_request", action="open", repository="org/app", repository_id=17,
+            filters=TriggerFilters(branches=("feature/*",), target_branches=("main", "release/*")),
+        )
+        source = definition(trigger)
+        payload = example(trigger, endpoint=ENDPOINT)
+        del payload["ref"]
+        mr = payload["object_attributes"]
+        mr["source_branch"] = "feature/invoice"
+        for target in ("main", "refs/heads/release/3", "develop", ""):
+            mr["target_branch"] = target
+            context = ProductAutomationEvents.match(source, "gitlab", payload, endpoint=ENDPOINT)
+            self.assertEqual(context is not None, target in {"main", "refs/heads/release/3"})
+        mr["target_branch"] = "main"
+        self.assertIsNone(ProductAutomationEvents.match(source, "gitlab", payload, endpoint="https://other.example"))
+        mr["source_branch"] = "unrelated"
+        self.assertIsNone(ProductAutomationEvents.match(source, "gitlab", payload, endpoint=ENDPOINT))
+
     def test_graph_editor_offers_gitlab_connector_events(self):
         service = SimpleNamespace(
             events=None,
@@ -116,9 +136,34 @@ class GitLabEventMatchingTests(unittest.TestCase):
             )
             self.assertEqual(context["item"], "org/app:7")
             self.assertEqual(context["url"].split("#")[0], ENDPOINT + "/org/app/-/merge_requests/7")
+        mr_mention = EventTrigger(provider="gitlab", event="merge_request", repository="org/app", repository_id=17, mention="@review-agent")
+        mr_payload = example(mr_mention, endpoint=ENDPOINT)
+        mr_payload["object_attributes"]["description"] = "Please @review-agent review this MR"
+        self.assertEqual(ProductAutomationEvents.match(definition(mr_mention), "gitlab", mr_payload, endpoint=ENDPOINT)["mention"], "@review-agent")
         with self.assertRaises(ValidationError):
-            EventTrigger(provider="gitlab", event="merge_request", repository="org/app", mention="@review-agent")
+            EventTrigger(provider="gitlab", event="merge_request", repository="org/app", mention="invalid-handle")
         self.assertNotIn("mention", EventTrigger(provider="session", event="message.posted").model_dump())
+
+    def test_gitlab_extract_and_universal_filters(self):
+        trigger = EventTrigger(
+            provider="gitlab",
+            event="merge_request",
+            repository="org/app",
+            repository_id=17,
+            filters=TriggerFilters(labels_any=("security",), branches=("feat/*",), exclude_authors=("renovate",)),
+        )
+        payload = example(trigger, endpoint=ENDPOINT)
+        payload["ref"] = "refs/heads/feat/auth"
+        payload["object_attributes"]["source_branch"] = "feat/auth"
+        payload["object_attributes"]["target_branch"] = "main"
+        payload["labels"] = [{"title": "Security"}]
+        event = gitlab_extract(trigger, payload)
+        self.assertIsNotNone(event)
+        self.assertEqual(event.labels, ("Security",))
+        self.assertEqual(event.ref.target_branch, "main")
+        self.assertIsNotNone(ProductAutomationEvents.match(definition(trigger), "gitlab", payload, endpoint=ENDPOINT))
+        payload["user"]["username"] = "renovate"
+        self.assertIsNone(ProductAutomationEvents.match(definition(trigger), "gitlab", payload, endpoint=ENDPOINT))
 
 
 class GitLabConnectedReceiverTests(unittest.IsolatedAsyncioTestCase):

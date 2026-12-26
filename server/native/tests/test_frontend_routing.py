@@ -71,6 +71,7 @@ class FrontendRoutingTests(unittest.IsolatedAsyncioTestCase):
         public = await self.client.get("/api/auth/config")
         self.assertEqual(public.status_code, 200)
         self.assertEqual(public.headers["content-type"], "application/json")
+        self.assertIs(public.json()["telemetry_enabled"], True)
 
     async def test_frontend_policy_requires_same_origin_fonts(self):
         response = await self.client.get("/")

@@ -1,7 +1,5 @@
 """Signed Slack edits/deletions update the transcript without creating new work."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re

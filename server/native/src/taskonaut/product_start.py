@@ -1,7 +1,5 @@
 """Selected native entrypoint; never imports app.main or a legacy executor."""
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import ipaddress
@@ -153,7 +151,9 @@ async def serve_worker(config: ProductConfig, control_socket: Path | None = None
         await runtime.close()
 
 
-async def prepare_native_schema(config: ProductConfig, *, apply: bool, preparation=None) -> dict[str, str]:
+async def prepare_native_schema(
+    config: ProductConfig, *, apply: bool, preparation=None, upgrade_harness: bool = False,
+) -> dict[str, str]:
     """Explicit baseline/verification; never starts a Runtime or an agent."""
     if config.product_mode != "existing" or not config.native_schema or not config.product_schema:
         raise ProductDeploymentError("Native schema commands require explicit existing-product schemas.")
@@ -198,7 +198,7 @@ async def prepare_native_schema(config: ProductConfig, *, apply: bool, preparati
             await stores.start(provision=True)
         else:
             await verify_native_schema(engine, schema=config.native_schema)
-            await stores.start()
+            await stores.start(upgrade=upgrade_harness)
             revision = "verified"
         await verify_source_continuation_fence(
             engine, source_schema=config.product_schema, native_schema=config.native_schema,

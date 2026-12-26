@@ -557,6 +557,11 @@ their durable admission and show a missing-observation status. Computer
 acquisition writes also remain best effort. Accounting for a turn is not a claim
 that every timing was captured.
 
+Browser diagnostics (`POST /api/telemetry/rum`) are enabled by default and
+governed by `TASKONAUT_TELEMETRY_ENABLED` (`telemetry_enabled` in
+`GET /api/auth/config`). Set `TASKONAUT_TELEMETRY_ENABLED=false` to disable
+collection and stop ingest logging.
+
 Roll out the native frontend, API, execution worker
 and broker together through the normal release process; no schema migration or
 new Temporal workflow commands are introduced. Existing history is not backfilled.
@@ -672,8 +677,49 @@ materialized update. A supplied `last_commit_id` must match the provider
 revision. Prepared patches still require explicit revisions. Text content is
 limited to 500,000 UTF-8 bytes per commit; paths, duplicate actions and
 unsupported fields are validated before dispatch.
+
 An engineering contract must permit the selected grant and `write`; file
 deletions additionally require `delete`.
+
+For a large range, read the file at the pinned SHA first with
+`gitlab_repository_file`. The read returns the whole-file `content_sha256` and,
+for its selected text, `range_sha256` over the exact returned UTF-8 lines.
+Use the literal form `replace_exact: {"anchor": "...", "replacement": "..."}` or
+the verified range form:
+
+```json
+{
+  "action": "update",
+  "file_path": "server/app/example.py",
+  "replace_exact": {
+    "start_line": 41,
+    "end_line": 58,
+    "range_sha256": "<range_sha256 from gitlab_repository_file>",
+    "file_sha256": "<whole-file content_sha256 from that read>",
+    "replacement": "replacement text"
+  }
+}
+```
+
+A range may give `file_sha256` from the pinned read instead of an explicit
+`last_commit_id`, or both; at least one is required. The server re-reads the
+pinned file at the commit base, verifies the whole-file digest and the exact
+inclusive line slice digest, rejects stale revisions and files, and combines
+non-overlapping literal and range edits for one file into a single verified
+update before the one commit POST. The read and write share the same UTF-8
+line boundaries, preserving CRLF and a missing final newline. Ambiguous anchors,
+out-of-range coordinates, mismatched digests and overlaps stop before dispatch.
+Prepared patches from `gitlab_prepare_commit` still require an explicit
+`last_commit_id`; `file_sha256` alone does not satisfy that prepared bundle.
+Terminal delivery still uses explicit content.
+
+Changing the `gitlab_create_commit` capability schema changes its pinned
+authority digest. Published graph definitions do not store that digest: new
+turns and admissions compute the new pin. An active graph admission created
+before this release retains the old pin and fails closed if it calls
+`gitlab_create_commit` afterwards, so let in-flight turns finish or re-admit
+them in a new turn after the server rollout; no graph republish is required.
+
 
 The host chooses a new `taskonaut/…` branch. The caller cannot select an existing or
 default destination branch, force-push or replace another branch's history.

@@ -4,6 +4,7 @@ import unittest
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx2
 from itsdangerous import URLSafeTimedSerializer
@@ -91,18 +92,45 @@ class BrokerAuthorityEnvelopeTests(unittest.TestCase):
                          .loads(token)["scope"]["grants"][0]["credential"], "")
 
     def test_denied_response_carries_only_typed_local_basis(self):
-        budget = _denied(InferenceAdmissionError("budget", basis="standing_budget"), 409)
+        with patch("taskonaut.product_inference_routes.log_event") as logged:
+            budget = _denied(
+                InferenceAdmissionError("The standing inference budget is exhausted.", basis="standing_budget"), 409,
+            )
+            incomplete = _denied(
+                InferenceAdmissionError("The standing inference budget has incomplete coverage.", basis="incomplete_coverage"),
+                409,
+            )
+            graph = _denied(
+                InferenceAdmissionError(
+                    "Product graph admission refused; no new model request was dispatched.",
+                    basis="graph_model_steps",
+                ),
+                409,
+            )
+            general = _denied(InferenceAdmissionError("secret-token=do-not-echo"), 409)
+            # A broker-supplied value that this worker does not know is never echoed.
+            unknown = _denied(SimpleNamespace(basis="provider_quota"), 409, reason="secret=raw")
+            scope_denied = _denied(None, 403, reason="scope_unauthorized")
         self.assertEqual(budget.headers["x-taskonaut-inference-denied"], "1")
         self.assertEqual(budget.headers["x-taskonaut-inference-basis"], "standing_budget")
-        incomplete = _denied(InferenceAdmissionError("coverage", basis="incomplete_coverage"), 409)
         self.assertEqual(incomplete.headers["x-taskonaut-inference-basis"], "incomplete_coverage")
-        graph = _denied(InferenceAdmissionError("graph", basis="graph_model_steps"), 409)
         self.assertEqual(graph.headers["x-taskonaut-inference-basis"], "graph_model_steps")
-        general = _denied(InferenceAdmissionError("other"), 409)
         self.assertEqual(general.headers["x-taskonaut-inference-basis"], "other")
-        # A broker-supplied value that this worker does not know is never echoed.
-        unknown = _denied(SimpleNamespace(basis="provider_quota"), 409)
         self.assertEqual(unknown.headers["x-taskonaut-inference-basis"], "other")
+        self.assertEqual(scope_denied.status_code, 403)
+        self.assertEqual(
+            [call.kwargs["reason"] for call in logged.call_args_list],
+            [
+                "standing_budget_exhausted",
+                "incomplete_coverage",
+                "graph_authority_denied",
+                "other",
+                "other",
+                "scope_unauthorized",
+            ],
+        )
+        self.assertNotIn("do-not-echo", str(logged.call_args_list))
+        self.assertNotIn("secret=raw", str(logged.call_args_list))
 
     def test_goal_free_scope_round_trips(self):
         owner, original = service(), scope(goal=False)

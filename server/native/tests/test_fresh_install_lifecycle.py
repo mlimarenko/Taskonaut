@@ -458,7 +458,8 @@ class FreshInstallLifecycleTests(unittest.TestCase):
             finally:
                 events.append("guard_exit")
 
-        async def verify(_values):
+        async def verify(_values, *, upgrade_harness):
+            self.assertTrue(upgrade_harness)
             seen["at_verify"] = list(events)
             if verify_check is not None:
                 verify_check()
@@ -642,7 +643,7 @@ class FreshInstallLifecycleTests(unittest.TestCase):
             "--state-sha256": state_sha, "--source-image": "registry/taskonaut@sha256:" + "c" * 64,
             "--source-revision": "a" * 40, **override,
         }
-        return [item for pair in values.items() for item in pair]
+        return [*pair for pair in values.items()]
 
     def marker(self):
         return Path(self.directory.name) / "ingress" / "ready"

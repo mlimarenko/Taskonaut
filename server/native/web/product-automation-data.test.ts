@@ -1,15 +1,18 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { ApiError } from "./api"
-import { automationHistoryMerge } from "./automation-helpers.js"
+import { automationHistoryMerge, automationRunStatus } from "./automation-helpers.js"
 import type { GraphParameterOutput } from "./generated/api"
 import { setLocale, t } from "./i18n"
 import { rebaseValuePreview } from "./draft-rebase.ts"
+import { automationRunTone } from "./product-list-status.ts"
 import {
-  automationEditRevision, automationGraphSeed, automationLaunchParameters, automationLaunchSeed, automationLaunchTriggers,
-  automationNativeError, automationRebase, automationReadFailureData, automationRevisionConflict, automationSharingNotice, beginAutomationLaunchGraph,
-  changeAutomationRepository, initialAutomationLaunchDraft, setAutomationLaunchValue,
-  type AutomationDefinition, type AutomationPreview,
+  automationEditRevision, automationEnvironmentLabel, automationGraphSeed, automationLaunchParameters, automationLaunchSeed, automationLaunchTriggers,
+  automationNativeError, automationOutcomeDetail, automationOverlapLabel, automationRebase, automationReadFailureData, automationRevisionConflict, automationSharingNotice, beginAutomationLaunchGraph,
+  changeAutomationFilterField, changeAutomationRepository, changeAutomationWebhookAuth, changeAutomationWebhookEnvelope,
+  compactTriggerFilters, compactWebhookAuth, compactWebhookEnvelope, eventFieldVisible, formatCsvList, initialAutomationLaunchDraft,
+  parseCsvList, setAutomationLaunchValue,
+  type AutomationDefinition, type AutomationEvent, type AutomationPreview,
 } from "./product-automation-data"
 
 test("conflict choices interpolate their accessible label and unresolved count in both languages", () => {
@@ -376,4 +379,76 @@ test("the shared-resource notice is rendered from the localized catalog", () => 
   const message = automationSharingNotice()
   assert.equal(message, t("automation.sharedResources"))
   assert.notEqual(message, raw)
+})
+
+test("admitted, lifecycle statuses, outcome details, overlap policies and environment labels localize cleanly", () => {
+  for (const locale of ["ru", "en"] as const) {
+    setLocale(locale)
+    assert.equal(automationRunStatus({ status: "admitted", outcome: "admitted" }), t("automation.admitted"))
+    assert.equal(automationRunTone("admitted"), "progress")
+    assert.equal(automationRunStatus({ status: "stopped", outcome: "stopped" }), t("automation.runStopped"))
+    assert.equal(automationRunTone("stopped"), "disabled")
+    assert.equal(automationRunStatus({ status: "cancelled", outcome: "cancelled" }), t("automation.runCancelled"))
+    assert.equal(automationRunTone("cancelled"), "disabled")
+    assert.equal(automationRunStatus({ status: "interrupted", outcome: "interrupted" }), t("automation.runInterrupted"))
+    assert.equal(automationRunTone("interrupted"), "warning")
+    assert.equal(automationRunStatus({ status: "queued", outcome: "queued" }), t("automation.runQueued"))
+    assert.equal(automationRunTone("queued"), "progress")
+    assert.equal(automationRunStatus({ status: "waiting", outcome: "waiting" }), t("automation.runWaiting"))
+    assert.equal(automationRunTone("waiting"), "warning")
+    assert.equal(automationRunStatus({ status: "included", outcome: "included" }), t("automation.runCompleted"))
+    assert.equal(automationRunTone("included"), "success")
+    assert.equal(automationRunStatus({ status: "accepted", outcome: "accepted" }), t("automation.admitted"))
+    assert.equal(automationRunTone("accepted"), "progress")
+    for (const active of ["starting", "saving", "resumed"] as const) {
+      assert.equal(automationRunStatus({ status: active, outcome: active }), t("automation.runRunning"))
+      assert.equal(automationRunTone(active), "progress")
+    }
+    assert.equal(automationOutcomeDetail("Admitted by the owner's explicit Run now request."), t("automation.detailManualRun"))
+    assert.equal(automationOutcomeDetail("Admitted to the native execution core."), t("automation.detailScheduledRun"))
+    assert.equal(automationOutcomeDetail("Overlap policy skipped this occurrence while the previous run is active."), t("automation.detailOverlapSkipped"))
+    assert.equal(automationOutcomeDetail("Hourly invocation limit reached."), t("automation.detailRateLimited"))
+    assert.equal(automationOutcomeDetail("Custom provider diagnostic"), "Custom provider diagnostic")
+    assert.equal(automationOutcomeDetail(null), "")
+    assert.equal(automationOverlapLabel("skip", null, false), t("automation.overlapSkip"))
+    assert.equal(automationOverlapLabel("queue", null, true), t("automation.overlapQueue"))
+    assert.equal(automationOverlapLabel("allow_all", null, false), t("automation.overlapAllowAll"))
+    assert.equal(automationOverlapLabel("skip", "chat-1", false), t("automation.waitForChat"))
+    assert.equal(automationEnvironmentLabel("none"), t("automation.environmentNone"))
+    assert.equal(automationEnvironmentLabel("auto"), t("automation.environmentAuto"))
+    assert.equal(automationEnvironmentLabel("env-custom-1"), "env-custom-1")
+  }
+  setLocale("en")
+})
+
+test("mentions are visible across connectors and empty universal filters stay omitted", () => {
+  for (const provider of ["github", "gitlab", "youtrack", "jira", "session", "slack", "webhook"] as const) {
+    assert.equal(eventFieldVisible({ provider, event: provider === "slack" ? "message.posted" : "issue.created" }, "mention"), true)
+  }
+  assert.equal(eventFieldVisible({ provider: "slack", event: "reaction.added" }, "mention"), false)
+  assert.equal(eventFieldVisible({ provider: "planfix", event: "task.ready" }, "mention"), false)
+  assert.deepEqual(parseCsvList(" @a, @b , , @c "), ["@a", "@b", "@c"])
+  assert.equal(formatCsvList(["@a", "@b"]), "@a, @b")
+  assert.equal(compactTriggerFilters({ mention_handles: [], labels_any: [], regex_match: "" }), null)
+  assert.equal(compactWebhookAuth({ mode: "auto", signature_header: "" }), null)
+  assert.equal(compactWebhookEnvelope({ event_type: null }), null)
+
+  let event: AutomationEvent = { provider: "webhook", event: "*" }
+  event = changeAutomationFilterField(event, "mention_handles", ["@agent"])
+  assert.deepEqual(event.filters?.mention_handles, ["@agent"])
+  event = changeAutomationFilterField(event, "mention_fields", ["comment"])
+  event = changeAutomationFilterField(event, "mention_fields", [])
+  assert.equal(event.filters?.mention_fields, undefined)
+  event = changeAutomationFilterField(event, "mention_handles", [])
+  assert.equal(Object.hasOwn(event, "filters"), false)
+
+  event = changeAutomationWebhookAuth(event, { mode: "hmac_sha256", signature_header: "X-Sig" })
+  assert.equal(event.webhook_auth?.mode, "hmac_sha256")
+  event = changeAutomationWebhookAuth(event, { mode: "auto", signature_header: "" })
+  assert.equal(Object.hasOwn(event, "webhook_auth"), false)
+
+  event = changeAutomationWebhookEnvelope(event, "title", "issue.title")
+  assert.deepEqual(event.webhook_envelope?.title, ["issue", "title"])
+  event = changeAutomationWebhookEnvelope(event, "title", "")
+  assert.equal(Object.hasOwn(event, "webhook_envelope"), false)
 })

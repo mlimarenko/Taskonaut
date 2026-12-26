@@ -1,7 +1,5 @@
 """Slack thread presentation; no model calls, credentials, or external writes."""
 
-from __future__ import annotations
-
 import re
 from html import unescape
 from typing import Any

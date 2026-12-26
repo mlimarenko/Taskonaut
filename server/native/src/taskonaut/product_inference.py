@@ -6,13 +6,12 @@ Only proven pre-connect failures may be retried by Temporal. Receipt recovery
 never performs inference. No legacy run/model_requests rows are fabricated.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -54,15 +53,21 @@ if TYPE_CHECKING:
     from .inference_usage import UsageCapture
 
 log = logging.getLogger(__name__)
+ADMISSION_NOT_RUNNING = "Product inference admission is not running."
+ONLY_TEXT_INPUT_PERMITTED = "Only text model input is permitted."
+ADMISSION_DEADLINE_EXPIRED = "The inference admission deadline expired."
+INFERENCE_AUTHORITY_CHANGED = "Inference authority changed before dispatch."
+BUDGET_HELD_BY_REQUESTS = "The inference budget is temporarily held by active requests."
+
 UNSENT_CLEANUP_TIMEOUT_SECONDS = 10.0
-BUDGET_HOLD_WAIT_SECONDS = 30.0
+BUDGET_HOLD_WAIT_SECONDS = 120.0
 BUDGET_HOLD_POLL_SECONDS = 0.25
 
 
 InferenceDenialBasis = Literal[
     "standing_budget", "budget_holds", "incomplete_coverage", "graph_model_steps",
     "graph_inference_requests", "node_inference_requests", "authority_inference_requests",
-    "prior_dispatch", "non_text_input", "other",
+    "prior_dispatch", "non_text_input", "catalog_unavailable", "access_denied", "admission_timeout", "other",
 ]
 TRANSPORTED_DENIAL_BASES = frozenset(get_args(InferenceDenialBasis))
 
@@ -72,6 +77,87 @@ def transported_denial_basis(value: object) -> InferenceDenialBasis:
     if isinstance(value, str) and value in TRANSPORTED_DENIAL_BASES:
         return cast(InferenceDenialBasis, value)
     return "other"
+
+
+_DENIAL_REASONS: dict[str, str] = {
+    "The included-only gateway credential is not configured.": "included_credential_missing",
+    "Decisions requires a standing budget without a Responses-only qualification.": "decisions_budget_missing",
+    "The Decisions cost ceiling lacks an approved amendment.": "decisions_ceiling_unapproved",
+    "The Decisions route has no verified bound for this gateway key.": "decisions_bound_missing",
+    "The Decisions route has no admitted tariff.": "decisions_tariff_missing",
+    "An output-bound Decisions route needs an output tariff.": "decisions_output_tariff_missing",
+    "The Decisions route exceeds the admitted output ceiling.": "decisions_output_ceiling_exceeded",
+    "An input-only Decisions route requires a free output tariff.": "decisions_input_tariff_invalid",
+    "The Decisions input bound exceeds the admitted input ceiling.": "decisions_input_ceiling_exceeded",
+    "Product inference requires canonical PostgreSQL admission.": "postgres_required",
+    "Distributed native inference requires the separate product broker.": "broker_required",
+    ADMISSION_NOT_RUNNING: "admission_not_running",
+    "The gateway model availability could not be verified.": "gateway_catalog_unavailable",
+    "The model is no longer available to the gateway key.": "model_unavailable",
+    "The model/account route is not configured.": "route_not_configured",
+    "Native subscription routes cannot be used as gateway routes.": "subscription_route_forbidden",
+    "The model gateway credential is not configured.": "gateway_credential_missing",
+    "No finite inference policy is configured; model dispatch is disabled.": "budget_disabled",
+    "The signed inference qualification policy changed before admission.": "policy_changed",
+    "The standing inference budget changed before admission.": "budget_changed",
+    "Model capacity policy changed; restart this broker before admitting work.": "capacity_changed",
+    "The model/account route changed before admission.": "route_changed",
+    "Included-only routes require the Responses endpoint.": "included_endpoint_required",
+    "The fallback does not bind an eligible agent request.": "fallback_ineligible",
+    "The inference gateway or credential scope changed before admission.": "gateway_or_credential_changed",
+    "The native inference request is invalid.": "invalid_request_body",
+    "The requested inference model is not currently allowed.": "model_not_allowed",
+    "The acceptance reviewer model does not match its admitted selection.": "reviewer_mismatch",
+    "The acceptance reviewer reasoning settings are invalid.": "reviewer_reasoning_invalid",
+    "The acceptance reviewer reasoning effort does not match its admitted selection.": "reviewer_effort_mismatch",
+    "The native request user does not match the admitted actor.": "invalid_wire_user",
+    "The native request does not meet the Decisions inference contract.": "decisions_wire_rejected",
+    "Included-only routes require an explicit supported reasoning effort.": "included_effort_missing",
+    ONLY_TEXT_INPUT_PERMITTED: "non_text_input",
+    "The native request does not meet the included-only route window.": "included_window_rejected",
+    "The native request does not meet the standing inference budget.": "wire_budget_rejected",
+    "The native request does not meet the active acceptance limits.": "acceptance_wire_rejected",
+    "Only the product broker can admit inference.": "broker_only",
+    "The inference capture predates the standing budget.": "capture_predates_budget",
+    "A native activity and original product authority are required.": "activity_authority_missing",
+    "A Decisions visit can dispatch only one request.": "decisions_single_request",
+    ADMISSION_DEADLINE_EXPIRED: "admission_deadline_expired",
+    "The inference turn is no longer available.": "turn_unavailable",
+    INFERENCE_AUTHORITY_CHANGED: "authority_changed",
+    "The model/account is not permitted for this role.": "role_model_forbidden",
+    "Connection access changed before inference dispatch.": "connection_access_changed",
+    "The primary inference rejection is not settled.": "primary_rejection_unsettled",
+    "Inference turn ancestry is invalid.": "turn_ancestry_invalid",
+    "The inference turn predates the standing budget.": "turn_predates_budget",
+    "Product graph admission refused; no new model request was dispatched.": "graph_authority_denied",
+    "The task has no admitted published graph.": "published_graph_missing",
+    "The request is not the admitted structured review.": "structured_review_mismatch",
+    "This model activity already dispatched a request. Its paid outcome cannot be replayed.": "prior_dispatch",
+    "The finite inference acceptance allowance is exhausted.": "acceptance_allowance_exhausted",
+    "The finite inference turn allowance is exhausted.": "turn_allowance_exhausted",
+    "This model route has no admitted tariff.": "tariff_missing",
+    "The standing inference budget has incomplete coverage.": "incomplete_coverage",
+    BUDGET_HELD_BY_REQUESTS: "budget_holds",
+    "The standing inference budget is exhausted.": "standing_budget_exhausted",
+    "This turn reached its product model request limit.": "turn_limit_reached",
+    "The inference policy changed during admission.": "policy_changed_during_admission",
+    "The admitted graph inference deadline expired.": "graph_deadline_expired",
+    "The admitted inference accounting record is unavailable.": "accounting_record_unavailable",
+    "Native broker requests require original product activity authority.": "broker_authority_missing",
+    "The native model route is not supported.": "route_unsupported",
+    "The native inference authority envelope exceeds its bound.": "envelope_too_large",
+    "A valid native broker authority envelope is required.": "envelope_missing",
+    "The native broker authority envelope is invalid or expired.": "envelope_invalid",
+}
+DENIAL_REASON_CODES = frozenset(_DENIAL_REASONS.values()) | {"scope_unauthorized", "other"}
+
+
+def denial_reason(error: object) -> str:
+    """Return a finite static code for known admission denials, never raw text."""
+    if not isinstance(error, InferenceAdmissionError):
+        return "other"
+    message = error.args[0] if len(error.args) == 1 and isinstance(error.args[0], str) else ""
+    return _DENIAL_REASONS.get(message, "other")
 
 
 
@@ -85,7 +171,7 @@ class InferenceAdmissionError(RuntimeError):
 
 class ActiveIncludedWait(InferenceAdmissionError):
     def __init__(self, events: tuple[asyncio.Event, ...], deadline: float | None = None) -> None:
-        super().__init__("The inference budget is temporarily held by active requests.", basis="budget_holds")
+        super().__init__(BUDGET_HELD_BY_REQUESTS, basis="budget_holds")
         self.events = events
         self.deadline = deadline
 
@@ -134,13 +220,16 @@ class ProductInferenceRequest(Base):
     owner_pid: Mapped[int] = mapped_column(Integer)
     owner_started: Mapped[str] = mapped_column(String(40))
 
+    def gateway_receipt_key(self, receipt_id: str) -> str:
+        return hashlib.sha256(f"{self.gateway_scope}/{self.key_hash}/{receipt_id}".encode()).hexdigest()
+
 
 HISTORICAL_SUBSCRIPTION_PROVIDER = "openai_subscription"
 INCLUDED_PROVIDER = "litellm_included"
 INCLUDED_COST_SOURCE = "included_only"
 INCLUDED_GATEWAY_SCOPE_DOMAIN = b"taskonaut-included-gateway-scope-v1\0"
-_INVALID_PRICE = object()
-_MISSING_PRICE = object()
+_INVALID_PRICE = sentinel("_INVALID_PRICE")
+_MISSING_PRICE = sentinel("_MISSING_PRICE")
 
 
 def included_gateway_scope(key_hash: str) -> str:
@@ -157,25 +246,19 @@ def included_scope_for_key(key: str) -> tuple[str, str]:
     return included_gateway_scope(key_hash), key_hash
 
 
+_LEDGER_IDENTITY = (
+    (ProductInferenceRequest.request_key, InferenceUsage.id),
+    (ProductInferenceRequest.request_key, InferenceUsage.request_key),
+    (ProductInferenceRequest.session_id, InferenceUsage.session_id),
+    (ProductInferenceRequest.turn_id, InferenceUsage.turn_id),
+    (ProductInferenceRequest.actor_id, InferenceUsage.actor_id),
+    (ProductInferenceRequest.model, InferenceUsage.model),
+    (ProductInferenceRequest.gateway_scope, InferenceUsage.provider_scope),
+)
+
+
 def _ledger_pair_joined(request: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
-    return (
-        usage.get("id") == request.get("request_key")
-        and usage.get("request_key") == request.get("request_key")
-        and usage.get("session_id") == request.get("session_id")
-        and usage.get("turn_id") == request.get("turn_id")
-        and usage.get("actor_id") == request.get("actor_id")
-        and usage.get("model") == request.get("model")
-        and usage.get("provider_scope") == request.get("gateway_scope")
-    )
-
-
-def historical_subscription_attempt(request: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
-    """Retain the exact historical native subscription exclusion."""
-    return (
-        _ledger_pair_joined(request, usage)
-        and usage.get("provider") == HISTORICAL_SUBSCRIPTION_PROVIDER
-        and usage.get("provider_scope") == SUBSCRIPTION_GATEWAY_SCOPE
-    )
+    return all(request.get(r.key) == usage.get(u.key) for r, u in _LEDGER_IDENTITY)
 
 
 def _included_price(value: Any) -> object:
@@ -185,30 +268,49 @@ def _included_price(value: Any) -> object:
     return _INVALID_PRICE if amount is None else amount
 
 
+def included_route_pair(request: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
+    """Check route identity, not billing or response delivery."""
+    return (
+        usage.get("provider") == INCLUDED_PROVIDER
+        and _ledger_pair_joined(request, usage)
+        and _included_scope(request)
+    )
+
+
+def _included_scope(request: Mapping[str, Any]) -> bool:
+    key_hash = request.get("key_hash")
+    return (
+        isinstance(key_hash, str) and re.fullmatch(r"[0-9a-f]{64}", key_hash) is not None
+        and request.get("gateway_scope") == included_gateway_scope(key_hash)
+    )
+
+
 def included_attempt(request: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
     """Prove a paired included-only attempt without rewriting missing cost."""
-    if not _ledger_pair_joined(request, usage):
-        return False
-    if usage.get("provider") != INCLUDED_PROVIDER:
-        return False
-    key_hash = request.get("key_hash")
-    if (
-        not isinstance(key_hash, str)
-        or len(key_hash) != 64
-        or any(character not in "0123456789abcdef" for character in key_hash)
-    ):
-        return False
-    scope = included_gateway_scope(key_hash)
-    if request.get("gateway_scope") != scope or usage.get("provider_scope") != scope:
-        return False
-    if request.get("status") != "completed" or usage.get("status") != "completed":
-        return False
+    return included_route_pair(request, usage) and _included_receipt(request, usage)
+
+
+def _included_receipt(request: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
     if usage.get("coverage_error") is not None:
         return False
     if (
         request.get("cost_source") != INCLUDED_COST_SOURCE
         or usage.get("cost_source") != INCLUDED_COST_SOURCE
     ):
+        return False
+    statuses = request.get("status"), usage.get("status")
+    if statuses == ("unknown", "interrupted"):
+        # Only an operator-bound terminal gateway receipt can settle the
+        # route after a lost stream. The local response stays interrupted.
+        key = request.get("receipt_key")
+        return (
+            isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) is not None
+            and key == usage.get("receipt_key") and bool(request.get("cost_receipt_id"))
+            and bool(request.get("finished_at")) and request.get("finished_at") == usage.get("finished_at")
+            and request.get("reserved_usd") is None and request.get("cost_usd") is None
+            and usage.get("cost_usd") is None and usage.get("cost_status") == "missing"
+        )
+    if statuses != ("completed", "completed"):
         return False
     request_price = _included_price(request.get("cost_usd"))
     usage_price = _included_price(usage.get("cost_usd"))
@@ -227,17 +329,12 @@ def included_attempt(request: Mapping[str, Any], usage: Mapping[str, Any]) -> bo
     return True
 
 
-def active_included_attempt(request: Mapping[str, Any], usage: Mapping[str, Any] | None) -> bool:
-    """Identify pending pairs only for waiting, never for budget exclusion."""
-    if usage is None or not _ledger_pair_joined(request, usage):
+def _active_included_pair(request: Mapping[str, Any], usage: Mapping[str, Any] | None) -> bool:
+    """Identify an already joined pending pair for waiting, never for exclusion."""
+    if usage is None or usage.get("provider") != INCLUDED_PROVIDER or not _included_scope(request):
         return False
-    key_hash = request.get("key_hash")
     return (
-        isinstance(key_hash, str) and len(key_hash) == 64
-        and all(character in "0123456789abcdef" for character in key_hash)
-        and request.get("gateway_scope") == included_gateway_scope(key_hash)
-        and usage.get("provider") == INCLUDED_PROVIDER
-        and request.get("status") == "dispatching"
+        request.get("status") == "dispatching"
         and usage.get("status") == "pending"
         and request.get("finished_at") is None and usage.get("finished_at") is None
         and request.get("reserved_usd") is None
@@ -249,30 +346,42 @@ def active_included_attempt(request: Mapping[str, Any], usage: Mapping[str, Any]
 
 
 def excluded_ledger_attempt(request: Mapping[str, Any], usage: Mapping[str, Any] | None) -> bool:
-    """One canonical exclusion decision shared by readings and financial carry."""
-    if usage is None:
+    """Validate unprojected ledger records before applying the shared exclusion rules."""
+    return usage is not None and _ledger_pair_joined(request, usage) and _excluded_pair(request, usage)
+
+
+def _excluded_pair(request: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
+    provider = usage.get("provider")
+    if provider == HISTORICAL_SUBSCRIPTION_PROVIDER:
+        return request.get("gateway_scope") == SUBSCRIPTION_GATEWAY_SCOPE
+    if provider != INCLUDED_PROVIDER:
         return False
-    return historical_subscription_attempt(request, usage) or included_attempt(request, usage)
+    return _included_scope(request) and _included_receipt(request, usage)
 
 
 def ledger_settled_cost(
     request: Mapping[str, Any], usage: Mapping[str, Any] | None,
 ) -> Decimal | None:
     """Conservative settled charge across both paired rows; conflicts never become zero."""
-    request_amount = actual_cost(request.get("cost_usd"), "actual", request.get("cost_source"))
+    cost, source = request.get("cost_usd"), request.get("cost_source")
+    request_amount = actual_cost(cost, "actual", source)
     if usage is None:
         return request_amount
     usage_status = usage.get("cost_status")
     usage_source = usage.get("cost_source")
+    usage_cost = usage.get("cost_usd")
+    if (request_amount is not None and usage_status == "actual" and usage_source == source
+            and isinstance(cost, str) and cost == usage_cost):
+        return request_amount
     usage_amount = actual_cost(
-        usage.get("cost_usd"),
+        usage_cost,
         usage_status if isinstance(usage_status, str) else "missing",
         usage_source,
     )
     if usage_amount is None:
-        if usage.get("cost_usd") is not None:
+        if usage_cost is not None:
             raw = actual_cost(
-                usage.get("cost_usd"), "actual", usage_source if isinstance(usage_source, str) else "usage",
+                usage_cost, "actual", usage_source if isinstance(usage_source, str) else "usage",
             )
             if raw is not None and raw > 0:
                 return None
@@ -286,86 +395,27 @@ async def read_standing_budget(db: Any, budget: InferenceBudget) -> StandingInfe
     """Read the same installation-wide ledger for admission and reporting."""
     from .product_billing import exact_sum
 
+    r, u = ProductInferenceRequest, InferenceUsage
     statement = select(
-        ProductInferenceRequest.id.label("r_id"),
-        ProductInferenceRequest.request_key.label("r_request_key"),
-        ProductInferenceRequest.session_id.label("r_session_id"),
-        ProductInferenceRequest.turn_id.label("r_turn_id"),
-        ProductInferenceRequest.actor_id.label("r_actor_id"),
-        ProductInferenceRequest.model.label("r_model"),
-        ProductInferenceRequest.gateway_scope.label("r_gateway_scope"),
-        ProductInferenceRequest.key_hash.label("r_key_hash"),
-        ProductInferenceRequest.cost_usd.label("r_cost_usd"),
-        ProductInferenceRequest.cost_source.label("r_cost_source"),
-        ProductInferenceRequest.reserved_usd.label("r_reserved_usd"),
-        ProductInferenceRequest.created_at.label("r_created_at"),
-        ProductInferenceRequest.finished_at.label("r_finished_at"),
-        ProductInferenceRequest.status.label("r_status"),
-        InferenceUsage.id.label("u_id"),
-        InferenceUsage.request_key.label("u_request_key"),
-        InferenceUsage.session_id.label("u_session_id"),
-        InferenceUsage.turn_id.label("u_turn_id"),
-        InferenceUsage.actor_id.label("u_actor_id"),
-        InferenceUsage.model.label("u_model"),
-        InferenceUsage.provider.label("u_provider"),
-        InferenceUsage.provider_scope.label("u_provider_scope"),
-        InferenceUsage.cost_usd.label("u_cost_usd"),
-        InferenceUsage.cost_status.label("u_cost_status"),
-        InferenceUsage.cost_source.label("u_cost_source"),
-        InferenceUsage.status.label("u_status"),
-        InferenceUsage.finished_at.label("u_finished_at"),
-        InferenceUsage.coverage_error.label("u_coverage_error"),
-    ).outerjoin(InferenceUsage, and_(
-        InferenceUsage.id == ProductInferenceRequest.request_key,
-        InferenceUsage.request_key == ProductInferenceRequest.request_key,
-        InferenceUsage.session_id == ProductInferenceRequest.session_id,
-        InferenceUsage.turn_id == ProductInferenceRequest.turn_id,
-        InferenceUsage.actor_id == ProductInferenceRequest.actor_id,
-        InferenceUsage.model == ProductInferenceRequest.model,
-        InferenceUsage.provider_scope == ProductInferenceRequest.gateway_scope,
-    )).where(ProductInferenceRequest.status != "not_dispatched")
-    rows = (await db.execute(statement)).mappings()
+        r.id, r.created_at, r.status, r.reserved_usd, r.cost_usd, r.cost_source,
+        r.gateway_scope, r.key_hash, r.cost_receipt_id, r.receipt_key, r.finished_at,
+        u.id.is_not(None), u.provider, u.status, u.cost_usd, u.cost_status, u.cost_source,
+        u.receipt_key, u.finished_at, u.coverage_error,
+    ).outerjoin(u, and_(*(right == left for left, right in _LEDGER_IDENTITY))).where(r.status != "not_dispatched")
+    rows = await db.execute(statement)
     settled: list[Decimal] = []
     reservations: list[Decimal] = []
     active_reservations: list[Decimal] = []
     unknown = 0
     excluded = 0
     active_included = []
-    for row in rows:
-        request = {
-            "request_key": row["r_request_key"],
-            "session_id": row["r_session_id"],
-            "turn_id": row["r_turn_id"],
-            "actor_id": row["r_actor_id"],
-            "model": row["r_model"],
-            "gateway_scope": row["r_gateway_scope"],
-            "key_hash": row["r_key_hash"],
-            "cost_usd": row["r_cost_usd"],
-            "cost_source": row["r_cost_source"],
-            "reserved_usd": row["r_reserved_usd"],
-            "created_at": row["r_created_at"],
-            "finished_at": row["r_finished_at"],
-            "status": row["r_status"],
-        }
-        usage = None if row["u_id"] is None else {
-            "id": row["u_id"],
-            "request_key": row["u_request_key"],
-            "session_id": row["u_session_id"],
-            "turn_id": row["u_turn_id"],
-            "actor_id": row["u_actor_id"],
-            "model": row["u_model"],
-            "provider": row["u_provider"],
-            "provider_scope": row["u_provider_scope"],
-            "cost_usd": row["u_cost_usd"],
-            "cost_status": row["u_cost_status"],
-            "cost_source": row["u_cost_source"],
-            "status": row["u_status"],
-            "finished_at": row["u_finished_at"],
-            "coverage_error": row["u_coverage_error"],
-        }
+    for (request_id, created_at, status, reserved, cost, source,
+         scope, key_hash, receipt_id, receipt_key, finished_at,
+         joined, provider, usage_status, usage_cost, cost_status, usage_source,
+         usage_receipt, usage_finished, coverage_error) in rows:
         if budget.since is not None:
             try:
-                created = datetime.fromisoformat(request["created_at"])
+                created = datetime.fromisoformat(created_at)
                 if created.tzinfo is None or created.utcoffset() is None:
                     raise ValueError
                 if created < budget.since:
@@ -373,21 +423,32 @@ async def read_standing_budget(db: Any, budget: InferenceBudget) -> StandingInfe
             except (TypeError, ValueError, OverflowError):
                 unknown += 1
                 continue
-        if excluded_ledger_attempt(request, usage):
+        request = {
+            "status": status, "reserved_usd": reserved, "cost_usd": cost, "cost_source": source,
+            "gateway_scope": scope, "key_hash": key_hash, "cost_receipt_id": receipt_id,
+            "receipt_key": receipt_key, "finished_at": finished_at,
+        }
+        usage = None if not joined else {
+            "provider": provider, "status": usage_status, "cost_usd": usage_cost, "cost_status": cost_status,
+            "cost_source": usage_source, "receipt_key": usage_receipt, "finished_at": usage_finished,
+            "coverage_error": coverage_error,
+        }
+        if usage is not None and _excluded_pair(request, usage):
             excluded += 1
             continue
         actual = ledger_settled_cost(request, usage)
-        hold = actual_cost(request["reserved_usd"], "actual", "reservation")
         if actual is not None:
             settled.append(actual)
-        elif hold is not None and hold > 0:
+            continue
+        hold = actual_cost(reserved, "actual", "reservation")
+        if hold is not None and hold > 0:
             reservations.append(hold)
-            if request["status"] == "dispatching":
+            if status == "dispatching":
                 active_reservations.append(hold)
         else:
             unknown += 1
-            if active_included_attempt(request, usage):
-                active_included.append(row["r_id"])
+            if _active_included_pair(request, usage):
+                active_included.append(request_id)
     settled_total = exact_sum(settled) or Decimal(0)
     held_total = exact_sum(reservations) or Decimal(0)
     active_total = exact_sum(active_reservations) or Decimal(0)
@@ -597,7 +658,7 @@ class ProductInferenceService:
 
     def upstream_client(self) -> httpx.AsyncClient:
         if not self.started or self.upstream is None:
-            raise InferenceAdmissionError("Product inference admission is not running.")
+            raise InferenceAdmissionError(ADMISSION_NOT_RUNNING)
         return self.upstream.client(self.database.settings.model_timeout_seconds)
 
     async def verify_gateway_model(self, scope: RunScope, *, alias: str | None = None) -> None:
@@ -612,9 +673,11 @@ class ProductInferenceService:
                 self.settings.litellm_api_base, SecretStr(key),
             )
         except GatewayCatalogError:
-            raise InferenceAdmissionError("The gateway model availability could not be verified.") from None
+            raise InferenceAdmissionError(
+                "The gateway model availability could not be verified.", basis="catalog_unavailable",
+            ) from None
         if route.model not in models:
-            raise InferenceAdmissionError("The model is no longer available to the gateway key.")
+            raise InferenceAdmissionError("The model is no longer available to the gateway key.", basis="access_denied")
 
     def model_route(self, scope: RunScope, *, alias: str | None = None) -> InferenceRoute:
         try:
@@ -670,7 +733,7 @@ class ProductInferenceService:
         ) or (capture.activity.budget_verified and "taskonaut_budget_digest" not in request.extensions):
             raise InferenceAdmissionError("The standing inference budget changed before admission.")
         if not self.started or (not self.remote and self.slots is None):
-            raise InferenceAdmissionError("Product inference admission is not running.")
+            raise InferenceAdmissionError(ADMISSION_NOT_RUNNING)
         if not self.remote and self.slots.capacity != self.settings.max_concurrent_model_requests:
             raise InferenceAdmissionError("Model capacity policy changed; restart this broker before admitting work.")
         fallback, scope = capture.activity.fallback, capture.activity.scope
@@ -801,20 +864,21 @@ class ProductInferenceService:
                     raise InferenceAdmissionError(
                         "Included-only routes require an explicit supported reasoning effort."
                     )
-                validate_wire(body, output_limit=None, native_output=native.output_tokens)
+                validate_wire(body, output_limit=None, native_output=native.output_tokens,
+                              allow_images=selected_route.supports_images)
             except InferenceAdmissionError:
                 raise
             except NonTextInputError:
-                raise InferenceAdmissionError("Only text model input is permitted.", basis="non_text_input") from None
+                raise InferenceAdmissionError(ONLY_TEXT_INPUT_PERMITTED, basis="non_text_input") from None
             except (ValueError, TypeError, RecursionError):
                 raise InferenceAdmissionError(
                     "The native request does not meet the included-only route window."
                 ) from None
         elif budget is not None:
             try:
-                budget.validate_wire(selected_route.alias, body)
+                budget.validate_wire(selected_route.alias, body, allow_images=selected_route.supports_images)
             except NonTextInputError:
-                raise InferenceAdmissionError("Only text model input is permitted.", basis="non_text_input") from None
+                raise InferenceAdmissionError(ONLY_TEXT_INPUT_PERMITTED, basis="non_text_input") from None
             except (ValueError, TypeError, RecursionError):
                 raise InferenceAdmissionError(
                     "The native request does not meet the standing inference budget."
@@ -823,9 +887,10 @@ class ProductInferenceService:
             try:
                 if protocol != "responses" or target.path != expected.path + "responses":
                     raise ValueError("Acceptance requires its selected Responses route.")
-                policy.validate_wire(selected_route.alias, body, len(request.content), capture.values["created_at"])
+                policy.validate_wire(selected_route.alias, body, len(request.content), capture.values["created_at"],
+                                     allow_images=selected_route.supports_images)
             except NonTextInputError:
-                raise InferenceAdmissionError("Only text model input is permitted.", basis="non_text_input") from None
+                raise InferenceAdmissionError(ONLY_TEXT_INPUT_PERMITTED, basis="non_text_input") from None
             except (ValueError, TypeError, RecursionError):
                 raise InferenceAdmissionError("The native request does not meet the active acceptance limits.") from None
         return self.route_scope(selected_route)
@@ -926,8 +991,11 @@ class ProductInferenceService:
         primary_key = hashlib.sha256(f"{logical_identity}/{activity.requests}".encode()).hexdigest()
         logical_key = primary_key
         if fallback is not None:
-            logical_identity = f"{logical_identity}/fallback/{activity.requests}"
-            logical_key = hashlib.sha256(f"{logical_identity}/{activity.requests}".encode()).hexdigest()
+            # The replay barrier stays per physical attempt; admit_inference
+            # derives the fallback's graph reservation identity itself.
+            logical_key = hashlib.sha256(
+                f"{logical_identity}/fallback/{activity.requests}/{activity.requests}".encode()
+            ).hexdigest()
         request_id = str(uuid4())  # Allocated before any cancellable admission I/O.
         graph_deadline: float | None = None
         started = time.perf_counter_ns()
@@ -938,7 +1006,7 @@ class ProductInferenceService:
         except TimeoutError:
             if not timeout.expired():
                 raise
-            raise InferenceAdmissionError("The inference admission deadline expired.") from None
+            raise InferenceAdmissionError(ADMISSION_DEADLINE_EXPIRED, basis="admission_timeout") from None
         finally:
             token.slot_ns += time.perf_counter_ns() - started
         admission = Admission(self, request_id, permit, capture)
@@ -957,11 +1025,13 @@ class ProductInferenceService:
                 await db.refresh(turn)
                 actor = await db.get(User, scope.actor_id)
                 if session is None or actor is None:
-                    raise InferenceAdmissionError("Inference authority changed before dispatch.")
+                    raise InferenceAdmissionError(INFERENCE_AUTHORITY_CHANGED, basis="access_denied")
                 try:
                     selected_route.authorize(actor.role)
                 except PermissionError:
-                    raise InferenceAdmissionError("The model/account is not permitted for this role.") from None
+                    raise InferenceAdmissionError(
+                        "The model/account is not permitted for this role.", basis="access_denied",
+                    ) from None
                 if (
                     session.deleted or session.status != "running"
                     or session.active_turn != turn.id or turn.status != "running"
@@ -969,10 +1039,10 @@ class ProductInferenceService:
                     or not actor.enabled
                     or (session.visibility == "private" and session.owner_id != actor.id)
                 ):
-                    raise InferenceAdmissionError("Inference authority changed before dispatch.")
+                    raise InferenceAdmissionError(INFERENCE_AUTHORITY_CHANGED, basis="access_denied")
                 grants = await self.database.scope_grants(db, scope, session)
                 if [(g.id, g.revision) for g in grants] != [(g.id, g.revision) for g in scope.grants]:
-                    raise InferenceAdmissionError("Connection access changed before inference dispatch.")
+                    raise InferenceAdmissionError("Connection access changed before inference dispatch.", basis="access_denied")
                 from .agent_graph_models import AgentGraphAdmission
                 graph_admission = await db.get(AgentGraphAdmission, scope.turn_id)
                 if fallback is not None:
@@ -1044,6 +1114,7 @@ class ProductInferenceService:
                             logical_identity=logical_identity,
                             fingerprint=hashlib.sha256(request.content).hexdigest(),
                             fallback=fallback,
+                            request_ordinal=activity.requests,
                             responses=protocol == "responses" and request.url.path.endswith("/responses"),
                         )
                         node = await self.database.graphs.authorize(db, scope)
@@ -1151,7 +1222,7 @@ class ProductInferenceService:
                                        standing._active_reservations_usd)) or Decimal(0)
                         ):
                             raise InferenceAdmissionError(
-                                "The inference budget is temporarily held by active requests.",
+                                BUDGET_HELD_BY_REQUESTS,
                                 basis="budget_holds",
                             )
                         raise InferenceAdmissionError(
@@ -1170,7 +1241,7 @@ class ProductInferenceService:
                     raise InferenceAdmissionError("The inference policy changed during admission.")
                 admission_deadline = min(deadline, graph_deadline) if graph_deadline is not None else deadline
                 if asyncio.get_running_loop().time() >= admission_deadline:
-                    raise InferenceAdmissionError("The inference admission deadline expired.")
+                    raise InferenceAdmissionError(ADMISSION_DEADLINE_EXPIRED, basis="admission_timeout")
                 if included_only and self.included_waiters:
                     raise ActiveIncludedWait((self.included_gate,), graph_deadline)
                 capture.values["provider"] = INCLUDED_PROVIDER if included_only else "litellm"
@@ -1195,7 +1266,7 @@ class ProductInferenceService:
                 ))
                 db.add(InferenceUsage(**capture.values))
             if asyncio.get_running_loop().time() >= admission_deadline:
-                raise InferenceAdmissionError("The inference admission deadline expired.")
+                raise InferenceAdmissionError(ADMISSION_DEADLINE_EXPIRED, basis="admission_timeout")
             # These server-owned headers carry only the allocated request ID.
             if capture.values["provider"] in {"litellm", INCLUDED_PROVIDER}:
                 request.headers["x-litellm-call-id"] = request_id
@@ -1291,9 +1362,7 @@ class ProductInferenceService:
                 row.next_attempt_at = None
             cost = values.get("cost_usd")
             if row.cost_usd is None and cost is not None:
-                receipt_key = hashlib.sha256(
-                    f"{row.gateway_scope}/{row.key_hash}/{row.gateway_id or row.id}".encode()
-                ).hexdigest()
+                receipt_key = row.gateway_receipt_key(row.gateway_id or row.id)
                 duplicate = await db.scalar(select(ProductInferenceRequest.id).where(
                     ProductInferenceRequest.receipt_key == receipt_key,
                     ProductInferenceRequest.id != row.id,

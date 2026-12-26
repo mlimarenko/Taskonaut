@@ -1,7 +1,5 @@
 """Bind retained source captures to a graph visit; no second store or format."""
 
-from __future__ import annotations
-
 import hashlib
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal

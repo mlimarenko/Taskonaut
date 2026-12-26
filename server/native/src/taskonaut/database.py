@@ -1,13 +1,11 @@
 """Async application persistence; no model/tool loop or competing run recovery."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -15,18 +13,15 @@ from typing import TYPE_CHECKING, Any, cast
 
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
-from pydantic import TypeAdapter
 from pydantic_ai import Conversation, ConversationTypeAdapter
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from sqlalchemy import and_, delete, event, func, inspect, or_, select, text, update
 from sqlalchemy import insert as sql_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import Connection as SQLConnection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import defer
-from sqlalchemy.schema import CreateColumn
+from sqlalchemy.orm import defer, load_only
 from sqlalchemy.sql import ColumnElement
 
 from .acceptance_review import (
@@ -37,6 +32,8 @@ from .acceptance_review import (
 )
 from .answer_settlement import AnswerSettlement
 from .contracts import (
+    PREPARED_TURN,
+    WORKSPACE_REF,
     ExecutionContext,
     Grant,
     GuidanceChanged,
@@ -60,6 +57,7 @@ from .models import (
     Base,
     ComputerOperation,
     Connection,
+    Effect,
     Event,
     LoginAttempt,
     Message,
@@ -85,13 +83,15 @@ from .swarm_service import SwarmService, dispatchable
 from .target_claims import TargetClaims
 
 if TYPE_CHECKING:
-    from .agent_graph_contracts import LaunchParameters
+    from .agent_graph_contracts import GraphAuthorityPolicy, GraphNode, LaunchParameters
     from .artifact_materialization import ArtifactMaterialization
     from .connections import GraphConnectorCall
     from .product_connections import ProductConnections
     from .product_drain import ProductDrainService
     from .product_inference import ProductInferenceService
 
+
+BEGIN_IMMEDIATE = "BEGIN IMMEDIATE"
 
 def grant_fingerprint(grants: list[Grant]) -> str:
     return hashlib.sha256(json.dumps(
@@ -124,7 +124,7 @@ async def actor_fence(
         connection = await db.connection()
         raw = await connection.get_raw_connection()
         if not raw.driver_connection.in_transaction:
-            await connection.exec_driver_sql("BEGIN IMMEDIATE")
+            await connection.exec_driver_sql(BEGIN_IMMEDIATE)
         return await db.scalar(query) is not None
     return await db.scalar(query.with_for_update(read=True)) is not None
 
@@ -259,7 +259,7 @@ class Database:
                     raise RuntimeError("The explicit native schema is missing; provision it first.")
                 await conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('taskonaut-native-schema-v1'))"))
             else:
-                await conn.exec_driver_sql("BEGIN IMMEDIATE")
+                await conn.exec_driver_sql(BEGIN_IMMEDIATE)
             from .product_schema import reject_unmigrated_product_relations
             await conn.run_sync(lambda connection: reject_unmigrated_product_relations(
                 connection, self.execution_schema or inspect(connection).default_schema_name or "main",
@@ -268,7 +268,6 @@ class Database:
                 lambda connection: inspect(connection).has_table("taskonaut_users", schema=self.execution_schema)
             )
             await conn.run_sync(Base.metadata.create_all)
-            await conn.run_sync(self._upgrade_native_columns)
             # Adopt folder names saved by the original native API. This is
             # additive and runs under the schema lock on both supported DBs.
             existing = select(SessionFolder.id).where(
@@ -289,28 +288,6 @@ class Database:
                     username=login, display_name="Administrator", role="admin",
                     password=await asyncio.to_thread(password_hash, password),
                 ))
-
-    def _upgrade_native_columns(self, connection: SQLConnection) -> None:
-        # create_all does not alter tables. Standalone uses the same nullable
-        # additive inventory under its SQLite/PG schema lock. Product mode
-        # returned above and still requires explicit reviewed provisioning.
-        from .product_schema import current_column_migrations
-        inspector = inspect(connection)
-        schema = self.execution_schema or inspector.default_schema_name
-        for table_name, column_name in sorted({
-            item for columns in current_column_migrations().values() for item in columns
-        }):
-            table = Base.metadata.tables[table_name]
-            column = table.c[column_name]
-            if not column.nullable:
-                raise RuntimeError("Standalone additive upgrades require nullable columns without data rewrites.")
-            if column.name not in {item["name"] for item in inspector.get_columns(table.name, schema=schema)}:
-                preparer = connection.dialect.identifier_preparer
-                target = preparer.quote(table.name)
-                if schema is not None:
-                    target = preparer.quote_schema(schema) + "." + target
-                declaration = str(CreateColumn(column).compile(dialect=connection.dialect))
-                connection.exec_driver_sql(f"ALTER TABLE {target} ADD COLUMN {declaration}")
 
     async def close(self) -> None:
         if self.performance_tasks:
@@ -494,6 +471,13 @@ class Database:
         every worker/tool authorization. The original product grant and selected
         connection checks still fence execution, including Slack disconnection.
         """
+        member = await db.get(SwarmMember, session_id)
+        return await self._execution_session(db, session_id, actor, member, metadata_only=metadata_only)
+
+    async def _execution_session(
+        self, db: AsyncSession, session_id: str, actor: User, member: SwarmMember | None, *,
+        metadata_only: bool = False,
+    ) -> Session:
         session = await db.get(Session, session_id, options=SESSION_METADATA if metadata_only else ())
         if session is None or session.deleted:
             raise HTTPException(404, "Conversation not found.")
@@ -501,7 +485,6 @@ class Database:
             link = await db.get(DelegatedSession, session.id)
             if link is None or not await self.same_person(db, actor, session.owner_id):
                 raise HTTPException(404, "Conversation not found.")
-        member = await db.get(SwarmMember, session_id)
         if member is not None and member.mission_id != session_id:
             root = await db.get(Session, member.mission_id, options=SESSION_METADATA if metadata_only else ())
             if root is None or root.deleted or (root.visibility == "private" and root.owner_id != actor.id):
@@ -527,7 +510,7 @@ class Database:
             raise HTTPException(404, "Conversation unavailable. Verify your linked Slack account and channel access.")
 
     @asynccontextmanager
-    async def _admission_session(self, db: AsyncSession | None) -> AsyncIterator[AsyncSession]:
+    async def _admission_session(self, db: AsyncSession | None) -> AsyncGenerator[AsyncSession]:
         if db is not None:
             if not db.in_transaction() or db.get_bind().engine is not self.engine.sync_engine:
                 raise ValueError("Admission requires a transaction on this native database.")
@@ -652,53 +635,41 @@ class Database:
             return session
 
     async def messages(self, actor: User, session_id: str, *, after: int = 0) -> list[dict[str, Any]]:
-        from .message_sources import public_messages, source_view
+        from .message_sources import message_attachments, public_messages, source_view
 
         await self.prefetch_session_audiences(actor, [session_id])
         async with self.sessions() as db:
             session = await self.allowed_session(db, session_id, actor, metadata_only=True)
             if session_id not in await self.machine_readable(db, actor, [session_id]):
                 raise MachineOutputDenied()
-            rows = list((await db.scalars(select(Message).where(
+            rows = (await db.scalars(select(Message).where(
                 Message.session_id == session_id, Message.id > after
-            ).order_by(Message.id).limit(200))).all())
-            pictures: dict[str, list[dict]] = {}
-            if rows:
-                for link, upload in (await db.execute(select(TurnImage, Upload).join(
-                    Upload, Upload.id == TurnImage.upload_id
-                ).where(TurnImage.turn_id.in_([row.turn_id for row in rows])).order_by(TurnImage.position))).all():
-                    pictures.setdefault(link.turn_id, []).append({
-                        "id": upload.id, "name": upload.name, "media_type": upload.media_type, "size": upload.size,
-                    })
-            authors = {user.id: user for user in await db.scalars(select(User).where(
-                User.id.in_({row.author_id for row in rows if row.author_id}),
-            ))}
+            ).order_by(Message.id).limit(200))).all()
+            author_ids = {row.author_id for row in rows if row.author_id}
+            authors = {user.id: user for user in await db.scalars(
+                select(User).options(load_only(User.display_name, User.enabled, raiseload=True))
+                .where(User.id.in_(author_ids))
+            )} if author_ids else {}
             identities = {key: await self.same_person(db, actor, key) for key in authors}
             projected = await public_messages(self, db, rows)
-            originals = {item.id: item for item in await db.scalars(select(Upload).where(
-                Upload.session_id == session_id,
-            ))}
-            goal = await db.get(Goal, session_id)
+            attachments = await message_attachments(db, session_id, rows, projected)
+            goal_turn = await db.scalar(select(Goal.source_turn_id).where(
+                Goal.session_id == session_id,
+            )) if any(row.role == "user" for row in rows) else None
             result = []
             for row in rows:
                 content, source = projected[row.id]
-                files = pictures.get(row.turn_id, [])
-                if source and source.get("deleted"):
-                    files = []
-                if source and source.get("files"):
-                    files = [{"id": item.id, "name": item.name, "media_type": item.media_type, "size": item.size}
-                             for file in source["files"] if (item := originals.get(file.get("upload_id")))]
                 author = authors.get(row.author_id or "")
                 result.append({
                     "id": row.id, "turn_id": row.turn_id, "role": row.role,
                     "author_id": row.author_id, "author_name": author.display_name if author else None,
                     "is_self": identities.get(row.author_id or "", False), "content": content,
                     "sent_as_goal": row.role == "user" and bool(
-                        (source or {}).get("sent_as_goal") or (goal and row.turn_id == goal.source_turn_id)
+                        (source or {}).get("sent_as_goal") or row.turn_id == goal_turn
                     ),
                     "created_at": row.created_at, **source_view(source, session_id=session_id, message_id=row.id),
                     **({"source": "delegation"} if row.identity.startswith("delegation:") else {}),
-                    "attachments": files if row.role == "user" or row.identity.startswith("delegation:") else [],
+                    "attachments": attachments.get(row.id, []),
                 })
         # Release the transcript connection before consulting the product
         # cache/provider, then recheck access after the asynchronous lookup.
@@ -743,12 +714,19 @@ class Database:
         chat_launch: bool = False,
         trusted_graph: bool = False,
         selection_is_retained: bool = False,
+        review_completion_root: bool = False,
         require_entry_connection: bool = False,
+        review_repair: bool = False,
     ) -> Turn:
-        if entry_source == "settlement" and (
+        from .integrations.youtrack_settlement_trigger import HOST_ENTRY_SOURCES
+
+        if review_completion_root and (db is None or not chat_launch or trusted_graph or selection_is_retained):
+            raise PermissionError("Deployment review requires the owner's new web goal transaction.")
+        if entry_source in HOST_ENTRY_SOURCES and (
             db is None or not require_entry_connection or not selection_is_retained
         ):
-            raise PermissionError("Settlement admission requires a host transaction.")
+            label = "Settlement" if entry_source == "settlement" else "Review release"
+            raise PermissionError(f"{label} admission requires a host transaction.")
         admitted_at = now()
         body.validate_event(actor.id)
         if body.engineering_contract is not None:
@@ -771,7 +749,9 @@ class Database:
                 chat_launch=chat_launch,
                 trusted_graph=trusted_graph,
                 selection_is_retained=selection_is_retained,
+                review_completion_root=review_completion_root,
                 require_entry_connection=require_entry_connection,
+                review_repair=review_repair,
             )
         if (swarm_generated or automation_generated or delegated_authority is not None
                 or acceptance_submission_id is not None or trusted_graph or selection_is_retained):
@@ -783,6 +763,7 @@ class Database:
                 entry_schedule=entry_schedule, entry_event=entry_event,
                 chat_launch=chat_launch,
                 require_entry_connection=require_entry_connection,
+                review_repair=review_repair,
             )
         except IntegrityError:
             # Two requests can race the first lookup. The database's unique identity decides.
@@ -812,8 +793,12 @@ class Database:
         chat_launch: bool = False,
         trusted_graph: bool = False,
         selection_is_retained: bool = False,
+        review_completion_root: bool = False,
         require_entry_connection: bool = False,
+        review_repair: bool = False,
     ) -> Turn:
+        from .integrations.youtrack_settlement_trigger import HOST_ENTRY_SOURCES
+
         if db is None and not swarm_generated and not automation_generated and delegated_authority is None:
             await self.prefetch_session_audiences(actor, [session_id])
         async with self._admission_session(db) as transaction:
@@ -891,6 +876,10 @@ class Database:
             from .session_visibility import require_new_turn_access
             await require_new_turn_access(transaction, session)
             instance = await chat_instance(self, transaction, session_id) if web_input else None
+            if review_completion_root:
+                from .agent_graph_instance import review_instance
+
+                instance = await review_instance(self, transaction, instance, body)
             requested_graph, requested_model = body.graph, body.selection
             issue = body.youtrack_issue
             if instance is not None:
@@ -934,7 +923,7 @@ class Database:
                     # A retained launch already owns its model, including no override.
                     session_hint = None if instance is not None or swarm_generated else session_id
                     retained_selection = (
-                        selection_is_retained or instance is not None or swarm_generated
+                        selection_is_retained or (instance is not None and not review_completion_root) or swarm_generated
                         or automation_generated or delegated_authority is not None
                     )
                     revision, manifest, entry_node_id = await self.graphs.resolve(
@@ -1006,6 +995,8 @@ class Database:
                     parameters = await admitted_parameters(self, transaction, pending_pin.root_turn_id)
                 elif instance is not None:
                     parameters = instance.inputs.parameters
+                    if review_completion_root:
+                        parameters = resolve_launch_parameters(manifest, parameters)
                 elif manifest is not None:
                     external = entry_source != "chat" or automation_generated
                     declarations = parameters_for_entry(manifest, entry_node_id) if external else manifest
@@ -1021,7 +1012,7 @@ class Database:
             except GraphParameterRefusal as error:
                 raise HTTPException(422, str(error)) from None
             if manifest is not None and (manifest.require_youtrack_issue or body.youtrack_issue is not None):
-                from .youtrack_issue_scope import compatible_issue_node
+                from .integrations.youtrack_issue_scope import compatible_issue_node
 
                 if body.youtrack_issue is None and any(grant.kind == "youtrack" for grant in grants):
                     raise HTTPException(422, "Select a YouTrack issue before using the YouTrack connection.")
@@ -1029,7 +1020,7 @@ class Database:
                     raise HTTPException(422, "This graph uses nodes incompatible with issue-scoped runs.")
             if body.youtrack_issue is not None:
                 from .goal_models import Goal
-                from .youtrack_issue_scope import check_issue_grant
+                from .integrations.youtrack_issue_scope import check_issue_grant
 
                 if (manifest is None or self.product_connections is None
                         or mission is not None or swarm_generated or automation_generated or delegated_authority is not None
@@ -1099,7 +1090,7 @@ class Database:
                     entry_node_id=entry_node_id,
                     trusted=trusted_graph,
                     require_entry_connection=require_entry_connection,
-                    _settlement_entry=entry_source == "settlement",
+                    host_entry_source=entry_source if entry_source in HOST_ENTRY_SOURCES else None,
                     web_launch=(dialog and body.reply_to is None and (
                         getattr(actor, "product_principal", None) is None
                         or actor.product_principal.individual
@@ -1188,9 +1179,13 @@ class Database:
                     blocked = set(capability.blocked_operations)
                     tools = {tool for tool in tools if tool not in blocked}
                 if body.youtrack_issue is not None or manifest.require_youtrack_issue:
-                    from .youtrack_issue_scope import issue_graph_operations
+                    from .integrations.youtrack_issue_scope import issue_graph_operations
 
                     tools = issue_graph_operations(tools, grants, body.youtrack_issue)
+                from .integrations.delivery_review_return import repair_tools
+
+                if review_repair:
+                    tools = repair_tools(tools)
                 policy = GraphAuthorityPolicy(
                     models=tuple(sorted(models)),
                     tools=tuple(sorted(tools)), capability_pins=self.graphs.capability_pins(tuple(sorted(tools))),
@@ -1213,7 +1208,7 @@ class Database:
                 if image is None:
                     raise HTTPException(404, "A file is unavailable in this conversation.")
                 transaction.add(TurnImage(turn_id=turn.id, upload_id=image_id, position=position))
-            if entry_source != "settlement":
+            if entry_source not in HOST_ENTRY_SOURCES:
                 transaction.add(Message(
                     session_id=session_id, turn_id=turn_id, author_id=None if swarm_generated or automation_generated else actor.id,
                     role="system" if swarm_generated or automation_generated else "user", content=self.security.seal(body.authored_text),
@@ -1309,7 +1304,7 @@ class Database:
             raise HTTPException(503, "Canonical product connections are not configured.")
         grants: list[Grant] = []
         for connection_id in dict.fromkeys(ids):
-            row = await db.get(Connection, connection_id)
+            row = await db.get(Connection, connection_id, populate_existing=True)
             if row is None or not row.enabled or (not row.shared and row.owner_id != actor_id):
                 raise HTTPException(403, "A selected connection is no longer available.")
             if shared_session and not row.shared:
@@ -1654,7 +1649,7 @@ class Database:
                         "Start a new conversation for the changed account selection."
                     )
             if turn.preparation:
-                prepared = TypeAdapter(PreparedTurn).validate_json(self.security.unseal(turn.preparation))
+                prepared = PREPARED_TURN.validate_json(self.security.unseal(turn.preparation))
                 if prepared.scope.goal_contract != scope.goal_contract:
                     raise PermissionError("The prepared engineering goal contract changed.")
                 if prepared.scope.authority_id != scope.authority_id:
@@ -1677,6 +1672,9 @@ class Database:
                     and prepared.scope.graph.visit == root_visit
                 )
                 if same_visit:
+                    if (turn.status == "starting" and turn.workflow_id == f"taskonaut-plan-resume-{turn.id}"
+                            and prepared.scope.graph == scope.graph and root_visit is None):
+                        turn.status = session.status = "running"
                     if (
                         prepared.scope.graph is not None and scope.graph is not None
                         and prepared.scope.graph != scope.graph
@@ -1735,7 +1733,7 @@ class Database:
             if root_visit is None:
                 # The single stored slot is the serial visit's checkpoint. A
                 # concurrent root visit must not overwrite it for its siblings.
-                turn.preparation = self.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
+                turn.preparation = self.security.seal(PREPARED_TURN.dump_json(prepared))
             from .performance import evidence
             observation = evidence(session.id, turn.id, "worker", picked_up_at)
             if root_visit is None:
@@ -1767,8 +1765,9 @@ class Database:
         scope.authority_id = invocation.authority_id
         if binding.selection is not None:
             scope.model = binding.selection.model
-        await self.authorize_scope(scope, db=db)
-        await self.graphs.authorize_authority(db, scope)
+        _, authorized_node, policy = await self._authorize_scope(scope, db=db)
+        if authorized_node != bound_node or policy is None:
+            raise PermissionError("The child invocation authority changed during preparation.")
         caller = await db.get(AgentGraphVisit, (binding.run_id, invocation.parent_visit))
         if caller is None:
             raise PermissionError("The child invocation has no caller visit.")
@@ -1839,9 +1838,18 @@ class Database:
         settled_receipt: bool = False, connector_read: GraphConnectorCall | None = None,
     ) -> list[Grant]:
         """Recheck live authority and return the grants read by this check."""
+        grants, _, _ = await self._authorize_scope(
+            scope, input_id=input_id, db=db, settled_receipt=settled_receipt, connector_read=connector_read,
+        )
+        return grants
+
+    async def _authorize_scope(
+        self, scope: RunScope, *, input_id: str | None = None, db: AsyncSession | None = None,
+        settled_receipt: bool = False, connector_read: GraphConnectorCall | None = None,
+    ) -> tuple[list[Grant], GraphNode | None, GraphAuthorityPolicy | None]:
         if db is None:
             async with self.sessions() as transaction:
-                return await self.authorize_scope(
+                return await self._authorize_scope(
                     scope, input_id=input_id, db=transaction, settled_receipt=settled_receipt,
                     connector_read=connector_read,
                 )
@@ -1852,7 +1860,7 @@ class Database:
                 raise PermissionError("This execution no longer has an authorized requester.")
             await self._check_product_turn(db, turn, scope.product_grant)
             cast(Any, actor).product_grant = scope.product_grant
-            await self.swarms.authorize(db, turn, scope=scope)
+            member = await self.swarms.authorize(db, turn, scope=scope)
             review = await self.acceptance.authorize_reviewer(db, scope)
             if scope.acceptance_review_id != (review.submission_id if review else None):
                 raise PermissionError("The execution's host-assigned review role changed.")
@@ -1861,7 +1869,10 @@ class Database:
                 raise PermissionError("The execution refers to an unknown or superseded goal generation.")
             if scope.goal_contract != (self.goals.contract(goal) if goal else None):
                 raise PermissionError("The execution's admitted engineering goal contract changed.")
-            session = await self.execution_session(db, scope.session_id, actor)
+            if scope.session_id == turn.session_id:
+                session = await self._execution_session(db, scope.session_id, actor, member, metadata_only=True)
+            else:
+                session = await self.execution_session(db, scope.session_id, actor, metadata_only=True)
             settled_child = (
                 settled_receipt and scope.graph is not None and scope.graph.invocation_id is None
                 and scope.graph.run_id != scope.turn_id and session.active_turn is None
@@ -1883,21 +1894,23 @@ class Database:
             if [(g.id, g.revision) for g in current] != [(g.id, g.revision) for g in scope.grants]:
                 raise PermissionError("Connection access changed. Start a fresh authorized turn.")
             if input_id is not None:
-                pending = await self.latest_guidance(db, turn.id)
-                if pending and pending != input_id:
-                    raise GuidanceChanged("New guidance arrived before this action was dispatched.")
-            from .agent_graph_models import AgentGraphAdmission, AgentGraphAuthority
+                await self._check_input_guidance(db, turn.id, input_id)
+            node = policy = None
+            if scope.authority_id is None:
+                # Only a missing reference needs a separate lookup. Bound calls
+                # already compare the entire visit and its authority chain.
+                from .agent_graph_models import AgentGraphAdmission, AgentGraphAuthority
 
-            graph_admission = await db.get(AgentGraphAdmission, turn.id)
-            if graph_admission is not None:
-                root_id = self.graphs.root_authority_identity(graph_admission.root_turn_id)
-                if (await db.get(AgentGraphAuthority, root_id) is not None
-                        and (scope.graph is None or scope.authority_id is None
-                             or scope.graph.run_id != graph_admission.root_turn_id)):
+                root = await db.scalar(select(AgentGraphAdmission.root_turn_id).where(
+                    AgentGraphAdmission.turn_id == turn.id,
+                ))
+                if root is not None and await db.scalar(select(AgentGraphAuthority.id).where(
+                    AgentGraphAuthority.id == self.graphs.root_authority_identity(root),
+                )) is not None:
                     raise PermissionError("The admitted graph authority reference is missing.")
-            if scope.authority_id is not None and connector_read is None:
-                await self.graphs.authorize_authority(db, scope, settled_receipt=settled_receipt)
-            return current
+            elif connector_read is None:
+                node, policy = await self.graphs._authorize_authority(db, scope, settled_receipt=settled_receipt)
+            return current, node, policy
 
     async def authorize_goal_tool(
         self, scope: RunScope, name: str, args: dict[str, Any], *,
@@ -1916,7 +1929,8 @@ class Database:
         grants = await self.authorize_scope(scope, input_id=input_id, connector_read=connector_read)
         if validate_grants is not None:
             validate_grants(grants)
-        if await self.acceptance.authorize_tool(scope, name, args):
+        # authorize_scope already verified live reviewer state against scope.acceptance_review_id.
+        if scope.acceptance_review_id is not None and await self.acceptance.authorize_tool(scope, name, args):
             return grants
         admission = (
             self.goals.authorize_tool(
@@ -1938,6 +1952,11 @@ class Database:
             Event.turn_id == Turn.id, Event.kind == "steering_admitted",
         ).scalar_subquery()
 
+    async def _check_input_guidance(self, db: AsyncSession, turn_id: str, input_id: str) -> None:
+        pending = await self.latest_guidance(db, turn_id)
+        if pending and pending != input_id:
+            raise GuidanceChanged("New guidance arrived before this action was dispatched.")
+
     async def latest_guidance(self, db: AsyncSession, parent_turn_id: str) -> str | None:
         """One admission-order rule for every effect and steering fence."""
         return await db.scalar(select(Turn.id).where(
@@ -1948,13 +1967,12 @@ class Database:
         ).limit(1))
 
     async def save_workspace_reference(self, scope: RunScope, reference: dict[str, Any]) -> None:
-        from pydantic_ai.workspaces import WorkspaceRef
 
         from .runner_capacity import RunnerCapacity
         from .runner_contracts import RunnerScope
         from .workspace_recovery import locked_scope
 
-        ref = TypeAdapter(WorkspaceRef).validate_python(reference)
+        ref = WORKSPACE_REF.validate_python(reference)
         async with self.sessions.begin() as db:
             if scope.graph is not None:
                 await self.graphs.lock_run(db, scope.graph.run_id)
@@ -1967,7 +1985,7 @@ class Database:
                     Connection.id.in_([grant.id for grant in scope.grants]),
                 ).order_by(Connection.id).with_for_update().execution_options(populate_existing=True))
             await self.authorize_scope(scope, db=db)
-            previous = TypeAdapter(WorkspaceRef).validate_json(session.workspace) if session.workspace else None
+            previous = WORKSPACE_REF.validate_json(session.workspace) if session.workspace else None
             if previous is not None and (previous != ref or session.workspace_scope != scope.workspace_key):
                 raise PermissionError("The workspace reference or its scope changed.")
             if ref.provider == "runner":
@@ -1984,7 +2002,7 @@ class Database:
                     RunnerCapacity.configured(self.settings, rs, ref.id)
             elif previous is None:
                 raise PermissionError("A retained workspace cannot be newly assigned.")
-            session.workspace = json.dumps(TypeAdapter(WorkspaceRef).dump_python(ref, mode="json"))
+            session.workspace = json.dumps(WORKSPACE_REF.dump_python(ref, mode="json"))
             session.workspace_scope = scope.workspace_key
 
     async def save_result(
@@ -2029,7 +2047,7 @@ class Database:
             connection = await db.connection()
             raw = await connection.get_raw_connection()
             if not raw.driver_connection.in_transaction:
-                await connection.exec_driver_sql("BEGIN IMMEDIATE")
+                await connection.exec_driver_sql(BEGIN_IMMEDIATE)
         # Capture each state under the same row lock as the status-only update
         # (FOR NO KEY UPDATE on PostgreSQL), even if a correction requeues first.
         candidates = select(Turn.id, Turn.status).where(
@@ -2371,7 +2389,7 @@ class Database:
             except PermissionError as error:
                 raise HTTPException(409, str(error)) from error
             await self._check_product_turn(db, previous, product_grant)
-            original = TypeAdapter(PreparedTurn).validate_json(self.security.unseal(previous.preparation))
+            original = PREPARED_TURN.validate_json(self.security.unseal(previous.preparation))
             current_grants = await self.scope_grants(db, original.scope, session)
             if self.product_authority_enabled and original.scope.product_grant != product_grant:
                 raise HTTPException(403, "An approval cannot replace the task's original product authority.")
@@ -2438,3 +2456,166 @@ class Database:
                 db.add(ProductAutomationTurn(turn_id=turn.id, origin_turn_id=automated.origin_turn_id))
             previous.status = "resumed"
             return turn
+
+    async def heal_orphaned_running_sessions(self) -> int:
+        """Reset sessions left in `running` without an active or non-terminal turn."""
+        terminal_turns = ("completed", "failed", "stopped", "included", "resumed")
+        non_terminal = select(Turn.id).where(
+            Turn.session_id == Session.id,
+            Turn.status.not_in(terminal_turns),
+        ).exists()
+        healed = 0
+        async with self.sessions.begin() as db:
+            sessions = list((await db.scalars(
+                select(Session).where(
+                    Session.deleted.is_(False),
+                    Session.status == "running",
+                    Session.active_turn.is_(None),
+                    ~non_terminal,
+                )
+            )).all())
+            for session in sessions:
+                session.status = "idle"
+                healed += 1
+                included_turns = list((await db.scalars(
+                    select(Turn).where(
+                        Turn.session_id == session.id,
+                        Turn.status == "included",
+                        Turn.finished_at.is_(None),
+                    )
+                )).all())
+                stamp = session.updated_at or now()
+                for turn in included_turns:
+                    turn.finished_at = stamp
+        return healed
+
+    async def clear_deleted_session_goals(self) -> int:
+        """Clear open/paused/blocked goals attached to deleted sessions."""
+        cleared = 0
+        async with self.sessions.begin() as db:
+            goals = list((await db.scalars(
+                select(Goal).join(Session, Session.id == Goal.session_id).where(
+                    Session.deleted.is_(True),
+                    Goal.status.in_(("active", "paused", "blocked")),
+                )
+            )).all())
+            for goal in goals:
+                goal.status = "cleared"
+                goal.reason = "Session deleted."
+                goal.checked_at = now()
+                cleared += 1
+        return cleared
+
+    async def archive_stale_sessions(
+        self, *, reference_time: datetime | None = None, limit: int = 100,
+    ) -> int:
+        """Archive stale idle/failed/stopped sessions per bucket without deleting history."""
+        current_time = reference_time or datetime.now(UTC)
+        settings = self.settings
+        failed_statuses = ("failed", "stopped")
+        buckets = (
+            (
+                Session.surface == "automation",
+                Session.status.in_(failed_statuses),
+                settings.session_auto_archive_automation_failed_hours,
+            ),
+            (
+                Session.surface == "automation",
+                Session.status == "idle",
+                settings.session_auto_archive_automation_idle_hours,
+            ),
+            (
+                Session.surface == "slack",
+                Session.status.in_(failed_statuses),
+                settings.session_auto_archive_slack_failed_hours,
+            ),
+            (
+                Session.surface == "slack",
+                Session.status == "idle",
+                settings.session_auto_archive_slack_idle_hours,
+            ),
+            (
+                Session.surface.not_in(("automation", "slack")),
+                Session.status.in_(failed_statuses),
+                settings.session_auto_archive_web_failed_hours,
+            ),
+            (
+                Session.surface.not_in(("automation", "slack")),
+                Session.status == "idle",
+                settings.session_auto_archive_web_idle_hours,
+            ),
+        )
+        enabled_buckets = [bucket for bucket in buckets if bucket[2] > 0]
+        if not enabled_buckets or limit <= 0:
+            return 0
+        terminal_turns = ("completed", "failed", "stopped", "included", "resumed")
+        non_terminal = select(Turn.id).where(
+            Turn.session_id == Session.id,
+            Turn.status.not_in(terminal_turns),
+        ).exists()
+        open_goal = select(Goal.session_id).where(
+            Goal.session_id == Session.id,
+            Goal.status.in_(("active", "paused", "blocked")),
+        ).exists()
+        pinned = select(SessionPreference.session_id).where(
+            SessionPreference.session_id == Session.id,
+            SessionPreference.pinned.is_(True),
+        ).exists()
+        pending_effect = select(Effect.id).where(
+            Effect.session_id == Session.id,
+            Effect.state == "pending",
+        ).exists()
+        archived = 0
+        archived_at = current_time.isoformat()
+        async with self.sessions.begin() as db:
+            for surface_clause, status_clause, hours in enabled_buckets:
+                remaining = limit - archived
+                if remaining <= 0:
+                    break
+                cutoff = current_time - timedelta(hours=hours)
+                cutoff_iso = cutoff.isoformat()
+                candidates = list((await db.scalars(
+                    select(Session).where(
+                        Session.archived.is_(False),
+                        Session.deleted.is_(False),
+                        Session.active_turn.is_(None),
+                        surface_clause,
+                        status_clause,
+                        Session.updated_at <= cutoff_iso,
+                        ~non_terminal,
+                        ~open_goal,
+                        ~pinned,
+                        ~pending_effect,
+                    ).order_by(Session.updated_at.asc()).limit(remaining)
+                )).all())
+                for session in candidates:
+                    try:
+                        updated = datetime.fromisoformat(session.updated_at)
+                    except (TypeError, ValueError):
+                        continue
+                    if updated.tzinfo is None:
+                        updated = updated.replace(tzinfo=UTC)
+                    if current_time - updated < timedelta(hours=hours):
+                        continue
+                    session.archived = True
+                    archived += 1
+                    latest_turn_id = await db.scalar(
+                        select(Turn.id)
+                        .where(Turn.session_id == session.id)
+                        .order_by(Turn.created_at.desc(), Turn.id.desc())
+                        .limit(1)
+                    )
+                    if latest_turn_id is not None:
+                        db.add(Event(
+                            session_id=session.id,
+                            turn_id=latest_turn_id,
+                            kind="session_auto_archived",
+                            identity=f"session-auto-archived:{session.id}:{cutoff_iso}",
+                            content=json.dumps({
+                                "surface": session.surface,
+                                "status": session.status,
+                                "cutoff_hours": hours,
+                                "archived_at": archived_at,
+                            }),
+                        ))
+        return archived

@@ -1,7 +1,5 @@
 """Browser-managed personal credentials for the incoming MCP endpoint."""
 
-from __future__ import annotations
-
 import hmac
 import re
 import secrets

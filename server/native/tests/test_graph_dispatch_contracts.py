@@ -201,6 +201,10 @@ class DispatchContracts(unittest.TestCase):
         with self.assertRaises(PredicateError):
             validate_json_value(["x" * 65536] * 17)
         with self.assertRaises(PredicateError):
+            validate_json_value({"diff": "x" * (1024 * 1024 + 1)})
+        result = NodeResult(outcome="done", summary="Done", data={"diff": "x" * 70000})
+        self.assertEqual(len(result.data["diff"]), 70000)
+        with self.assertRaises(PredicateError):
             validate_predicate("False and dangerous()")
         with self.assertRaises(ValidationError):
             LiteralBinding(value=Hostile())

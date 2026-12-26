@@ -1,19 +1,19 @@
 """Finite agent graphs. Definitions narrow existing execution authority."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import math
 import re
 from collections.abc import Mapping
 from datetime import datetime
+from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, Self, cast
 
 import regex
 from app.automation_definitions import CONNECTION_ID, Timing
 from app.automation_sources import CONTEXT_KEYS, EventTrigger
+from app.connector_errors import ArgumentIssue
 from app.context_contracts import ContextRequirements
 from app.mcp_tools import MAX_CATALOG_TOOLS, MAX_TOOL_NAME_LENGTH, MCP_NAMES, MCP_OPERATIONS
 from pydantic import (
@@ -28,18 +28,25 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_ai import ToolOutput
+from pydantic_ai import ModelRetry, ToolOutput
 from pydantic_core import PydanticCustomError
 from temporalio.exceptions import ApplicationError
 
 from .acceptance_contracts import ExternalDecisionPolicy
+from .agent_graph_isolation import WorkspaceIsolationConfig, WorkspaceRepoAttachment
 from .agent_graph_plan import find_cycle
 from .agent_graph_predicates import validate_json_value, validate_predicate
 from .inference_wire import MAX_DECISION_DESCRIPTION_BYTES, MAX_DECISION_INSTRUCTIONS_BYTES
 from .model_catalog import ModelAlias, ModelSelection, ReasoningEffort
 from .runner_contracts import RunnerAdmission, RunnerIdentity
 
+SHA256_PATTERN = r"^[a-f0-9]{64}$"
+
 MAX_GRAPH_REQUEST_BYTES = 4_100_000
+MAX_GRAPH_BUNDLE_ITEMS = 100
+MAX_GRAPH_BUNDLE_REQUEST_BYTES = 16_100_000
+GRAPH_BUNDLE_FORMAT = "taskonaut-process-bundle"
+GRAPH_BUNDLE_VERSION = 1
 GraphId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
 BuiltinToolName = Literal[
     "shell",
@@ -76,6 +83,10 @@ BuiltinToolName = Literal[
     "browser_assert",
     "desktop_read",
     "desktop_action",
+    "code_outline",
+    "code_find_references",
+    "code_diagnostics",
+    "code_impact",
 ]
 
 # These names remain valid in immutable graph publications, but have no
@@ -346,6 +357,7 @@ class GraphParameter(GraphContract):
     label: str = Field(min_length=1, max_length=200)
     type: ParameterType
     required: bool = False
+    multiline: bool = Field(default=False, exclude_if=lambda value: not value)
     default: LaunchParameterValue | None = None
     choices: tuple[LaunchParameterValue, ...] = Field(default=(), max_length=MAX_PARAMETER_CHOICES)
     folder_defaults: dict[str, LaunchParameterValue] = Field(
@@ -382,6 +394,8 @@ class GraphParameter(GraphContract):
                 f"Parameter key '{self.key}' is reserved for the prompt, handoff, child input "
                 "or an authority boundary."
             )
+        if self.multiline and (self.type != "string" or self.choices):
+            raise ValueError(f"Parameter '{self.key}' multiline requires a free-text string parameter.")
         if len({(type(choice).__name__, choice) for choice in self.choices}) != len(self.choices):
             raise ValueError(f"Parameter '{self.key}' choices must be unique.")
         for choice in self.choices:
@@ -400,8 +414,8 @@ class ManifestRef(GraphContract):
     """One immutable retained manifest, referenced by its exact bytes."""
 
     artifact_id: str
-    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
-    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    digest: str = Field(pattern=SHA256_PATTERN)
+    sha256: str = Field(pattern=SHA256_PATTERN)
     bytes: int = Field(ge=0)
 
 
@@ -447,6 +461,11 @@ class AgentNode(BaseNode):
     selection: ModelSelection
     fallback_model: ModelAlias | None = Field(default=None, exclude_if=lambda value: value is None)
     fallback_effort: ReasoningEffort | None = Field(default=None, exclude_if=lambda value: value is None)
+    escalation_model: ModelAlias | None = Field(default=None, exclude_if=lambda value: value is None)
+    escalation_effort: ReasoningEffort | None = Field(default=None, exclude_if=lambda value: value is None)
+    escalate_after_failures: int | None = Field(
+        default=None, strict=True, ge=1, le=8, exclude_if=lambda value: value is None,
+    )
     instructions: str = Field(default="", max_length=32768)
     handoff_sources: tuple[GraphId, ...] = Field(
         default=(), max_length=64, exclude_if=lambda value: not value,
@@ -474,6 +493,19 @@ class AgentNode(BaseNode):
             raise ValueError("The fallback model must differ from the primary model.")
         if self.fallback_model is None and self.fallback_effort is not None:
             raise ValueError("A fallback effort requires a fallback model.")
+        if (
+            self.escalation_model is not None
+            or self.escalation_effort is not None
+            or self.escalate_after_failures is not None
+        ):
+            from .agent_graph_escalation import validate_escalation_fields
+
+            validate_escalation_fields(
+                self.selection,
+                self.escalation_model,
+                self.escalation_effort,
+                self.escalate_after_failures,
+            )
         identities = {
             (item.kind, item.name, None) if isinstance(item, BuiltinToolRef)
             else (item.kind, item.operation, item.grant_id)
@@ -501,9 +533,14 @@ class AgentNode(BaseNode):
         return tuple(item for item in self.tools if item.required)
 
     def model_selections(self) -> tuple[ModelSelection, ...]:
+        selections: list[ModelSelection] = [self.selection]
         if self.fallback_model is not None:
-            return self.selection, ModelSelection(model=self.fallback_model, effort=self.fallback_effort)
-        return (self.selection,)
+            selections.append(ModelSelection(model=self.fallback_model, effort=self.fallback_effort))
+        if self.escalation_model is not None:
+            escalation = ModelSelection(model=self.escalation_model, effort=self.escalation_effort)
+            if escalation not in selections:
+                selections.append(escalation)
+        return tuple(selections)
 
 
 class DecisionNode(BaseNode):
@@ -533,13 +570,45 @@ class DecisionNode(BaseNode):
             "choices": [{"value": key, "description": text} for key, text in sorted(self.choices.items())],
         }]
 
+    def route_result(self, choice: str) -> NodeResult:
+        if choice not in self.choices:
+            raise ValueError("The route is not a declared choice.")
+        return NodeResult(outcome=choice, summary=f"Selected route {choice}.")
+
+
+RetryReason = Literal["network", "timeout", "rate_limit", "server_error"]
+
+
+class ConnectorRetryPolicy(GraphContract):
+    max_attempts: int = Field(default=6, strict=True, ge=1, le=20)
+    window_seconds: int = Field(default=900, strict=True, ge=1, le=86400)
+    initial_interval_seconds: int = Field(default=5, strict=True, ge=1, le=3600)
+    multiplier: int = Field(default=6, strict=True, ge=1, le=10)
+    max_interval_seconds: int = Field(default=900, strict=True, ge=1, le=86400)
+    retry_on: tuple[RetryReason, ...] = Field(
+        default=("network", "timeout", "rate_limit", "server_error"), min_length=1, max_length=4,
+    )
+
+    @model_validator(mode="after")
+    def valid_schedule(self) -> Self:
+        if len(set(self.retry_on)) != len(self.retry_on):
+            raise ValueError("Retry conditions must be unique.")
+        if self.initial_interval_seconds > self.max_interval_seconds:
+            raise ValueError("The initial retry interval exceeds the maximum interval.")
+        return self
+
 
 class DeterministicNode(BaseNode):
     kind: Literal["deterministic"] = "deterministic"
+    retry: ConnectorRetryPolicy | None = Field(default=None, exclude_if=lambda value: value is None)
     operation: str = Field(min_length=1, max_length=200)
     grant_id: str = Field(min_length=1, max_length=200, strict=True)
     success_outcome: GraphId = "success"
     error_outcome: GraphId | None = None
+
+    @property
+    def hands_off_failure(self) -> bool:
+        return self.error_outcome is not None and "failure_reason" in self.outputs
 
     @model_validator(mode="after")
     def validate_outcomes(self) -> Self:
@@ -715,7 +784,7 @@ class WaitNode(BaseNode):
 
 
 SUBWORKFLOW_MAX_ITEMS = 256
-SUBWORKFLOW_MAX_CONCURRENCY = 16
+SUBWORKFLOW_MAX_CONCURRENCY = 20
 SUBWORKFLOW_MAX_ATTEMPTS = 8
 SUBWORKFLOW_MAX_DEPTH = 8
 SUBWORKFLOW_MAX_DEPENDENCIES = 64
@@ -791,7 +860,8 @@ class SubworkflowNode(BaseNode):
     on_error: Literal["collect", "cancel_remaining"] = "collect"
     # Total substantive attempts per item: one initial try plus bounded rework.
     max_attempts: int = Field(default=1, strict=True, ge=1, le=SUBWORKFLOW_MAX_ATTEMPTS)
-    workspace: Literal["none", "shared_serial"] = "none"
+    workspace: Literal["none", "shared_serial", "isolated_branch"] = "none"
+    isolation: WorkspaceIsolationConfig | None = Field(default=None, exclude_if=lambda value: value is None)
     outputs: tuple[str, ...] = Field(default=("results",), max_length=64)
 
     @model_validator(mode="after")
@@ -802,8 +872,15 @@ class SubworkflowNode(BaseNode):
             raise ValueError("Subworkflow parent outcomes must be distinct.")
         if not {self.success_outcome, self.failure_outcome} <= set(self.outcomes):
             raise ValueError("Subworkflow parent outcomes must be declared.")
-        if set(self.outputs) != {"results"}:
-            raise ValueError("A subworkflow exposes exactly one ordered 'results' output.")
+        if "results" not in self.outputs:
+            raise ValueError("A subworkflow must expose its ordered 'results' output.")
+        projected = set(self.outputs) - {"results"}
+        if projected:
+            if self.fan_out is not None:
+                raise ValueError("A fan-out cannot project individual item outputs.")
+            success = [item for item in self.terminal_maps.values() if item.outcome == "success"]
+            if not success or any(not projected.issubset(item.outputs) for item in success):
+                raise ValueError("Projected outputs must be mapped on every successful child terminal.")
         if len({item.outcome for item in self.terminal_maps.values()}) > 2:
             raise ValueError("Child terminal mappings must classify every edge.")
         for binding in self.inputs.values():
@@ -1179,14 +1256,14 @@ class GraphEntry(GraphContract):
         elif self.kind == "event":
             if self.event is None or self.schedule is not None:
                 raise ValueError("An event entry carries an event and no schedule.")
-            if self.event.webhook_mapping is not None:
+            if self.event.webhook_mapping is not None or self.event.webhook_connector is not None:
                 if self.event.provider == "planfix":
                     if not re.fullmatch(CONNECTION_ID, self.connection_id):
                         raise ValueError(
                             "A connected Planfix event entry names an exact connection account.",
                         )
                 elif self.connection_id:
-                    raise ValueError("A mapped webhook uses receiver authorization, not a connection account.")
+                    raise ValueError("A webhook uses receiver authorization, not a connection account.")
             elif not re.fullmatch(CONNECTION_ID, self.connection_id):
                 raise ValueError("A connection event entry names an exact connection account.")
         elif self.schedule is not None or self.event is not None or self.connection_id:
@@ -1210,7 +1287,11 @@ class AgentGraphDefinition(GraphContract):
     # Authored external sources beside the dialog entry above. Historical
     # revisions that omit them keep their recorded bytes and dialog-only start.
     entries: tuple[GraphEntry, ...] = Field(default=(), max_length=32)
-    nodes: tuple[GraphNode, ...] = Field(min_length=1, max_length=64)
+    nodes: tuple[GraphNode, ...] = Field(min_length=1, max_length=128)
+    connector_retry: ConnectorRetryPolicy | None = Field(default=None, exclude_if=lambda value: value is None)
+    connector_retry_overrides: dict[str, ConnectorRetryPolicy] = Field(
+        default_factory=dict, max_length=128, exclude_if=lambda value: not value,
+    )
     executor: AgentNode | None = Field(default=None, exclude_if=lambda value: value is None)
     edges: tuple[AgentEdge, ...] = Field(min_length=1, max_length=2048)
     # Additive handoff declarations: graph-level artifact IDs and the explicit
@@ -1223,6 +1304,9 @@ class AgentGraphDefinition(GraphContract):
     parameters: tuple[GraphParameter, ...] = Field(default=(), max_length=MAX_GRAPH_PARAMETERS)
     # Optional new-chat starter suggestions tailored to this process.
     starters: tuple[GraphStarter, ...] = Field(default=(), max_length=6)
+    repo_attachments: tuple[WorkspaceRepoAttachment, ...] = Field(
+        default=(), max_length=32, exclude_if=lambda value: not value,
+    )
     limits: GraphLimits = Field(default_factory=GraphLimits)
     allow_entry_override: bool = False
     require_youtrack_issue: bool = False
@@ -1244,6 +1328,9 @@ class AgentGraphDefinition(GraphContract):
     @model_validator(mode="after")
     def topology(self) -> AgentGraphDefinition:
         nodes = {node.id: node for node in self.nodes}
+        grants = {node.grant_id for node in self.nodes if isinstance(node, DeterministicNode)}
+        if self.connector_retry_overrides.keys() - grants:
+            raise ValueError("Retry overrides must name a connector used by a deterministic step.")
         if len(nodes) != len(self.nodes) or self.entry_node_id not in nodes:
             raise ValueError("Node IDs must be unique and the entry node must exist.")
         if self.executor is not None and self.executor.id in nodes:
@@ -1329,13 +1416,15 @@ class AgentGraphDefinition(GraphContract):
                     raise ValueError("Handoff sources require a serial graph.")
                 for source_id in node.handoff_sources:
                     source = nodes.get(source_id)
-                    if source is None or source.kind not in ("agent", "subworkflow"):
-                        raise ValueError("Handoff sources must name agent or subworkflow nodes.")
+                    if not (isinstance(source, AgentNode | SubworkflowNode)
+                            or isinstance(source, DeterministicNode) and source.hands_off_failure):
+                        raise ValueError("Handoffs require an agent, subworkflow or declared operation failure.")
                     if isinstance(source, SubworkflowNode) and source.fan_out is not None:
                         raise ValueError("Handoff sources cannot name fan-out subworkflows.")
                     intermediaries = {
                         edge.target_node_id for edge in self.edges
                         if edge.source_node_id == source_id
+                        and (not isinstance(source, DeterministicNode) or edge.on_outcome == source.error_outcome)
                         and isinstance(nodes.get(edge.target_node_id), DeterministicNode)
                     }
                     if not any(
@@ -1580,7 +1669,7 @@ class AgentGraphDefinition(GraphContract):
                             raise ValueError(
                                 f"Gate '{gate.id}' requires a model distinct from its producer model."
                             )
-        deciders = {decider for gate in gates for decider in gate.deciders}
+        deciders = {*gate.deciders for gate in gates}
         for node in self.nodes:
             if node.id in deciders:
                 continue
@@ -1664,6 +1753,24 @@ class AgentGraphDefinition(GraphContract):
 _INVISIBLE_KEY_CHAR = regex.compile(r"[\p{Default_Ignorable_Code_Point}\p{M}]")
 
 
+class InvalidHandoff(GraphContract):
+    node: GraphId
+    operation: str = Field(pattern=r"^[a-z][a-z0-9_]{0,199}$")
+    issue: ArgumentIssue
+
+    def notice(self) -> str:
+        return f"Invalid input for {self.node} ({self.operation}): {self.issue.location()}."
+
+
+class HandoffCorrection(ModelRetry):
+    def __init__(self, problem: InvalidHandoff):
+        self.problem = problem
+        super().__init__(
+            problem.notice() + " This step has not dispatched the operation. Correct final_result using "
+            "the exact source, not a guessed value. Do not repeat completed actions."
+        )
+
+
 class MissingNodeOutputs(ApplicationError):
     """Keep the declared keys across a child workflow failure without returning model data."""
 
@@ -1690,15 +1797,35 @@ class MissingNodeOutputs(ApplicationError):
         return f"Node '{node}' result is missing declared outputs: {', '.join(names)}{rest}."
 
 
+class MissingNodeOutputsValidation(ValueError):
+    def __init__(self, node: str, fields: tuple[str, ...]):
+        self.node = node
+        self.fields = fields
+        super().__init__(
+            (MissingNodeOutputs.notice(node, fields) or "The graph step is missing a required output.")
+            + " Return the missing fields in data without repeating completed actions."
+        )
+
+
+def required_output_fields_hint(
+    node: BaseNode, contract_outcomes: tuple[str, ...] | None,
+) -> str | None:
+    """One required-fields sentence shared by the prompt and the final_result tool description."""
+    if not node.outputs or contract_outcomes is None:
+        return None
+    ordinary = [outcome for outcome in node.outcomes if outcome not in contract_outcomes]
+    if not ordinary:
+        return None
+    when = " for " + ", ".join(ordinary) if contract_outcomes else ""
+    return f"Required NodeResult.data fields{when}: " + ", ".join(node.outputs) + "."
+
+
 def graph_result_instruction(
     node: BaseNode, contract_outcomes: tuple[str, ...] | None, chat_final_outcomes: tuple[str, ...] = (),
 ) -> str:
     text = "\nDeclared outcomes: " + ", ".join(node.outcomes)
-    if node.outputs and contract_outcomes is not None:
-        ordinary = [outcome for outcome in node.outcomes if outcome not in contract_outcomes]
-        if ordinary:
-            when = " for " + ", ".join(ordinary) if contract_outcomes else ""
-            text += f"\nRequired NodeResult.data fields{when}: " + ", ".join(node.outputs) + "."
+    if hint := required_output_fields_hint(node, contract_outcomes):
+        text += "\n" + hint
     if chat_final_outcomes:
         text += "\nFor a final chat outcome (" + ", ".join(chat_final_outcomes) + """), write the user-facing summary
 in the user's language. Answer simple questions directly. For work requests, even when blocked:
@@ -1715,22 +1842,23 @@ private reasoning, secrets and raw logs. Preserve the requested output format. D
 
 def graph_result_output(node: BaseNode | None, contract_outcomes: tuple[str, ...] | None,
                         artifact_outputs: dict[str, str] | None = None) -> Any:
-    if not isinstance(node, AgentNode) or not node.outputs or contract_outcomes is None:
+    if not isinstance(node, AgentNode):
         return NodeResult
-    ordinary = [outcome for outcome in node.outcomes if outcome not in contract_outcomes]
-    if not ordinary:
-        return NodeResult
+    schema = NodeResult.model_json_schema()
+    schema["properties"]["outcome"]["enum"] = list(node.outcomes)
+    ordinary = [outcome for outcome in node.outcomes if contract_outcomes is not None and outcome not in contract_outcomes]
+    if not node.outputs or not ordinary:
+        return Annotated[NodeResult, WithJsonSchema(schema)]
     artifact_types = artifact_outputs or {}
 
     def require_declared_outputs(value: NodeResult) -> NodeResult:
         if value.outcome in ordinary:
             if missing := missing_declared_outputs(node.outputs, value.data):
-                # A visit may have already performed an action. This is a terminal
-                # failure, not a ValueError that the SDK can turn into a model retry.
-                raise MissingNodeOutputs(node.id, missing)
+                raise MissingNodeOutputsValidation(node.id, missing)
             invalid = tuple(
                 name for name in node.outputs
-                if artifact_types.get(name) in {"text", "file"} and not isinstance(value.data.get(name), str)
+                if name in value.data and artifact_types.get(name) in {"text", "file"}
+                and not isinstance(value.data[name], str)
             )
             if invalid:
                 # The commit rejects a non-string text artifact; let the model
@@ -1741,7 +1869,6 @@ def graph_result_output(node: BaseNode | None, contract_outcomes: tuple[str, ...
                 )
         return value
 
-    schema = NodeResult.model_json_schema()
     # Text content and file artifact ids are strings. A json artifact keeps its
     # structured value for conditions and later steps; fall back to the
     # permissive shape when the artifact type is unknown.
@@ -1760,10 +1887,10 @@ def graph_result_output(node: BaseNode | None, contract_outcomes: tuple[str, ...
         schema["properties"]["data"] = data
         schema["required"].append("data")
     result = Annotated[NodeResult, WithJsonSchema(schema), AfterValidator(require_declared_outputs)]
-    # A malformed final_result JSON is a model formatting error and may be
-    # retried. Missing declared outputs after an action still raise
-    # MissingNodeOutputs, which is terminal rather than a retryable ValueError.
-    return ToolOutput(result, name="final_result", max_retries=2, strict=False)
+    return ToolOutput(
+        result, name="final_result", description=required_output_fields_hint(node, contract_outcomes),
+        max_retries=2, strict=False,
+    )
 
 
 def missing_declared_outputs(names: tuple[str, ...], data: dict[str, Any]) -> tuple[str, ...]:
@@ -1842,6 +1969,18 @@ class GraphReference(GraphContract):
     revision: int = Field(strict=True, ge=1, le=2_147_483_647)
 
 
+@lru_cache(maxsize=256)
+def _validate_pinned_definition_json(canonical_json: str, definition_digest: str) -> AgentGraphDefinition:
+    if persisted_content_digest(canonical_json) != definition_digest:
+        raise ValueError("The pinned dependency content does not match its digest.")
+    return AgentGraphDefinition.model_validate_json(canonical_json)
+
+
+def validate_pinned_definition(definition: Mapping[str, Any], definition_digest: str) -> AgentGraphDefinition:
+    canonical = json.dumps(definition, sort_keys=True, separators=(",", ":"))
+    return _validate_pinned_definition_json(canonical, definition_digest)
+
+
 class PinnedGraphDependency(GraphContract):
     """One exact published revision retained inside an admitted closure."""
 
@@ -1854,9 +1993,7 @@ class PinnedGraphDependency(GraphContract):
 
     @model_validator(mode="after")
     def validate_pinned(self) -> Self:
-        if persisted_content_digest(json.dumps(self.definition, sort_keys=True, separators=(",", ":"))) != self.definition_digest:
-            raise ValueError("The pinned dependency content does not match its digest.")
-        AgentGraphDefinition.model_validate(self.definition)
+        validate_pinned_definition(self.definition, self.definition_digest)
         return self
 
 
@@ -1887,6 +2024,7 @@ class SubworkflowInvocationPlan(GraphContract):
     authority_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     visit: int = Field(strict=True, ge=1)
     deadline: datetime
+    branch: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("inputs", mode="before")
     @classmethod
@@ -1907,7 +2045,7 @@ class SubworkflowPlan(GraphContract):
     index_key: str | None = None
     max_concurrency: int = Field(strict=True, ge=1, le=SUBWORKFLOW_MAX_CONCURRENCY)
     on_error: Literal["collect", "cancel_remaining"]
-    workspace: Literal["none", "shared_serial"]
+    workspace: Literal["none", "shared_serial", "isolated_branch"]
     deadline: datetime
     items: tuple[SubworkflowInvocationPlan, ...] = Field(default=(), max_length=SUBWORKFLOW_MAX_ITEMS)
 
@@ -1976,6 +2114,7 @@ class GraphBinding(GraphContract):
     # Set only for a durable child invocation; the manifest digest stays the
     # original root admission that owns authority.
     invocation_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    isolated_workspace: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 def resolve_launch_parameters(
@@ -2152,6 +2291,120 @@ class GraphImport(GraphContract):
         return self
 
 
+GraphExportSource = Literal["published", "draft", "latest"]
+GraphImportMode = Literal["upsert", "create", "update", "copy"]
+GraphBundleSkipReason = Literal["no_publication", "internal", "archived", "unauthorized", "missing"]
+
+
+class GraphBundleExportRequest(GraphContract):
+    graph_ids: tuple[GraphId, ...] = Field(default=(), max_length=MAX_GRAPH_BUNDLE_ITEMS)
+    source: GraphExportSource = "published"
+    include_dependencies: bool = Field(default=True, strict=True)
+    include_internal: bool = Field(default=False, strict=True)
+    include_archived: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def unique_ids(self) -> Self:
+        if len(set(self.graph_ids)) != len(self.graph_ids):
+            raise ValueError("Export selection must not repeat graph IDs.")
+        return self
+
+
+class GraphBundleEntry(GraphContract):
+    graph_id: GraphId
+    name: str = Field(max_length=200)
+    source: Literal["published", "draft"]
+    revision: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    dependency: bool = Field(default=False, strict=True)
+    document: GraphPortable
+
+    @model_validator(mode="after")
+    def matches_definition(self) -> Self:
+        if self.document.definition.get("id") != self.graph_id:
+            raise ValueError("Bundle entry graph_id must match its definition ID.")
+        return self
+
+
+class GraphBundleSkip(GraphContract):
+    graph_id: GraphId
+    name: str = Field(max_length=200)
+    reason: GraphBundleSkipReason
+
+
+class GraphBundle(GraphContract):
+    format: Literal["taskonaut-process-bundle"] = GRAPH_BUNDLE_FORMAT
+    version: Literal[1] = GRAPH_BUNDLE_VERSION
+    exported_at: str = Field(min_length=1, max_length=64)
+    processes: tuple[GraphBundleEntry, ...] = Field(max_length=MAX_GRAPH_BUNDLE_ITEMS)
+    skipped: tuple[GraphBundleSkip, ...] = Field(default=(), max_length=MAX_GRAPH_BUNDLE_ITEMS)
+
+    @model_validator(mode="after")
+    def unique_processes(self) -> Self:
+        ids = [item.graph_id for item in self.processes]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Process bundle must not repeat graph IDs.")
+        return self
+
+
+class GraphBundleImportRequest(GraphContract):
+    document: GraphBundle | GraphPortable
+    mode: GraphImportMode = "upsert"
+    publish: bool = Field(default=False, strict=True)
+    selected_graph_ids: tuple[GraphId, ...] = Field(default=(), max_length=MAX_GRAPH_BUNDLE_ITEMS)
+    expected_versions: dict[GraphId, int] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def valid_expected_versions(self) -> Self:
+        if len(set(self.selected_graph_ids)) != len(self.selected_graph_ids):
+            raise ValueError("Import selection must not repeat graph IDs.")
+        for version in self.expected_versions.values():
+            if type(version) is not int or version < 0 or version > 2_147_483_646:
+                raise ValueError("Expected draft versions must be non-negative integers.")
+        return self
+
+
+class GraphBundlePreviewItem(GraphContract):
+    graph_id: GraphId
+    name: str
+    digest: str
+    source: Literal["published", "draft"]
+    revision: int | None
+    existing_version: int | None
+    dependency: bool
+    action: Literal["create", "update", "copy", "skip", "error"]
+    error: str | None
+
+
+class GraphBundlePreview(GraphContract):
+    format: Literal["single", "bundle"]
+    items: tuple[GraphBundlePreviewItem, ...]
+    create_count: int
+    update_count: int
+    copy_count: int
+    skip_count: int
+    error_count: int
+
+
+class GraphBundleImportItemResult(GraphContract):
+    graph_id: GraphId
+    target_graph_id: GraphId
+    name: str
+    status: Literal["created", "updated", "copied", "skipped", "failed"]
+    version: int | None
+    published_revision: int | None
+    error: str | None
+
+
+class GraphBundleImportReceipt(GraphContract):
+    items: tuple[GraphBundleImportItemResult, ...]
+    created_count: int
+    updated_count: int
+    copied_count: int
+    skipped_count: int
+    failed_count: int
+    published_count: int
+
+
 class GraphConfiguration(GraphContract):
     graph: GraphReference
     selection: ModelSelection | None = None
@@ -2291,8 +2544,15 @@ class GraphProcessConnection(GraphContract):
     supports_youtrack_issue_scope: bool
 
 
+class ReviewedTarget(GraphContract):
+    project_id: str
+    target_branch: str
+    terms_digest: str = Field(pattern=SHA256_PATTERN)
+
+
 class GraphConnectionsPreview(GraphContract):
     graph: GraphReference
+    reviewed_target: ReviewedTarget | None = Field(default=None, exclude_if=lambda value: value is None)
     connections: tuple[GraphProcessConnection, ...]
     missing_required: int = Field(ge=0)
     missing_optional: int = Field(ge=0)
@@ -2428,7 +2688,7 @@ class GraphStepPlan(GraphContract):
     index_key: str | None = None
     max_concurrency: int
     on_error: Literal["collect", "cancel_remaining"]
-    workspace: Literal["none", "shared_serial"]
+    workspace: Literal["none", "shared_serial", "isolated_branch"]
     deadline: str
 
 
@@ -2507,6 +2767,24 @@ class GraphStepBranch(GraphContract):
     interruption: Literal["cancelled", "failed"] | None
 
 
+class ConnectorAttempt(GraphContract):
+    attempt: int = Field(strict=True, ge=1, le=20)
+    started_at: AwareDatetime
+    finished_at: AwareDatetime
+    reason: RetryReason | None = None
+    status_code: int | None = Field(default=None, ge=100, le=599)
+    retry_at: AwareDatetime | None = None
+    outcome: Literal["retry", "success", "failed", "exhausted"]
+
+
+class ConnectorRetry(GraphContract):
+    """A host-only timer, never a graph outcome or an instruction from a model."""
+
+    next_attempt: int = Field(strict=True, ge=2, le=20)
+    wake_at: AwareDatetime
+    deadline: AwareDatetime
+
+
 class GraphStep(GraphContract):
     """One durable agent visit with the counts and usage already recorded for it."""
 
@@ -2538,6 +2816,7 @@ class GraphStep(GraphContract):
     cost_usd: str | None
     # Physical attempts in ledger order, each an opaque reference to its row.
     attempts: tuple[GraphStepAttempt, ...] = ()
+    connector_attempts: tuple[ConnectorAttempt, ...] = Field(default=(), exclude_if=lambda value: not value)
     attempts_limited: bool = False
     cost: GraphStepCost = GraphStepCost(state="unknown", known_usd=None)
     retried_attempts: int = 0
@@ -2549,7 +2828,7 @@ class GraphStep(GraphContract):
     output_data: dict[str, Any] | None = None
     # graph_outputs key → producing visit. A missing receipt never supplies a value.
     handoffs: dict[str, int | None] = Field(default_factory=dict)
-    effect_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | MISSING = Field(
+    effect_id: Annotated[str, Field(pattern=SHA256_PATTERN)] | MISSING = Field(
         default=MISSING, exclude_if=lambda value: value is MISSING,
         description="The requester's confirmed launch receipt, even if the visit output was not saved.",
     )

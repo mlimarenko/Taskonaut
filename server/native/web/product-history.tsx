@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react"
 import { useMessageHighlight } from "./message-highlight"
 import { DocumentMarkdown } from "./document-markdown"
 import { ArrowRight, Copy, Download, FileText, History, LockKeyhole, MessageSquare, Plus, RefreshCw } from "lucide-react"
@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge"
 import { Notice } from "@/components/ui/alert"
 import { Label } from "@/components/ui/label"
 import { ApiError, csrfToken } from "./api"
-import { useI18n, t, formatDate, formatNumber, localizedError, InterfaceError } from "./i18n"
+import { useI18n, t, formatDate, formatNumber, localizedError, InterfaceError, type catalogs } from "./i18n"
 import { closeDetailsOnEscape, focusUnclaimed } from "./disclosure"
 import { useBackgroundRead } from "./background-read-state"
 import { RefreshButton } from "./product-list"
@@ -15,11 +15,12 @@ import { PageControls, PagedText } from "./page-controls"
 import { appBrand, useDocumentTitle } from "./brand"
 import { AgentGraphSelectionControl, AgentGraphSelectionNotice, useAgentGraphSelection } from "./agent-graph-selection"
 import {
-  continueProductSession, getHistorySession, getMe, listConnections, getProductSessionFileContent,
-  getProductSessionMessagePart, listProductContinuationFiles, listProductSessionChildren, listProductSessionFiles,
-  listProductSessionMessages, previewProductContinuation,
-  type ContinuationRecoveryFile, type HistoryAttachment, type HistoryMessage, type ProductContinuationResult,
-  type MessagePaging, type ProductFile,
+  continueProductSession, getHistoryMessagePart, getHistorySession, getMe, listConnections,
+  getProductSessionFileContent, listHistoryMessages, listHistorySessionChildren,
+  listProductContinuationFiles, listProductSessionFiles, markHistorySessionRead,
+  previewProductContinuation,
+  type ContinuationBlocker, type ContinuationRecoveryFile, type HistoryAttachment, type HistoryMessage,
+  type MessagePaging, type ProductContinuationPreview, type ProductContinuationResult, type ProductFile,
 } from "./generated/api"
 import "./product-history.css"
 import slackLogo from "./assets/slack-logo.svg"
@@ -51,8 +52,7 @@ function useJson<T>(path: string | null, enabled: boolean, revision: number, loa
   const [result, setResult] = useState<Load<T>>({ key: "", loading: false })
   const [retry, setRetry] = useState(0)
   const recovery = useBackgroundRead(path ?? "", () => setRetry(value => value + 1))
-  const loader = useRef(load)
-  loader.current = load
+  const loadNow = useEffectEvent(load)
   const resultNow = useRef(result)
   resultNow.current = result
   useEffect(() => {
@@ -60,7 +60,7 @@ function useJson<T>(path: string | null, enabled: boolean, revision: number, loa
     const controller = new AbortController()
     // Keep the reader mounted during a periodic check, never across a change of request.
     setResult(last => last.key === key && last.data ? last : { key, loading: true })
-    void loader.current(controller.signal).then(data => {
+    void loadNow(controller.signal).then(data => {
       if (!controller.signal.aborted) {
         recovery.success()
         setResult({ key, data, loading: false })
@@ -150,8 +150,9 @@ function PagedMessage({ message, sessionId, onDenied, paging }: MessageProps & {
   const current = part ?? 1
   const result = useJson(part === null ? null : `${sessionId}:${message.id}:${paging.revision}:${part}`,
     part !== null, attempt, async signal => {
-      const { data } = await getProductSessionMessagePart({
-        path: { run_id: sessionId, message_id: message.id }, query: { revision: paging.revision, part: current }, signal,
+      const { data } = await getHistoryMessagePart({
+        path: { run_id: sessionId, message_id: message.id },
+        query: { source: "legacy", revision: paging.revision, part: current }, signal,
       })
       if (!data || data.session_id !== sessionId || data.message_id !== message.id || data.part !== current ||
           data.revision !== paging.revision || typeof data.content !== "string" || !data.content) {
@@ -208,6 +209,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
   const recoveryButton = useRef<HTMLButtonElement>(null)
   const messagesSection = useRef<HTMLElement>(null)
   const targetHandled = useRef(""), targetPagesChecked = useRef(0)
+  const markedRead = useRef("")
   const [highlightedMessageId, setHighlightedMessageId] = useMessageHighlight()
   const [targetStatus, setTargetStatus] = useState<"jumped" | "missing" | null>(null)
   const fileOpener = useRef<HTMLButtonElement>(null)
@@ -219,10 +221,14 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
   const path = { run_id: sessionId }
   const detail = useJson(`/history/sessions/${encodeURIComponent(sessionId)}?source=legacy`, enabled, revision,
     async signal => (await getHistorySession({ path, query: { source: "legacy" }, signal })).data, authorityRevision)
-  const messages = useJson(`${root}/messages?limit=40&offset=${messageOffset}`, enabled, revision,
-    async signal => (await listProductSessionMessages({ path, query: { limit: 40, offset: messageOffset }, signal })).data)
-  const children = useJson(`${root}/children?limit=20&offset=${childOffset}`, enabled, revision,
-    async signal => (await listProductSessionChildren({ path, query: { limit: 20, offset: childOffset }, signal })).data)
+  const messages = useJson(`${root}/messages?source=legacy&limit=40&offset=${messageOffset}`, enabled, revision,
+    async signal => (await listHistoryMessages({
+      path, query: { source: "legacy", limit: 40, offset: messageOffset }, signal,
+    })).data)
+  const children = useJson(`${root}/children?source=legacy&limit=20&offset=${childOffset}`, enabled, revision,
+    async signal => (await listHistorySessionChildren({
+      path, query: { source: "legacy", limit: 20, offset: childOffset }, signal,
+    })).data)
   const files = useJson(`${root}/files?limit=20&offset=${fileOffset}`, enabled, revision,
     async signal => (await listProductSessionFiles({ path, query: { limit: 20, offset: fileOffset }, signal })).data)
   const recovery = useJson(`${root}/continuation/files`, enabled && historicalOnly, revision,
@@ -271,8 +277,13 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
       heading.current?.focus({ preventScroll: historicalOnly })
       focused.current = true
     }
-    if (session.read_marker_key && session.completion_marker) {
-      try { localStorage.setItem(session.read_marker_key, session.completion_marker) } catch { /* Browser storage is optional. */ }
+    if (session.unread && markedRead.current !== session.id) {
+      markedRead.current = session.id
+      void markHistorySessionRead({
+        path: { run_id: session.id }, query: { source: "legacy" },
+      }).catch(() => {
+        if (markedRead.current === session.id) markedRead.current = ""
+      })
     }
   }, [session, enabled, historicalOnly, targetMessageId])
   useEffect(() => {
@@ -458,6 +469,41 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
   </section>
 }
 
+type MessageKey = keyof typeof catalogs.en
+const historyBlockerKeys = new Map<string, { message: MessageKey; action: MessageKey }>([
+  ["protected_child", { message: "workspace.historyBlocker.protected_child.message", action: "workspace.historyBlocker.protected_child.action" }],
+  ["family_deleting", { message: "workspace.historyBlocker.family_deleting.message", action: "workspace.historyBlocker.family_deleting.action" }],
+  ["active_work", { message: "workspace.historyBlocker.active_work.message", action: "workspace.historyBlocker.active_work.action" }],
+  ["live_owner", { message: "workspace.historyBlocker.live_owner.message", action: "workspace.historyBlocker.live_owner.action" }],
+  ["unsettled_journal", { message: "workspace.historyBlocker.unsettled_journal.message", action: "workspace.historyBlocker.unsettled_journal.action" }],
+  ["unsettled_computer", { message: "workspace.historyBlocker.unsettled_computer.message", action: "workspace.historyBlocker.unsettled_computer.action" }],
+  ["uncertain_operations", { message: "workspace.historyBlocker.uncertain_operations.message", action: "workspace.historyBlocker.uncertain_operations.action" }],
+  ["uncertain_tools", { message: "workspace.historyBlocker.uncertain_tools.message", action: "workspace.historyBlocker.uncertain_tools.action" }],
+  ["pending_approval", { message: "workspace.historyBlocker.pending_approval.message", action: "workspace.historyBlocker.pending_approval.action" }],
+  ["active_mission", { message: "workspace.historyBlocker.active_mission.message", action: "workspace.historyBlocker.active_mission.action" }],
+  ["open_goal", { message: "workspace.historyBlocker.open_goal.message", action: "workspace.historyBlocker.open_goal.action" }],
+  ["unknown_machine", { message: "workspace.historyBlocker.unknown_machine.message", action: "workspace.historyBlocker.unknown_machine.action" }],
+  ["provider_export", { message: "workspace.historyBlocker.provider_export.message", action: "workspace.historyBlocker.provider_export.action" }],
+  ["unverified_workspace", { message: "workspace.historyBlocker.unverified_workspace.message", action: "workspace.historyBlocker.unverified_workspace.action" }],
+])
+const unknownBlockerKeys = { message: "workspace.historyBlocker.unknown.message", action: "workspace.historyBlocker.unknown.action" } as const satisfies { message: MessageKey; action: MessageKey }
+
+export function ContinuationBlockers({ blockers }: { blockers: ContinuationBlocker[] }) {
+  const { t } = useI18n()
+  return <Notice>{blockers.map((blocker, index) => {
+    const copy = historyBlockerKeys.get(blocker.code) ?? unknownBlockerKeys
+    return <p key={`${blocker.code}:${index}`}>{t(copy.message)} {t(copy.action)}</p>
+  })}</Notice>
+}
+
+export function ContinuationSummary({ data }: {
+  data: Pick<ProductContinuationPreview, "imported_count" | "history_count" | "file_notice">
+}) {
+  const { t } = useI18n()
+  return <p className="ph-muted">{t("workspace.historyImported", { imported: data.imported_count == null ? "—" : formatNumber(data.imported_count), total: data.history_count == null ? "—" : formatNumber(data.history_count) })}
+    {" "}{t("workspace.historyNoReplay")} {t("workspace.historyFileNotice")}</p>
+}
+
 function ContinuationComposer({ sessionId, active, revision, onContinued, onDenied }: {
   sessionId: string; active: boolean; revision: number
   onContinued: (session: HistorySessionRef) => void; onDenied: (error: Error) => void
@@ -519,12 +565,9 @@ function ContinuationComposer({ sessionId, active, revision, onContinued, onDeni
     {review.loading ? <p role="status" className="ph-muted">{t("workspace.historyCheckingWork")}</p>
       : review.error ? <Notice error>{localizedError(review.error)}</Notice>
       : data?.state === "continued" && data.continuation ? <Button onClick={() => onContinued(data.continuation!)}>{t("workspace.historyOpenContinued")}</Button>
-      : data?.state === "blocked" ? <Notice>{data.blockers.map(blocker => <p key={blocker.code}>
-        {blocker.message} {blocker.action}
-      </p>)}</Notice>
+      : data?.state === "blocked" ? <ContinuationBlockers blockers={data.blockers} />
       : data && <form onSubmit={event => void submit(event)} className="ph-continuation-form">
-        <p className="ph-muted">{t("workspace.historyImported", { imported: data.imported_count == null ? "—" : formatNumber(data.imported_count), total: data.history_count == null ? "—" : formatNumber(data.history_count) })}
-          {" "}{t("workspace.historyNoReplay")} {data.file_notice}</p>
+        <ContinuationSummary data={data} />
         {data.requires_recent_history && <Label className="ph-check"><Checkbox checked={recent} disabled={busy}
           onChange={event => setRecent(event.target.checked)} />{t("workspace.historyAcceptRecent")}</Label>}
         {data.requires_workspace_ack && <Label className="ph-check"><Checkbox checked={omissions} disabled={busy}

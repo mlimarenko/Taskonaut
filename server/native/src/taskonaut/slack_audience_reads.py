@@ -1,7 +1,5 @@
 """Bound Slack audience lookups independently of browser/event frequency."""
 
-from __future__ import annotations
-
 import asyncio
 import math
 from collections import OrderedDict

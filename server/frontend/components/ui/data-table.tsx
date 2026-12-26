@@ -1,4 +1,5 @@
 import * as React from "react"
+import { ArrowDown, ArrowUp } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Checkbox, TextField } from "@/components/ui/field"
@@ -45,6 +46,12 @@ export interface DataTableLabels extends TableFilterLabels {
   pagination: string
   selectPage: string
   selectRow: (key: string) => string
+  order: string
+  widths: string
+  moveColumn: (column: string, direction: "earlier" | "later") => string
+  columnWidth: (column: string) => string
+  autoWidth: string
+  resetColumnWidth: (column: string) => string
 }
 
 export interface DataTableSelection<Row> {
@@ -69,6 +76,13 @@ export interface DataTableProps<Row> {
   onSortChange?: (sort: TableSort | undefined) => void
   onClearAll?: () => void
   visibility?: { hidden: ReadonlySet<string>; onChange: (ids: Set<string>) => void }
+  /**
+   * Optional controlled column layout. Omit to keep order and widths in memory.
+   * `order` lists column ids (unknown ids ignored, missing columns keep source order);
+   * `widths` maps column ids to pixels, clamped to the data table min/max width.
+   */
+  layout?: { order?: readonly string[]; widths?: Readonly<Record<string, number>> }
+  onLayoutChange?: (layout: { order: readonly string[]; widths: Readonly<Record<string, number>> }) => void
   selection?: DataTableSelection<Row>
   rowActivation?: DataTableRowActivation<Row>
   pagination?: { page: number; pageCount: number; label: string; onChange: (page: number) => void }
@@ -77,6 +91,81 @@ export interface DataTableProps<Row> {
   toolbar?: React.ReactNode
   density?: "comfortable" | "compact"
   className?: string
+}
+
+export const dataTableColumnMinWidth = 80
+export const dataTableColumnMaxWidth = 640
+export const dataTableColumnWidthStep = 8
+
+export function clampDataTableColumnWidth(value: number): number | undefined {
+  if (!Number.isFinite(value)) return undefined
+  return Math.min(dataTableColumnMaxWidth, Math.max(dataTableColumnMinWidth, Math.round(value)))
+}
+
+function normalizedColumnWidth(value: unknown): number | undefined {
+  return typeof value === "number" ? clampDataTableColumnWidth(value) : undefined
+}
+
+function isProtectedDataTableColumn<Row>(columns: readonly DataTableColumn<Row>[], column: DataTableColumn<Row>) {
+  return columns[0]?.id === column.id || column.required === true
+}
+
+/** Apply a preferred id order, keeping the first source column first and appending new columns. */
+export function orderDataTableColumns<Row>(
+  columns: readonly DataTableColumn<Row>[],
+  order: readonly string[] | undefined,
+): DataTableColumn<Row>[] {
+  if (!columns.length) return []
+  const byId = new Map<string, DataTableColumn<Row>>()
+  for (const column of columns) if (!byId.has(column.id)) byId.set(column.id, column)
+  const ordered: DataTableColumn<Row>[] = []
+  const seen = new Set<string>()
+  const first = columns[0]
+  if (first) {
+    ordered.push(first)
+    seen.add(first.id)
+  }
+  for (const id of order ?? []) {
+    if (seen.has(id)) continue
+    const column = byId.get(id)
+    if (!column) continue
+    ordered.push(column)
+    seen.add(id)
+  }
+  for (const column of columns) {
+    if (seen.has(column.id)) continue
+    ordered.push(column)
+    seen.add(column.id)
+  }
+  return ordered
+}
+
+/** Swap one movable column with an adjacent movable column; protected columns keep their place. */
+export function reorderDataTableColumn<Row>(
+  columns: readonly DataTableColumn<Row>[],
+  order: readonly string[] | undefined,
+  id: string,
+  direction: "earlier" | "later",
+): string[] | undefined {
+  const ordered = orderDataTableColumns(columns, order)
+  const ids = ordered.map((column) => column.id)
+  const position = ids.indexOf(id)
+  if (position < 0) return undefined
+  const column = ordered[position]
+  if (!column || isProtectedDataTableColumn(columns, column)) return undefined
+  const targetPosition = position + (direction === "earlier" ? -1 : 1)
+  if (targetPosition < 0 || targetPosition >= ordered.length) return undefined
+  const target = ordered[targetPosition]
+  if (!target || isProtectedDataTableColumn(columns, target)) return undefined
+  const next = [...ids]
+  ;[next[position], next[targetPosition]] = [next[targetPosition], next[position]]
+  return next
+}
+
+function columnWidthStyle(width: number | undefined): React.CSSProperties | undefined {
+  return width === undefined
+    ? undefined
+    : { "--ta-column-width": `${width}px` } as React.CSSProperties
 }
 
 const interactiveControls = [
@@ -164,6 +253,72 @@ function PageCheckbox({
   )
 }
 
+function ColumnWidthControl({
+  column,
+  width,
+  labels,
+  onChange,
+}: {
+  column: string
+  width?: number
+  labels: { width: (column: string) => string; auto: string }
+  onChange: (value: number | undefined) => void
+}) {
+  const [draft, setDraft] = React.useState(width === undefined ? "" : String(width))
+  const lastWidth = React.useRef(width)
+  React.useEffect(() => {
+    if (lastWidth.current === width) return
+    lastWidth.current = width
+    setDraft(width === undefined ? "" : String(width))
+  }, [width])
+
+  function commit(raw: string) {
+    const trimmed = raw.trim()
+    if (!trimmed) {
+      onChange(undefined)
+      setDraft("")
+      return
+    }
+    const next = clampDataTableColumnWidth(Number(trimmed))
+    if (next === undefined) {
+      setDraft(width === undefined ? "" : String(width))
+      return
+    }
+    onChange(next)
+    setDraft(String(next))
+  }
+
+  return (
+    <TextField
+      type="number"
+      min={dataTableColumnMinWidth}
+      max={dataTableColumnMaxWidth}
+      step={dataTableColumnWidthStep}
+      label={labels.width(column)}
+      placeholder={labels.auto}
+      value={draft}
+      onChange={(event) => {
+        const raw = event.target.value
+        setDraft(raw)
+        if (!raw.trim()) {
+          onChange(undefined)
+          return
+        }
+        const parsed = Number(raw)
+        if (Number.isFinite(parsed) && parsed >= dataTableColumnMinWidth && parsed <= dataTableColumnMaxWidth) {
+          onChange(Math.round(parsed))
+        }
+      }}
+      onBlur={(event) => commit(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter") return
+        event.preventDefault()
+        commit(event.currentTarget.value)
+      }}
+    />
+  )
+}
+
 export function DataTable<Row>({
   columns,
   rows,
@@ -174,6 +329,8 @@ export function DataTable<Row>({
   onSortChange,
   onClearAll,
   visibility,
+  layout,
+  onLayoutChange,
   selection,
   rowActivation,
   pagination,
@@ -187,21 +344,68 @@ export function DataTable<Row>({
   const grid = React.useRef<HTMLTableElement>(null)
   const header = React.useRef<HTMLTableSectionElement>(null)
   const headerControls = React.useRef(new Map<string, HTMLButtonElement>())
-  const active = columns.filter((column) => column.filter?.selected.length)
-  const visible = columns.filter(
-    (column, index) =>
-      index === 0 ||
+  const [internalOrder, setInternalOrder] = React.useState<readonly string[]>([])
+  const [internalWidths, setInternalWidths] = React.useState<Readonly<Record<string, number>>>({})
+  const order = layout?.order ?? internalOrder
+  const widthValues = layout?.widths ?? internalWidths
+  const orderedColumns = orderDataTableColumns(columns, order)
+  const sourceIndex = new Map(columns.map((column, index) => [column.id, index]))
+  const effectiveWidths = new Map<string, number>()
+  for (const [id, value] of Object.entries(widthValues)) {
+    const width = normalizedColumnWidth(value)
+    if (width !== undefined) effectiveWidths.set(id, width)
+  }
+  const active = orderedColumns.filter((column) => column.filter?.selected.length)
+  const visible = orderedColumns.filter(
+    (column) =>
+      sourceIndex.get(column.id) === 0 ||
       column.required ||
       sort?.column === column.id ||
       column.filter?.selected.length ||
       !visibility?.hidden.has(column.id)
   )
-  const hasColumnControl = visibility && columns.some((column, index) => index > 0 && !column.required)
+  const hasColumnControl = columns.length > 0
   const selectableKeys = selection
     ? rows.filter((row) => selection.canSelect?.(row) !== false).map(rowKey)
     : []
   const selectedOnPage = selectableKeys.filter((key) => selection?.selected.has(key)).length
   const stateContent = state?.content ?? empty
+  const layoutLabels = {
+    order: labels.order,
+    widths: labels.widths,
+    move: labels.moveColumn,
+    width: labels.columnWidth,
+    auto: labels.autoWidth,
+    resetWidth: labels.resetColumnWidth,
+  }
+
+  function commitLayout(nextOrder: readonly string[], nextWidths: Readonly<Record<string, number>>) {
+    const normalizedOrder = orderDataTableColumns(columns, nextOrder).map((column) => column.id)
+    const normalizedWidths: Record<string, number> = {}
+    for (const [id, value] of Object.entries(nextWidths)) {
+      const width = normalizedColumnWidth(value)
+      if (width !== undefined) normalizedWidths[id] = width
+    }
+    if (!layout?.order) setInternalOrder(normalizedOrder)
+    if (!layout?.widths) setInternalWidths(normalizedWidths)
+    onLayoutChange?.({ order: normalizedOrder, widths: normalizedWidths })
+  }
+
+  function moveColumn(id: string, direction: "earlier" | "later") {
+    const nextOrder = reorderDataTableColumn(columns, order, id, direction)
+    if (nextOrder) commitLayout(nextOrder, widthValues)
+  }
+
+  function setColumnWidth(id: string, value: number | undefined) {
+    const nextWidths = { ...widthValues }
+    if (value === undefined) delete nextWidths[id]
+    else {
+      const width = clampDataTableColumnWidth(value)
+      if (width === undefined) delete nextWidths[id]
+      else nextWidths[id] = width
+    }
+    commitLayout(order, nextWidths)
+  }
 
   React.useEffect(() => {
     const viewport = region.current
@@ -305,27 +509,91 @@ export function DataTable<Row>({
               </PopoverTrigger>
               <PopoverContent className="ta-table-popover" aria-label={labels.columns} align="end">
                 <strong>{labels.columns}</strong>
-                <fieldset className="ta-table-popover__options" aria-label={labels.columns}>
-                  {columns.map((column, index) => (
-                    <label className="ta-table-popover__option" key={column.id}>
-                      <Checkbox
-                        checked={visible.includes(column)}
-                        disabled={
-                          index === 0 ||
-                          column.required ||
-                          sort?.column === column.id ||
-                          Boolean(column.filter?.selected.length)
-                        }
-                        onChange={(event) => {
-                          const next = new Set(visibility.hidden)
-                          if (event.target.checked) next.delete(column.id)
-                          else next.add(column.id)
-                          visibility.onChange(next)
-                        }}
-                      />
-                      {column.header}
-                    </label>
-                  ))}
+                {visibility && (
+                  <fieldset className="ta-table-popover__options" aria-label={labels.columns}>
+                    {orderedColumns.map((column) => (
+                      <label className="ta-table-popover__option" key={column.id}>
+                        <Checkbox
+                          checked={visible.includes(column)}
+                          disabled={
+                            sourceIndex.get(column.id) === 0 ||
+                            column.required ||
+                            sort?.column === column.id ||
+                            Boolean(column.filter?.selected.length)
+                          }
+                          onChange={(event) => {
+                            const next = new Set(visibility.hidden)
+                            if (event.target.checked) next.delete(column.id)
+                            else next.add(column.id)
+                            visibility.onChange(next)
+                          }}
+                        />
+                        {column.header}
+                      </label>
+                    ))}
+                  </fieldset>
+                )}
+                <fieldset className="ta-table-popover__group" aria-label={layoutLabels.order}>
+                  <legend className="ta-table-popover__legend">{layoutLabels.order}</legend>
+                  <div className="ta-table-popover__column-list">
+                    {orderedColumns.map((column) => {
+                      const earlier = reorderDataTableColumn(columns, order, column.id, "earlier")
+                      const later = reorderDataTableColumn(columns, order, column.id, "later")
+                      return (
+                        <div className="ta-table-popover__column" key={column.id}>
+                          <span className="ta-table-popover__column-label">{column.header}</span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={layoutLabels.move(column.header, "earlier")}
+                            disabled={!earlier}
+                            onClick={() => moveColumn(column.id, "earlier")}
+                          >
+                            <ArrowUp aria-hidden="true" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={layoutLabels.move(column.header, "later")}
+                            disabled={!later}
+                            onClick={() => moveColumn(column.id, "later")}
+                          >
+                            <ArrowDown aria-hidden="true" />
+                          </Button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </fieldset>
+                <fieldset className="ta-table-popover__group" aria-label={layoutLabels.widths}>
+                  <legend className="ta-table-popover__legend">{layoutLabels.widths}</legend>
+                  <div className="ta-table-popover__column-list">
+                    {orderedColumns.map((column) => {
+                      const width = effectiveWidths.get(column.id)
+                      return (
+                        <div className="ta-table-popover__column ta-table-popover__column-width" key={column.id}>
+                          <ColumnWidthControl
+                            column={column.header}
+                            width={width}
+                            labels={layoutLabels}
+                            onChange={(value) => setColumnWidth(column.id, value)}
+                          />
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-label={layoutLabels.resetWidth(column.header)}
+                            disabled={width === undefined}
+                            onClick={() => setColumnWidth(column.id, undefined)}
+                          >
+                            {layoutLabels.auto}
+                          </Button>
+                        </div>
+                      )
+                    })}
+                  </div>
                 </fieldset>
               </PopoverContent>
             </Popover>
@@ -356,10 +624,14 @@ export function DataTable<Row>({
               )}
               {visible.map((column) => {
                 const direction = sort?.column === column.id ? sort.direction : undefined
+                const width = effectiveWidths.get(column.id)
                 return (
                   <TableHead
                     key={column.id}
                     scope="col"
+                    data-column-id={column.id}
+                    data-column-width={width}
+                    style={columnWidthStyle(width)}
                     data-align={column.align}
                     aria-sort={direction}
                   >
@@ -424,11 +696,20 @@ export function DataTable<Row>({
                       </label>
                     </TableCell>
                   )}
-                  {visible.map((column) => (
-                    <TableCell key={column.id} data-align={column.align}>
-                      {column.cell(row)}
-                    </TableCell>
-                  ))}
+                  {visible.map((column) => {
+                    const width = effectiveWidths.get(column.id)
+                    return (
+                      <TableCell
+                        key={column.id}
+                        data-column-id={column.id}
+                        data-column-width={width}
+                        style={columnWidthStyle(width)}
+                        data-align={column.align}
+                      >
+                        {column.cell(row)}
+                      </TableCell>
+                    )
+                  })}
                 </TableRow>
               )
             })}

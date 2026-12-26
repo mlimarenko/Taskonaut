@@ -1,7 +1,5 @@
 """Bounded, root-turn timing cohorts for native administrative analytics."""
 
-from __future__ import annotations
-
 import json
 from bisect import bisect_right
 from collections import Counter

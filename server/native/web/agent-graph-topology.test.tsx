@@ -13,23 +13,28 @@ registerHooks({
   },
 })
 
-const { AgentGraphTopology, classifyNodeRole } = await import("./agent-graph-topology")
+const { AgentGraphTopology, classifyNodeRole, captureOverviewScroll, applyOverviewScroll } = await import("./agent-graph-topology")
 
 setLocale("en")
 
-test("step names stay separate from the action in both diagram and route list", () => {
+test("step cards show meaningful subtitles and omit tautological action filler", () => {
   for (const view of ["diagram", "list"] as const) {
     const markup = renderToStaticMarkup(<Tooltip.Provider><AgentGraphTopology
       nodes={[
+        { id: "agent", kind: "agent", label: "Analyze issue", modelLabel: "GPT-5" },
         { id: "route", kind: "condition", label: "Is delivery needed?", modelLabel: "Condition" },
         { id: "nested", kind: "subworkflow", label: "Review API changes", modelLabel: "Subworkflow", childSteps: 5 },
       ]}
-      edges={[{ id: "go", source: "route", target: "nested", label: "review" }]}
-      entry="route" view={view} onSelect={() => {}}
+      edges={[
+        { id: "a", source: "agent", target: "route", label: "done" },
+        { id: "go", source: "route", target: "nested", label: "review" },
+      ]}
+      entry="agent" view={view} onSelect={() => {}}
     /></Tooltip.Provider>)
-    assert.match(markup, /agent-graph-node-name">Is delivery needed\?<\/span><span class="agent-graph-node-action">Choose a route/)
+    assert.match(markup, /agent-graph-node-name">Analyze issue<\/span><span class="agent-graph-node-action">GPT-5/)
+    assert.match(markup, /agent-graph-node-name">Is delivery needed\?<\/span>/)
+    assert.doesNotMatch(markup, /Choose a route|Run a subprocess|Run model instructions/)
     assert.match(markup, /agent-graph-kind">Subprocess<\/span><span class="agent-graph-node-count">Steps: 5/)
-    assert.match(markup, /agent-graph-node-name">Review API changes<\/span><span class="agent-graph-node-action">Run a subprocess/)
   }
 })
 
@@ -151,4 +156,76 @@ test("only editable transition diagrams expose step actions, with a single keybo
   assert.match(list, />MR delivery</)
   assert.match(diagram, /agent-graph-node-flag-delivery[^>]*aria-label="MR delivery"/)
   assert.doesNotMatch(diagram, />MR delivery</)
+})
+
+test("diagram view offers a keyboard-reachable whole-graph overview toggle", () => {
+  const graph = (
+    <Tooltip.Provider><AgentGraphTopology
+      nodes={[
+        { id: "start", kind: "agent", label: "Intake", modelLabel: "GPT-5" },
+        { id: "finish", kind: "deterministic", label: "Finish", modelLabel: "Deterministic" },
+      ]}
+      edges={[{ id: "e1", source: "start", target: "finish", label: "done" }]}
+      entry="start" view="diagram" onSelect={() => {}}
+    /></Tooltip.Provider>
+  )
+  const markup = renderToStaticMarkup(graph)
+  const toggle = markup.match(/<button[^>]*>(?:(?!<\/button>).)*?Show whole graph[\s\S]*?<\/button>/s)?.[0]
+  assert.ok(toggle, "the diagram toolbar has a whole-graph overview toggle")
+  assert.match(toggle!, /aria-pressed="false"/)
+  assert.match(markup, /aria-label="Zoom out"/)
+  assert.match(markup, /aria-label="Reset zoom to 100%"/)
+  assert.match(markup, /aria-label="Zoom in"/)
+  // Nothing is scaled before the command: the default diagram keeps its normal rendering.
+  assert.doesNotMatch(markup, /data-overview|scale\(/)
+
+  // The readable list view has no diagram overview command or state.
+  const list = renderToStaticMarkup(<Tooltip.Provider><AgentGraphTopology
+    nodes={[{ id: "start", kind: "agent", label: "Intake", modelLabel: "GPT-5" }]}
+    edges={[{ id: "e1", source: "start", target: null, label: "done" }]}
+    entry="start" view="list" onSelect={() => {}}
+  /></Tooltip.Provider>)
+  assert.doesNotMatch(list, /Show whole graph|data-overview|agent-graph-zoom/)
+
+  // The Russian catalog labels the same control.
+  setLocale("ru")
+  try {
+    assert.match(renderToStaticMarkup(graph), /Показать весь граф/)
+  } finally {
+    setLocale("en")
+  }
+})
+
+test("overview scroll protocol captures before entry and restores once on exit", () => {
+  const saved: { current: ScrollToOptions | null } = { current: null }
+  const calls: ScrollToOptions[] = []
+  const viewport = { scrollLeft: 320, scrollTop: 480, scrollTo: (options: ScrollToOptions) => { calls.push(options) } }
+  captureOverviewScroll(viewport, saved)
+  // A repeated capture keeps the original pre-overview position.
+  captureOverviewScroll(viewport, saved)
+  assert.deepEqual(saved.current, { left: 320, top: 480 })
+  // Entering jumps to the top-left corner...
+  applyOverviewScroll(viewport, true, saved)
+  assert.deepEqual(calls.at(-1), { left: 0, top: 0 })
+  // ...and leaving restores the captured position exactly once.
+  applyOverviewScroll(viewport, false, saved)
+  assert.deepEqual(calls.at(-1), { left: 320, top: 480 })
+  assert.equal(saved.current, null)
+  applyOverviewScroll(viewport, false, saved)
+  assert.equal(calls.length, 2, "a second exit without a saved position does not scroll")
+  // A missing viewport is a no-op.
+  applyOverviewScroll(null, true, saved)
+  captureOverviewScroll(null, saved)
+  assert.equal(calls.length, 2)
+  assert.equal(saved.current, null)
+})
+
+test("a fixed list surface without toolbar actions omits the empty controls bar", () => {
+  const markup = renderToStaticMarkup(<Tooltip.Provider><AgentGraphTopology
+    nodes={[{ id: "only", kind: "agent", label: "Only step", modelLabel: "GPT-5" }]}
+    edges={[{ id: "end", source: "only", target: null, label: "done" }]}
+    entry="only" view="list" showViewToggle={false} onSelect={() => {}}
+  /></Tooltip.Provider>)
+  assert.doesNotMatch(markup, /agent-graph-topology-controls/)
+  assert.match(markup, /class="agent-graph-topology/)
 })

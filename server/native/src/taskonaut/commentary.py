@@ -1,7 +1,5 @@
 """Presentation and completion of native assistant text; never private reasoning."""
 
-from __future__ import annotations
-
 from collections.abc import Iterator
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
@@ -70,7 +68,7 @@ class Commentary(AbstractCapability[RunScope]):
         if self.database is None:
             return
         for index, message in enumerate(messages):
-            identity = f"commentary:{scope.turn_id}:{step}:{index}"
+            identity = f"commentary:{scope.root_run_id}:{step}:{index}"
             try:
                 async with self.database.sessions.begin() as db:
                     db.add(Event(

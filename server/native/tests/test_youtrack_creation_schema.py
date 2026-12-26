@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.youtrack_tools import SCAN_PAGE_SIZE, SCAN_PAGES, YouTrack
+from app.integrations.youtrack import SCAN_PAGE_SIZE, SCAN_PAGES, YouTrack
 from pydantic import ValidationError
 from taskonaut.connection_policy import ConnectionPolicy
 from taskonaut.connections import SelectedConnection, admitted_catalog_operation, agent_connector_operation
@@ -93,7 +93,7 @@ class CreationSchemaTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.transport = Transport()
         self.original = httpx.AsyncClient
-        patcher = patch("app.youtrack_tools.httpx.AsyncClient",
+        patcher = patch("app.integrations.youtrack.httpx.AsyncClient",
                         side_effect=lambda **kw: self.original(
                             transport=httpx.MockTransport(self.transport), **kw))
         patcher.start()
@@ -304,7 +304,7 @@ class CreationSchemaTests(unittest.IsolatedAsyncioTestCase):
             ]),
             field("1-2", "Tags", "enum[*]", ["2-2", "2-3"]),
         ]
-        create_result = await adapter_call(self.adapter(), "youtrack_issue_find_or_create", {
+        await adapter_call(self.adapter(), "youtrack_issue_find_or_create", {
             "query": "needle", "summary": "Needle",
             "required_enums": {"Type": "Piping"},
         })

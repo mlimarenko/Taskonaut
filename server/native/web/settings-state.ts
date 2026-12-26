@@ -1,21 +1,24 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
 import { ApiError, csrfToken } from "./api"
+import { useBackgroundRead } from "./background-read-state"
 import { localizedError, t, useI18n } from "./i18n"
+import { transientReadFailure } from "./polling"
 
-export type Resource<T> = { data: T | undefined; loading: boolean; error: string; refresh: () => void }
+export type Resource<T> = { data: T | undefined; loading: boolean; error: string; reason: unknown; refresh: () => void }
 export const errorText = (error: unknown) => error instanceof ApiError && error.status === 404
   ? t("settings.endpointUnavailable")
   : localizedError(error)
 
+/** Base cadence for a failed settings read while the automatic reconnect owner retries. */
+const readRecoveryBase = 1_000
+
+/** One targeted retry for per-connection tool catalogs without repeating a successful read. */
 export async function readResource<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
   signal.throwIfAborted()
   try {
     return await read()
   } catch (error) {
-    const transient = error instanceof ApiError
-      ? error.kind === "network" || error.status >= 500 || error.status === 429
-      : error instanceof TypeError
-    if (!transient) throw error
+    if (!transientReadFailure(error)) throw error
     signal.throwIfAborted()
     await new Promise<void>((resolve, reject) => {
       const cancel = () => { clearTimeout(timer); reject(signal.reason) }
@@ -32,26 +35,51 @@ export async function readResource<T>(signal: AbortSignal, read: () => Promise<T
 
 export function useResource<T>(path: string | null, load: (signal: AbortSignal) => Promise<T>): Resource<T> {
   useI18n()
-  const loader = useRef(load)
-  loader.current = load
+  const loadNow = useEffectEvent(load)
   const [revision, setRevision] = useState(0)
+  const retry = useCallback(() => setRevision(value => value + 1), [])
+  const recovery = useBackgroundRead(path ?? "", retry)
+  const loaded = useRef<string | null>(null)
   const [state, setState] = useState<{ path: string | null; data?: T; loading: boolean; error: unknown }>({ path, loading: Boolean(path), error: null })
   useEffect(() => {
-    if (!path) { setState({ path, loading: false, error: "" }); return }
+    if (!path) {
+      loaded.current = null
+      recovery.success()
+      setState({ path, loading: false, error: "" })
+      return
+    }
+    if (loaded.current !== path) loaded.current = null
     const controller = new AbortController()
+    let timer: number | undefined
     setState(previous => ({ path, data: previous.path === path ? previous.data : undefined, loading: true, error: "" }))
-    const { signal } = controller
-    void readResource(signal, () => loader.current(signal)).then(
-      data => { if (!signal.aborted) setState({ path, data, loading: false, error: "" }) },
-      error => { if (!signal.aborted) setState({ path, loading: false, error }) },
+    void loadNow(controller.signal).then(
+      data => {
+        if (controller.signal.aborted) return
+        loaded.current = path
+        recovery.success()
+        setState({ path, data, loading: false, error: "" })
+      },
+      error => {
+        if (controller.signal.aborted) return
+        if (!transientReadFailure(error)) {
+          loaded.current = null
+          recovery.success()
+          setState({ path, loading: false, error })
+          return
+        }
+        const preserve = recovery.fail(error, loaded.current === path)
+        if (preserve) setState(previous => previous.path === path ? { ...previous, loading: false, error: "" } : previous)
+        else setState({ path, loading: false, error })
+        timer = window.setTimeout(retry, recovery.delay(readRecoveryBase))
+      },
     )
-    return () => controller.abort()
-  }, [path, revision])
+    return () => { controller.abort(); if (timer !== undefined) window.clearTimeout(timer) }
+  }, [path, revision, recovery, retry])
   const refresh = useCallback(() => {
     setState(previous => ({ ...previous, loading: true, error: "" }))
     setRevision(value => value + 1)
   }, [])
-  return { data: state.path === path ? state.data : undefined, loading: state.path !== path || state.loading, error: state.path === path && state.error ? errorText(state.error) : "", refresh }
+  return { data: state.path === path ? state.data : undefined, loading: state.path !== path || state.loading, error: state.path === path && state.error ? errorText(state.error) : "", reason: state.path === path && state.error !== null && state.error !== "" ? state.error : null, refresh }
 }
 
 export function useMutation() {

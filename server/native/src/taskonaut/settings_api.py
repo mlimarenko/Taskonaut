@@ -4,11 +4,10 @@ Mount with ``app.include_router(routes(runtime, actor))``. The caller's actor
 dependency must enforce the native session/CSRF policy, as in api.create_app.
 """
 
-from __future__ import annotations
-
 import asyncio
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -29,7 +28,7 @@ from .api_views import LogoutResult
 from .general_preferences import GeneralPreferences, general_preferences, preference_document
 from .input_channels import channels as input_channel_catalog
 from .local_account import change_local_account
-from .models import Connection, Session, Turn, User, now
+from .models import Connection, Session, SessionFolder, Turn, User, now
 from .product_auth import ProductUserDirectory, register_local, user_directory
 from .product_secrets import CredentialInventory
 from .pull_requests import PullRequestService
@@ -58,6 +57,8 @@ from .settings_views import (
 )
 
 Scope = Literal["personal", "shared"]
+LOCAL_SUBJECT_PREFIX = "local:"
+
 CAPABILITIES = {"create": True, "update": True, "delete": True}
 SKILLS_ROOT = Path(__file__).resolve().parent / "resources" / "skills"
 if not SKILLS_ROOT.is_dir():
@@ -263,7 +264,7 @@ async def account_writer(runtime: Any, db: Any, caller: User) -> None:
 
 async def change_user(runtime: Any, caller: User, identity: str, changes: UserEdit) -> SettingsAccount:
     admin(caller)
-    if runtime.product is not None and not identity.startswith("local:"):
+    if runtime.product is not None and not identity.startswith(LOCAL_SUBJECT_PREFIX):
         raise HTTPException(409, "Manage external accounts through organization sign-in.")
     values = changes.model_dump(exclude_none=True)
     async with runtime.database.sessions.begin() as db:
@@ -284,7 +285,7 @@ async def change_user(runtime: Any, caller: User, identity: str, changes: UserEd
         ):
             admins = select(func.count()).select_from(User).where(User.role == "admin", User.enabled.is_(True))
             if runtime.product is not None:
-                admins = admins.where(User.id.startswith("local:"))
+                admins = admins.where(User.id.startswith(LOCAL_SUBJECT_PREFIX))
             count = await db.scalar(admins)
             if count == 1:
                 raise HTTPException(409, "Keep at least one enabled administrator.")
@@ -330,7 +331,6 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         request.state.settings_actor = user
         return user
 
-    actor = checked_actor
 
     class RuntimeSettingsRoute(SettingsRoute):
         def get_route_handler(self):
@@ -352,7 +352,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
     router = APIRouter(prefix="/api/settings", tags=["settings"], route_class=RuntimeSettingsRoute)
 
     @router.get("/authentication", operation_id="getSettingsAuthentication")
-    async def authentication(request: Request, user: User = Depends(actor)) -> SettingsAuthentication:
+    async def authentication(request: Request, user: User = Depends(checked_actor)) -> SettingsAuthentication:
         request.state.settings_admin_read = True
         admin(user)
         product = runtime.product
@@ -384,7 +384,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
 
     @router.put("/authentication", operation_id="updateSettingsAuthentication")
     async def apply_authentication(
-        body: AuthenticationPolicyEdit, request: Request, response: Response, user: User = Depends(actor),
+        body: AuthenticationPolicyEdit, request: Request, response: Response, user: User = Depends(checked_actor),
     ) -> AuthenticationPolicyApplied:
         admin(user)
         product = runtime.product
@@ -406,7 +406,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         return result
 
     @router.get("/lens", operation_id="getSettingsLensStatus")
-    async def lens_status(request: Request, user: User = Depends(actor)) -> SettingsLensStatus:
+    async def lens_status(request: Request, user: User = Depends(checked_actor)) -> SettingsLensStatus:
         request.state.settings_admin_read = True
         admin(user)
         fresh = await runtime.database.user(user.id)
@@ -419,17 +419,17 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         return runtime.lens.status()
 
     @router.get("/general", operation_id="getSettingsGeneral")
-    async def general(user: User = Depends(actor)) -> GeneralPreferences:
+    async def general(user: User = Depends(checked_actor)) -> GeneralPreferences:
         return GeneralPreferences.model_validate(general_preferences(user.preferences))
 
     @router.patch("/general", operation_id="updateSettingsGeneral")
-    async def update_general(body: GeneralPreferences, user: User = Depends(actor)) -> GeneralPreferences:
+    async def update_general(body: GeneralPreferences, user: User = Depends(checked_actor)) -> GeneralPreferences:
         async with runtime.database.sessions.begin() as db:
             await lock_actor(db, user)
             row = await db.get(User, user.id)
             document = preference_document(row.preferences)
             current = document.get("general", {})
-            changes = body.model_dump(exclude_unset=True)
+            changes = body.model_dump(mode="json", exclude_unset=True)
             if body.connection_ids is not None:
                 saved = set(general_preferences(row.preferences)["connection_ids"] or [])
                 requested = list(dict.fromkeys(body.connection_ids))
@@ -437,6 +437,16 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
                 if additions:
                     await runtime.database.resolve_grants(db, user.id, additions)
                 changes["connection_ids"] = requested
+            if "folder_deliveries" in body.model_fields_set:
+                folders = [item.folder_id for item in body.folder_deliveries]
+                if folders:
+                    owned = set(await db.scalars(select(SessionFolder.id).where(
+                        SessionFolder.user_id == user.id, SessionFolder.id.in_(folders),
+                    )))
+                    if owned != set(folders):
+                        raise HTTPException(422, "Folder deliveries must reference your own folders.")
+                    if any(item.terms.expired(datetime.now(UTC)) for item in body.folder_deliveries):
+                        raise HTTPException(422, "Folder delivery deadlines must be in the future.")
             document["general"] = {
                 **(current if isinstance(current, dict) else {}),
                 **changes,
@@ -445,7 +455,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             return GeneralPreferences.model_validate(general_preferences(row.preferences))
 
     @router.get("/input-channels", operation_id="listSettingsInputChannels")
-    async def input_channels(user: User = Depends(actor)) -> SettingsInputChannelList:
+    async def input_channels(user: User = Depends(checked_actor)) -> SettingsInputChannelList:
         """Where this installation accepts a chat message; not a sender's access.
 
         A configured channel reports installation settings only. Accounts,
@@ -462,7 +472,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         }
 
     @router.get("/overview", operation_id="getSettingsOverview")
-    async def overview(user: User = Depends(actor)) -> SettingsOverview:
+    async def overview(user: User = Depends(checked_actor)) -> SettingsOverview:
         async with runtime.database.sessions() as db:
             counts = {
                 "skills": len(bundled_skills()) + (await db.scalar(select(func.count()).select_from(
@@ -489,7 +499,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
                        "durability": "temporal", "sandbox": "modal"},
         })
 
-    async def standalone_skill_actor(user: User = Depends(actor)) -> User:
+    async def standalone_skill_actor(user: User = Depends(checked_actor)) -> User:
         if getattr(runtime, "product_skill_catalog", None) is not None:
             raise HTTPException(404, "Use the product skill library.")
         return user
@@ -549,7 +559,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
     # each path has one handler and one documented contract for both modes.
     @router.get("/secrets", operation_id="listSettingsSecrets")
     async def secrets(
-        request: Request, run_id: str = Query("", description="Product mode only."), user: User = Depends(actor),
+        request: Request, run_id: str = Query("", description="Product mode only."), user: User = Depends(checked_actor),
     ) -> SettingsSecretList | CredentialInventory:
         if runtime.product_secrets is not None:
             return await runtime.product_secrets.settings_inventory(request, run_id)
@@ -564,7 +574,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             })
 
     @router.post("/secrets", status_code=201, operation_id="createSettingsSecret")
-    async def create_secret(body: SecretInput, request: Request, user: User = Depends(actor)) -> SettingsSecret:
+    async def create_secret(body: SecretInput, request: Request, user: User = Depends(checked_actor)) -> SettingsSecret:
         if runtime.product_secrets is not None:
             await runtime.product_secrets.reject_settings_mutation(request)
         key = scope_key(body.scope, user)
@@ -580,7 +590,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             raise HTTPException(409, "A secret with this name already exists in that scope.") from None
 
     @router.patch("/secrets/{identity}", operation_id="updateSettingsSecret")
-    async def edit_secret(identity: str, body: SecretEdit, request: Request, user: User = Depends(actor)) -> SettingsSecret:
+    async def edit_secret(identity: str, body: SecretEdit, request: Request, user: User = Depends(checked_actor)) -> SettingsSecret:
         if runtime.product_secrets is not None:
             await runtime.product_secrets.reject_settings_mutation(request)
         key = scope_key(body.scope, user) if body.scope is not None else None
@@ -603,7 +613,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             raise HTTPException(409, "A secret with this name already exists in that scope.") from None
 
     @router.delete("/secrets/{identity}", operation_id="deleteSettingsSecret")
-    async def delete_secret(identity: str, request: Request, user: User = Depends(actor)) -> SettingsDeleted:
+    async def delete_secret(identity: str, request: Request, user: User = Depends(checked_actor)) -> SettingsDeleted:
         if runtime.product_secrets is not None:
             await runtime.product_secrets.reject_settings_mutation(request)
         async with runtime.database.sessions.begin() as db:
@@ -613,9 +623,9 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
 
     @router.post("/password", operation_id="changeMyPassword")
     async def change_password(
-        body: PasswordChange, request: Request, response: Response, user: User = Depends(actor),
+        body: PasswordChange, request: Request, response: Response, user: User = Depends(checked_actor),
     ) -> LogoutResult:
-        if runtime.product is not None and not user.id.startswith("local:"):
+        if runtime.product is not None and not user.id.startswith(LOCAL_SUBJECT_PREFIX):
             raise HTTPException(403, "Change your password at your identity provider.")
         await runtime.database.limit_login(request.client.host if request.client else "unknown", user.id)
         async with runtime.database.sessions.begin() as db:
@@ -631,7 +641,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         return LogoutResult(signed_out=True)
 
     @router.get("/users", operation_id="listSettingsUsers")
-    async def users(user: User = Depends(actor)) -> SettingsAccountList | ProductUserDirectory:
+    async def users(user: User = Depends(checked_actor)) -> SettingsAccountList | ProductUserDirectory:
         if runtime.product is not None:
             if user.role != "admin":
                 raise HTTPException(403, "An organization administrator must perform this action.")
@@ -644,7 +654,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             })
 
     @router.post("/users", status_code=201, operation_id="createSettingsUser")
-    async def create_user(body: UserInput, user: User = Depends(actor)) -> SettingsAccount:
+    async def create_user(body: UserInput, user: User = Depends(checked_actor)) -> SettingsAccount:
         admin(user)
         encoded = await asyncio.to_thread(password_hash, body.password.get_secret_value())
         try:
@@ -662,7 +672,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             raise HTTPException(409, "That username already exists.") from None
 
     @router.patch("/users/{identity}", operation_id="updateSettingsUser")
-    async def edit_user(identity: str, body: UserEdit, request: Request, user: User = Depends(actor)) -> SettingsAccount:
+    async def edit_user(identity: str, body: UserEdit, request: Request, user: User = Depends(checked_actor)) -> SettingsAccount:
         result = await change_user(runtime, user, identity, body)
         # A self-edit intentionally revokes this cookie. Its authorized result
         # contains only user metadata and no post-commit external read.
@@ -670,7 +680,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         return result
 
     @router.delete("/users/{identity}", operation_id="deleteSettingsUser")
-    async def delete_user(identity: str, request: Request, user: User = Depends(actor)) -> SettingsAccount:
+    async def delete_user(identity: str, request: Request, user: User = Depends(checked_actor)) -> SettingsAccount:
         # Preserve FK-backed audit history while revoking every existing session.
         result = await change_user(runtime, user, identity, UserEdit(enabled=False))
         request.state.settings_self_auth_change = identity == user.id
@@ -691,7 +701,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             raise HTTPException(503, "Temporal did not confirm this change. Saved intent is pending; retry.") from None
 
     @router.get("/automations", operation_id="listSettingsAutomations")
-    async def automations(user: User = Depends(actor)) -> SettingsAutomationList:
+    async def automations(user: User = Depends(checked_actor)) -> SettingsAutomationList:
         available = await automation_readiness(runtime)
         async with runtime.database.sessions() as db:
             rows = await db.scalars(select(SettingAutomation).where(
@@ -703,7 +713,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             )
 
     @router.post("/automations", status_code=201, operation_id="createSettingsAutomation")
-    async def create_automation(body: AutomationInput, user: User = Depends(actor)) -> SettingsAutomation:
+    async def create_automation(body: AutomationInput, user: User = Depends(checked_actor)) -> SettingsAutomation:
         available = await automation_readiness(runtime)
         if not available["create"]:
             raise HTTPException(503, available["reason"])
@@ -740,7 +750,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             return automation_view(runtime, await own_automation(db, identity, user))
 
     @router.patch("/automations/{identity}", operation_id="updateSettingsAutomation")
-    async def edit_automation(identity: str, body: AutomationEdit, user: User = Depends(actor)) -> SettingsAutomation:
+    async def edit_automation(identity: str, body: AutomationEdit, user: User = Depends(checked_actor)) -> SettingsAutomation:
         if not body.paused:
             require_standalone_schedule_activation(runtime)
         async with runtime.database.sessions.begin() as db:
@@ -779,7 +789,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             return automation_view(runtime, await own_automation(db, identity, user))
 
     @router.delete("/automations/{identity}", operation_id="deleteSettingsAutomation")
-    async def delete_automation(identity: str, user: User = Depends(actor)) -> SettingsDeleted:
+    async def delete_automation(identity: str, user: User = Depends(checked_actor)) -> SettingsDeleted:
         async with runtime.database.sessions.begin() as db:
             await lock_actor(db, user)
             await db.execute(update(SettingAutomation).where(
@@ -792,7 +802,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         return SettingsDeleted(deleted=True)
 
     @router.get("/automations/{identity}/logs", operation_id="listSettingsAutomationLogs")
-    async def automation_logs(identity: str, user: User = Depends(actor)) -> SettingsAutomationLogs:
+    async def automation_logs(identity: str, user: User = Depends(checked_actor)) -> SettingsAutomationLogs:
         async with runtime.database.sessions() as db:
             await own_automation(db, identity, user)
             rows = (await db.execute(select(SettingAutomationRun, Turn.status).outerjoin(
@@ -819,7 +829,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         user_id: str | None = Query(default=None, max_length=512),
         limit: int = Query(default=20, ge=1, le=50), offset: int = Query(default=0, ge=0),
         preset: Literal["24h", "7d", "30d", "custom"] = "7d",
-        user: User = Depends(actor),
+        user: User = Depends(checked_actor),
     ) -> PerformanceProcesses:
         return await analytics_processes(
             runtime, user, start, end, model, status, user_id, limit, offset, preset=preset,
@@ -842,7 +852,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         limit: int = Query(default=100, ge=1, le=1000), offset: int = Query(default=0, ge=0),
         format: Literal["json", "csv"] = "json",
         preset: Literal["24h", "7d", "30d", "custom"] = "7d",
-        export: Literal["turns", "users", "daily", "models"] = "turns", user: User = Depends(actor),
+        export: Literal["turns", "users", "daily", "models"] = "turns", user: User = Depends(checked_actor),
     ):
         return await analytics(
             runtime, user, start, end, model, status, user_id, limit, offset, format,

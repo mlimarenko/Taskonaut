@@ -25,9 +25,6 @@ from .swarm_collaboration import create_team_in
 INITIAL_TEAM_KEY = 'host-swarm-initial-team'
 
 
-from .schema_initializers import initialize_swarms as initialize_schema
-
-
 def public_mission(row):
     return {key: row[key] for key in ('status', 'budget_seconds', 'ends_at', 'round', 'reason')}
 

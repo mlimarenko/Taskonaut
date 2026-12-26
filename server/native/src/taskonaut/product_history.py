@@ -2,21 +2,19 @@
 
 Inject Tesla's ProductIdentityAdapter and its *existing* AsyncEngine. This module
 does not create engines, tables, users, credentials, or legacy runtime services.
-Mount ``routes(adapter)`` and dispatch historical IDs here; do not feed them to
+The native /api/history routes dispatch historical IDs here; never feed them to
 the native execution/mutation endpoints. Responses retain the original IDs.
 """
-
-from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any, Literal, Protocol
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
+from fastapi import HTTPException, Request
 from pydantic import MISSING, BaseModel, ConfigDict, Field
 from sqlalchemy import bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -25,6 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from .product_identity import ProductAuthorityBusy
 
 SOURCE_FORMAT = "taskonaut-product-v1"
+SESSION_ID_PATTERN = r"[a-f0-9]{32}"
+READ_MARKERS_UNAVAILABLE = "The account read markers are unavailable."
 MAX_PAGE = 100
 MAX_OFFSET = 10_000
 MAX_MESSAGE_CHARS = 32_768
@@ -119,51 +119,10 @@ class HistorySession(ResponseModel):
     folder_id: str | None | MISSING = absent()
     root_session_id: str | MISSING = absent()
     side_chat_of: str | None | MISSING = absent()
-    unread_source: str | MISSING = absent()
-    read_marker_key: str | MISSING = absent()
-    completion_marker: str | MISSING = absent()
     # Native rows continued from an earlier-product session.
     source_session_id: str | None | MISSING = absent()
     # Search hits.
     match: HistoryMatch | None | MISSING = absent()
-
-
-class ProductSessionPage(ResponseModel):
-    sessions: list[HistorySession]
-    has_more: bool
-    next_offset: int | None
-    source_format: str
-
-
-class ProductSearchPage(ProductSessionPage):
-    searched_message_prefix_chars: int
-
-
-class ProductChildrenPage(ResponseModel):
-    sessions: list[HistorySession]
-    has_more: bool
-    next_offset: int | None
-
-
-class ProductFolder(ResponseModel):
-    id: str
-    name: str
-    revision: int
-
-
-class ProductFolderPage(ResponseModel):
-    folders: list[ProductFolder]
-    has_more: bool
-    next_offset: int | None
-    read_only: bool
-
-
-class ProductSessionDetail(ResponseModel):
-    session: HistorySession
-    turns: list[Any]
-    effects: list[Any]
-    has_unsettled_effects: bool
-    continuation_supported: bool
 
 
 class HistoryAttachment(ResponseModel):
@@ -196,7 +155,7 @@ class MessagePaging(ResponseModel):
     parts: int = Field(ge=2, le=MAX_MESSAGE_PARTS)
 
 
-class ProductMessagePart(ResponseModel):
+class HistoryMessagePart(ResponseModel):
     session_id: str
     message_id: int
     revision: str
@@ -241,15 +200,6 @@ class HistoryMessage(ResponseModel):
     legacy_review_required: bool | MISSING = absent()
 
 
-class ProductMessagePage(ResponseModel):
-    messages: list[HistoryMessage]
-    has_more: bool
-    next_offset: int | None
-    content_limit: int
-    attachments_truncated: bool
-    source_format: str
-
-
 class Principal(Protocol):
     @property
     def id(self) -> str: ...
@@ -279,7 +229,7 @@ def bounded(limit: int, offset: int = 0) -> None:
 
 
 def session_id(value: str) -> str:
-    if not re.fullmatch(r"[a-f0-9]{32}", value):
+    if not re.fullmatch(SESSION_ID_PATTERN, value):
         raise HTTPException(404, "Session not found.")
     return value
 
@@ -296,6 +246,71 @@ async def prepare_history_query(db: AsyncConnection | AsyncSession) -> None:
         await db.execute(text("SET LOCAL jit = off"))
 
 
+class ProfileReadMarkers:
+    """Store legacy read markers in the native account's preference document."""
+
+    KEY = "legacy_session_reads"
+    LIMIT = 1000
+
+    def __init__(self, engine: AsyncEngine, schema: str | None = None) -> None:
+        if schema is not None and not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", schema):
+            raise ValueError("Invalid native schema.")
+        self.engine, self.schema = engine, schema or None
+
+    def _users(self) -> str:
+        return f'"{self.schema}"."taskonaut_users"' if self.schema else '"taskonaut_users"'
+
+    @classmethod
+    def _document(cls, raw: Any) -> tuple[dict[str, Any], dict[str, str]]:
+        try:
+            value = json.loads(raw) if isinstance(raw, str) else {}
+        except (TypeError, ValueError):
+            value = {}
+        document = value if isinstance(value, dict) else {}
+        stored = document.get(cls.KEY)
+        markers = {
+            key: item for key, item in stored.items()
+            if isinstance(key, str) and re.fullmatch(SESSION_ID_PATTERN, key)
+            and isinstance(item, str) and 0 < len(item) <= 64
+        } if isinstance(stored, dict) else {}
+        return document, markers
+
+    async def read(self, user_id: str) -> dict[str, str]:
+        try:
+            async with self.engine.connect() as connection:
+                raw = await connection.scalar(text(
+                    f"SELECT preferences FROM {self._users()} WHERE id=:id"
+                ), {"id": user_id})
+        except SQLAlchemyError as error:
+            raise HTTPException(503, READ_MARKERS_UNAVAILABLE) from error
+        return self._document(raw)[1] if raw is not None else {}
+
+    async def mark(self, user_id: str, run_id: str, marker: str) -> None:
+        if (not re.fullmatch(SESSION_ID_PATTERN, run_id)
+                or not isinstance(marker, str) or not 0 < len(marker) <= 64):
+            raise ValueError("Invalid legacy read marker.")
+        try:
+            async with self.engine.begin() as connection:
+                lock = " FOR UPDATE" if connection.dialect.name == "postgresql" else ""
+                raw = await connection.scalar(text(
+                    f"SELECT preferences FROM {self._users()} WHERE id=:id{lock}"
+                ), {"id": user_id})
+                if raw is None:
+                    raise HTTPException(404, "The account is unavailable for read markers.")
+                document, markers = self._document(raw)
+                markers.pop(run_id, None)
+                markers[run_id] = marker
+                if len(markers) > self.LIMIT:
+                    markers = dict(list(markers.items())[-self.LIMIT:])
+                document[self.KEY] = markers
+                await connection.execute(text(
+                    f"UPDATE {self._users()} SET preferences=:preferences WHERE id=:id"
+                ), {"preferences": json.dumps(document, ensure_ascii=False, separators=(",", ":")),
+                    "id": user_id})
+        except SQLAlchemyError as error:
+            raise HTTPException(503, READ_MARKERS_UNAVAILABLE) from error
+
+
 class ProductHistoryAdapter:
     continuation_access: Any = None
     slack_access: Any = None
@@ -307,6 +322,7 @@ class ProductHistoryAdapter:
 
     def __init__(
         self, identity: Identity, source_engine: AsyncEngine, *, schema: str | None = None,
+        read_markers: ProfileReadMarkers | None = None,
     ) -> None:
         if schema is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", schema):
             raise ValueError("Invalid product schema.")
@@ -321,6 +337,7 @@ class ProductHistoryAdapter:
         self.privacy = SessionPrivacy
         self.identity, self.engine = identity, source_engine
         self.schema = schema if source_engine.dialect.name == "postgresql" else None
+        self.read_markers = read_markers
 
     def table(self, name: str) -> str:
         # All table names are internal constants. Never interpolate request input.
@@ -329,7 +346,7 @@ class ProductHistoryAdapter:
         return f'"{self.schema}"."{name}"' if self.schema else f'"{name}"'
 
     @asynccontextmanager
-    async def read(self, *, snapshot: bool = False) -> AsyncIterator[AsyncConnection]:
+    async def read(self, *, snapshot: bool = False) -> AsyncGenerator[AsyncConnection]:
         try:
             async with asyncio.timeout(5), self.engine.connect() as conn:
                 if self.engine.dialect.name == "postgresql":
@@ -419,11 +436,20 @@ class ProductHistoryAdapter:
         return (f"FROM {self.table('runs')} r JOIN visible v ON v.id=r.id "
                 f"LEFT JOIN {self.table('users')} owner ON owner.id=r.owner_id ")
 
-    def view(self, row: dict[str, Any], principal: Principal) -> dict[str, Any]:
+    async def markers(self, principal: Principal) -> dict[str, str] | None:
+        if self.read_markers is None:
+            return None
+        return await self.read_markers.read(principal.id)
+
+    def view(
+        self, row: dict[str, Any], markers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         # Explicit allowlist: no pending_result, side_chat_context, sandbox/token,
         # checkpoints, working events, credential configuration or tool payloads.
         from .slack_messages import plain_slack_title
         title = row["title"] or "Earlier conversation"
+        completion = row["updated_at"] if row["status"] in {"idle", "completed"} else ""
+        unread = None if markers is None or not completion else markers.get(row["id"]) != completion
         return {
             "id": row["id"], "title": plain_slack_title(title) if row["slack_connected"] else title,
             "owner_id": row["owner_id"], "owner": {"id": row["owner_id"], "name": row["owner_name"]},
@@ -440,10 +466,7 @@ class ProductHistoryAdapter:
             "parent_session_id": row["parent_run_id"] or None, "root_session_id": row["root_id"],
             "side_chat_of": row["side_chat_of"] or None, "url": "/#run=" + row["id"],
             "source_format": SOURCE_FORMAT, "execution_engine": "legacy:" + row["harness"],
-            "read_only": True, "capabilities": dict(CAPABILITIES),
-            "unread": None, "unread_source": "browser-local",
-            "read_marker_key": f"taskonaut-session-read:{principal.id or 'local'}:{row['id']}",
-            "completion_marker": row["updated_at"] if row["status"] in {"idle", "completed"} else "",
+            "read_only": True, "capabilities": dict(CAPABILITIES), "unread": unread,
         }
 
     async def allowed(
@@ -583,7 +606,8 @@ class ProductHistoryAdapter:
             })
             rows = [dict(r) for r in result.mappings()]
         valid = await self.recheck(current, [r["id"] for r in rows], deleted=deleted)
-        return {"sessions": [self.view(r, current) for r in rows[:limit] if r["id"] in valid],
+        markers = await self.markers(current)
+        return {"sessions": [self.view(r, markers) for r in rows[:limit] if r["id"] in valid],
                 "has_more": len(rows) > limit, "next_offset": offset + limit if len(rows) > limit else None,
                 "source_format": SOURCE_FORMAT}
 
@@ -594,8 +618,23 @@ class ProductHistoryAdapter:
             row = await self.allowed(conn, current, run_id)
         if run_id not in await self.recheck(current, [run_id]):
             raise HTTPException(404, "Session not found.")
-        return {"session": self.view(row, current), "turns": [], "effects": [],
+        return {"session": self.view(row, await self.markers(current)), "turns": [], "effects": [],
                 "has_unsettled_effects": False, "continuation_supported": False}
+
+    async def mark_read(self, principal: Principal, run_id: str) -> dict[str, Any]:
+        session_id(run_id)
+        current = await self.identity.require_current(principal.grant)
+        await self.prefetch(current, [run_id])
+        async with self.read() as conn:
+            row = await self.allowed(conn, current, run_id)
+        if run_id not in await self.recheck(current, [run_id]):
+            raise HTTPException(404, "Session not found.")
+        marker = row["updated_at"] if row["status"] in {"idle", "completed"} else ""
+        if marker:
+            if self.read_markers is None:
+                raise HTTPException(503, READ_MARKERS_UNAVAILABLE)
+            await self.read_markers.mark(current.id, run_id, marker)
+        return {"id": run_id, "unread": False if marker else None}
 
     async def children(
         self, principal: Principal, run_id: str, *, limit: int = 50, offset: int = 0,
@@ -612,20 +651,9 @@ class ProductHistoryAdapter:
         valid = await self.recheck(current, [run_id, *[r["id"] for r in rows]])
         if run_id not in valid:
             raise HTTPException(404, "Session not found.")
-        return {"sessions": [self.view(r, current) for r in rows[:limit] if r["id"] in valid],
+        markers = await self.markers(current)
+        return {"sessions": [self.view(r, markers) for r in rows[:limit] if r["id"] in valid],
                 "has_more": len(rows) > limit, "next_offset": offset + limit if len(rows) > limit else None}
-
-    async def folders(self, principal: Principal, *, limit: int = 100, offset: int = 0) -> dict[str, Any]:
-        bounded(limit, offset)
-        current = await self.identity.require_current(principal.grant)
-        async with self.read() as conn:
-            rows = [dict(r) for r in (await conn.execute(text(
-                f"SELECT id,substr(name,1,200) AS name,revision FROM {self.table('session_folders')} "
-                "WHERE owner_id=:actor ORDER BY name,id LIMIT :limit OFFSET :offset"
-            ), {"actor": current.id, "limit": limit + 1, "offset": offset})).mappings()]
-        await self.identity.require_current(current.grant)
-        return {"folders": rows[:limit], "has_more": len(rows) > limit,
-                "next_offset": offset + limit if len(rows) > limit else None, "read_only": True}
 
     async def message_rows(
         self, conn: AsyncConnection, current: Principal, run_id: str, *, limit: int = 1, offset: int = 0,
@@ -707,7 +735,7 @@ class ProductHistoryAdapter:
 
     async def message_part(
         self, principal: Principal, run_id: str, message_id: int, *, revision: str, part: int,
-    ) -> ProductMessagePart:
+    ) -> HistoryMessagePart:
         current = await self.identity.require_current(principal.grant)
         await self.prefetch(current, [run_id])
         async with self.read() as conn:
@@ -729,7 +757,7 @@ class ProductHistoryAdapter:
             if not latest or latest[0].get("content_paging") != paging:
                 raise HTTPException(404, "Message not found.")
             await self.allowed(conn, current, run_id)
-        return ProductMessagePart(session_id=run_id, message_id=message_id, revision=revision,
+        return HistoryMessagePart(session_id=run_id, message_id=message_id, revision=revision,
                                   part=part, content=rows[0]["content"])
 
     async def search(
@@ -773,67 +801,9 @@ class ProductHistoryAdapter:
                 "continuation_source": self.schema,
             })).mappings()]
         valid = await self.recheck(current, [r["id"] for r in rows])
+        markers = await self.markers(current)
         return {"sessions": [
-            self.view(r, current) | {"match": {"message_id": r["message_id"], "snippet": r["snippet"] or ""}}
+            self.view(r, markers) | {"match": {"message_id": r["message_id"], "snippet": r["snippet"] or ""}}
             for r in rows[:limit] if r["id"] in valid
         ], "has_more": len(rows) > limit, "next_offset": offset + limit if len(rows) > limit else None,
             "source_format": SOURCE_FORMAT, "searched_message_prefix_chars": MAX_SEARCH_CHARS}
-
-
-def routes(adapter: ProductHistoryAdapter) -> APIRouter:
-    router = APIRouter(prefix="/api/product")
-
-    async def actor(request: Request, response: Response) -> Principal:
-        response.headers["Cache-Control"] = "no-store"
-        return await adapter.identity.authenticate(request)
-
-    @router.get("/sessions", operation_id="listProductSessions", response_model=ProductSessionPage)
-    async def sessions(
-        request: Request, response: Response, limit: int = Query(50, ge=1, le=MAX_PAGE),
-        offset: int = Query(0, ge=0, le=MAX_OFFSET), archived: bool = False, deleted: bool = False,
-    ):
-        return await adapter.sessions(await actor(request, response), limit=limit, offset=offset,
-                                      archived=archived, deleted=deleted)
-
-    @router.get("/search", operation_id="searchProductSessions", response_model=ProductSearchPage)
-    async def search(
-        request: Request, response: Response, q: str = Query(min_length=1, max_length=200),
-        limit: int = Query(20, ge=1, le=MAX_PAGE), offset: int = Query(0, ge=0, le=MAX_OFFSET),
-    ):
-        return await adapter.search(await actor(request, response), q, limit=limit, offset=offset)
-
-    @router.get("/folders", operation_id="listProductFolders", response_model=ProductFolderPage)
-    async def folders(
-        request: Request, response: Response, limit: int = Query(100, ge=1, le=MAX_PAGE),
-        offset: int = Query(0, ge=0, le=MAX_OFFSET),
-    ):
-        return await adapter.folders(await actor(request, response), limit=limit, offset=offset)
-
-    @router.get("/sessions/{run_id}", operation_id="getProductSession", response_model=ProductSessionDetail)
-    async def detail(run_id: str, request: Request, response: Response):
-        return await adapter.detail(await actor(request, response), run_id)
-
-    @router.get("/sessions/{run_id}/messages", operation_id="listProductSessionMessages", response_model=ProductMessagePage)
-    async def messages(
-        run_id: str, request: Request, response: Response, limit: int = Query(50, ge=1, le=MAX_PAGE),
-        offset: int = Query(0, ge=0, le=MAX_OFFSET),
-    ):
-        return await adapter.messages(await actor(request, response), run_id, limit=limit, offset=offset)
-
-    @router.get("/sessions/{run_id}/messages/{message_id}", operation_id="getProductSessionMessagePart")
-    async def message_part(
-        run_id: str, request: Request, response: Response,
-        message_id: int = Path(gt=0, le=9_007_199_254_740_991),
-        revision: str = Query(pattern=r"^[a-f0-9]{64}$"), part: int = Query(ge=1, le=MAX_MESSAGE_PARTS),
-    ) -> ProductMessagePart:
-        return await adapter.message_part(await actor(request, response), run_id, message_id,
-                                          revision=revision, part=part)
-
-    @router.get("/sessions/{run_id}/children", operation_id="listProductSessionChildren", response_model=ProductChildrenPage)
-    async def children(
-        run_id: str, request: Request, response: Response, limit: int = Query(50, ge=1, le=MAX_PAGE),
-        offset: int = Query(0, ge=0, le=MAX_OFFSET),
-    ):
-        return await adapter.children(await actor(request, response), run_id, limit=limit, offset=offset)
-
-    return router

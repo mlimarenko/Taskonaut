@@ -1,24 +1,18 @@
 """A reproducible Node runtime shared by fresh and restored coding computers."""
 
-from __future__ import annotations
-
 import shlex
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import modal
 
-# Official https://nodejs.org/dist/v22.23.5/SHASUMS256.txt.
-# Debian's Node 18 cannot run the repository's current Vite toolchain.
-NODE_VERSION = "22.23.5"
+# https://nodejs.org/dist/v26.15.1/SHASUMS256.txt
+NODE_VERSION = "26.15.1"
 NODE_SHA256 = {
-    "amd64": "cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8",
-    "arm64": "2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09",
+    "amd64": "382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae",
+    "arm64": "47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420",
 }
-# The npm bundled with Node 22 still ships pacote 19/20, sigstore 3, picomatch
-# and ip-address releases with published advisories. npm 11.21.2 is the
-# earliest release whose own dependency set is free of the current ones.
-NPM_VERSION = "11.21.2"
+NPM_VERSION = "12.2.3"
 
 
 def node_install_script() -> str:

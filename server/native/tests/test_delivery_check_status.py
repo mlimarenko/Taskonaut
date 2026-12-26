@@ -1,7 +1,5 @@
 """Status of the local GitLab delivery check service: module and endpoint."""
 
-from __future__ import annotations
-
 import json
 import socketserver
 import tempfile

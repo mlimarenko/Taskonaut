@@ -1,14 +1,12 @@
 """Private session and turn for a host-dispatched evidence graph visit."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from cryptography.fernet import InvalidToken
-from pydantic import Field, TypeAdapter
+from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,7 +19,7 @@ from .agent_graph_contracts import (
 )
 from .agent_graph_models import AgentGraphAdmission, AgentGraphAuthority, AgentGraphVisit
 from .contracts import PreparedTurn, RunScope
-from .delegation_authority import DelegatedAuthority
+from .delegation_authority import DELEGATED_AUTHORITY, DelegatedAuthority
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .models import Event, Session, Turn, new_id, now
 
@@ -44,7 +42,7 @@ class EvidenceSessionReceipt(GraphContract):
 
 def evidence_gates(definition: AgentGraphDefinition, node: AgentNode) -> tuple[EvidenceGateNode, ...]:
     needs = [need for need in definition.needs if need.node_id == node.id]
-    materials = {artifact_id for need in needs for artifact_id in need.artifact_ids}
+    materials = {*need.artifact_ids for need in needs}
     incoming = {(edge.source_node_id, edge.on_outcome) for edge in definition.edges if edge.target_node_id == node.id}
     return tuple(
         gate for gate in definition.nodes if isinstance(gate, EvidenceGateNode)
@@ -254,7 +252,7 @@ async def isolated_preparation(
             session_id=child_id, parent_session_id=scope.session_id, parent_turn_id=root.id,
             initial_turn_id=turn_id, actor_id=scope.actor_id, tool_call_id=key, fingerprint=key,
             depth=1, name=title, avatar=0, grants=database.security.seal(
-                TypeAdapter(DelegatedAuthority).dump_json(DelegatedAuthority(scope.authority, grants, root.id)),
+                DELEGATED_AUTHORITY.dump_json(DelegatedAuthority(scope.authority, grants, root.id)),
             ),
         ))
         db.add(DelegatedTurn(turn_id=turn_id, session_id=child_id))

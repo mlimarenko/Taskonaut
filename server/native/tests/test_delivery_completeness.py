@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from cryptography.fernet import Fernet
-from pydantic_ai.messages import ModelRequest, ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai_harness.step_persistence import StepEvent
 
 from taskonaut import delivery_report
@@ -153,8 +153,8 @@ class DeliveryReportTests(unittest.IsolatedAsyncioTestCase):
                              "exception_chain": [{"type": "WorkspaceUnavailableError"}],
                          }))))
         self.events = [started("call-1", "save_artifact"), failed("call-1", "save_artifact")]
-        self.snapshots["turn-1"] = saved_snapshot("call-1", RetryPromptPart(
-            "The workspace is no longer available.", tool_name="save_artifact", tool_call_id="call-1",
+        self.snapshots["turn-1"] = saved_snapshot("call-1", ToolReturnPart(
+            outcome="retried", content="The workspace is no longer available.", tool_name="save_artifact", tool_call_id="call-1",
         ))
         report = await self.report()
         self.assertEqual(report.deliverables, [])

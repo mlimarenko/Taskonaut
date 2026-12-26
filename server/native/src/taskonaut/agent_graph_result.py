@@ -6,8 +6,6 @@ satisfied receipt is the only authority that completes a required outcome; model
 text is evaluated as untrusted data and never accepts itself.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import math
@@ -34,7 +32,7 @@ from .agent_graph_models import AgentGraphAdmission
 from .agent_graph_predicates import PredicateError, PredicateMissing, evaluate_predicate, validate_json_value
 from .goal_contracts import EngineeringGoalTerms
 from .goal_models import Goal
-from .models import Artifact, Event
+from .models import Artifact, Event, Session
 
 
 class AcceptanceEvidenceError(ValueError):
@@ -286,6 +284,7 @@ class ResultContractEvaluator:
             "acceptance_corrupt", "acceptance_stale", "acceptance_foreign",
             "source_foreign", "source_stale", "target_foreign", "target_stale",
             "predicate_error", "assertion_failed", "assertion_corrupt", "assertion_mismatch",
+            "assertion_target_binding",
         }
         if any(item.code in failed_codes for item in reasons):
             state: ResultState = "failed"
@@ -297,6 +296,55 @@ class ResultContractEvaluator:
             admission, contract, edge_id, run_id, visit, state,
             reasons=reasons, evidence=evidence, predicate_result=predicate_result, acceptance=acceptance,
         )
+
+    @staticmethod
+    def _validate_browser_receipt(
+        receipt: dict[str, Any],
+        policy: BrowserAcceptancePolicy,
+        expected: list[dict[str, Any]],
+        allowed: set[str | None],
+        expected_binding: dict[str, Any] | None,
+        *,
+        preview_url: str | None = None,
+    ) -> ResultReason | None:
+        from .browser_policy import origin_key
+
+        if receipt.get("assertions") != expected:
+            return _reason(
+                "evidence", "assertion_mismatch",
+                "The recorded assertions differ from the owner-authored assertions.",
+            )
+        if receipt.get("refusal"):
+            return _reason("evidence", "browser_refusal", str(receipt["refusal"]))
+        url = receipt.get("url")
+        if receipt.get("origin") not in allowed or receipt["origin"] != origin_key(url):
+            return _reason(
+                "evidence", "assertion_origin",
+                "The host-recorded verdict was observed outside the owner's allowed origins.",
+            )
+        preview_matches = False
+        if preview_url is not None and policy.allow_local_preview:
+            base = preview_url.rstrip("/")
+            destinations = [item.expected for item in policy.assertions if item.kind == "url"]
+            if destinations:
+                expected_urls = [base + item if item.startswith("/") else item for item in destinations]
+                preview_matches = all(url == item for item in expected_urls)
+            elif policy.target_url.startswith("/"):
+                preview_matches = url == base + policy.target_url
+        if receipt["passed"] and not (policy.matches_page(url) or preview_matches):
+            return _reason(
+                "evidence", "assertion_target",
+                "The host did not observe the owner's target or declared final URL.",
+            )
+        if expected_binding is not None and receipt.get("target_binding") != expected_binding:
+            return _reason(
+                "evidence", "assertion_target_binding",
+                "The host-recorded browser verdict does not match the required target binding.",
+            )
+        if not receipt.get("passed"):
+            detail = "a truncated snapshot" if receipt.get("truncated") else "failed page assertions"
+            return _reason("evidence", "assertion_failed", f"The host-evaluated browser assertions did not pass: {detail}.")
+        return None
 
     async def _browser_assertion_reason(
         self, db: AsyncSession, acceptance: AcceptanceEvidence | None, session_id: str,
@@ -313,44 +361,97 @@ class ResultContractEvaluator:
             return None
         from cryptography.fernet import InvalidToken
 
-        from .browser_policy import origin_key
+        from .browser_policy import active_preview_origin, origin_key
 
-        expected = [(item.kind, item.expected) for item in policy.assertions]
-        identity = "browser-assertion:" + hashlib.sha256(session_id.encode()).hexdigest()
-        row = await db.scalar(select(Event).where(Event.identity == identity))
-        if row is None or row.kind != "browser_assertion" or row.session_id != session_id:
+        expected = [item.model_dump(mode="json") for item in policy.assertions]
+        expected_binding = (
+            policy.target_binding.model_dump(mode="json") if policy.target_binding is not None else None
+        )
+        allowed = {origin_key(origin) for origin in policy.allowed_origins}
+        preview_url: str | None = None
+        if policy.allow_local_preview:
+            session_row = await db.get(Session, session_id)
+            workspace_id: str | None = None
+            if session_row is not None and session_row.workspace:
+                try:
+                    parsed_workspace = json.loads(session_row.workspace)
+                except ValueError:
+                    parsed_workspace = None
+                if isinstance(parsed_workspace, dict) and isinstance(parsed_workspace.get("id"), str):
+                    workspace_id = parsed_workspace["id"]
+            if workspace_id:
+                preview_url = await active_preview_origin(self.database, session_id, workspace_id)
+                if preview_url is not None:
+                    allowed.add(origin_key(preview_url))
+        rows = (await db.scalars(
+            select(Event).where(Event.session_id == session_id, Event.kind == "browser_assertion")
+        )).all()
+        if not rows:
             return _reason(
                 "evidence", "assertion_not_executed",
                 "No host-recorded browser assertion verdict supports this result.",
             )
-        try:
-            receipt = json.loads(self.database.security.unseal(row.content))
-        except (InvalidToken, ValueError, TypeError):
-            return _reason(
-                "evidence", "assertion_corrupt",
-                "The host-recorded browser assertion verdict is unreadable.",
-            )
-        if receipt.get("turn_id") != admission.turn_id:
+        receipts: list[dict[str, Any]] = []
+        for row in rows:
+            if row.kind != "browser_assertion" or row.session_id != session_id:
+                return _reason("evidence", "assertion_corrupt", "The host-recorded browser verdict is malformed.")
+            try:
+                receipt = json.loads(self.database.security.unseal(row.content))
+            except (InvalidToken, ValueError, TypeError):
+                return _reason(
+                    "evidence", "assertion_corrupt",
+                    "The host-recorded browser assertion verdict is unreadable.",
+                )
+            if not isinstance(receipt, dict) or type(receipt.get("passed")) is not bool:
+                return _reason("evidence", "assertion_corrupt", "The host-recorded browser verdict is malformed.")
+            receipts.append(receipt)
+        current = [item for item in receipts if item.get("turn_id") == admission.turn_id]
+        stale = [item for item in receipts if item.get("turn_id") != admission.turn_id]
+        if not current:
             return _reason(
                 "evidence", "assertion_stale",
                 "The host-recorded browser verdict belongs to another turn of this conversation.",
             )
-        recorded = [
-            (item.get("kind"), item.get("expected")) for item in receipt.get("assertions") or []
-            if isinstance(item, dict)
+        required_viewports = policy.required_viewports()
+        unmatched = [
+            item for item in current
+            if not any(vp.matches(item.get("viewport")) for vp in required_viewports)
         ]
-        if recorded != expected:
+        missing_viewports: list[str] = []
+        stale_missing = False
+        for vp in required_viewports:
+            matched = [item for item in current if vp.matches(item.get("viewport"))]
+            if matched:
+                for item in matched:
+                    failure = self._validate_browser_receipt(
+                        item, policy, expected, allowed, expected_binding, preview_url=preview_url,
+                    )
+                    if failure is not None:
+                        return failure
+            else:
+                missing_viewports.append(vp.key())
+                if any(vp.matches(item.get("viewport")) for item in stale):
+                    stale_missing = True
+        if missing_viewports:
+            for item in unmatched:
+                failure = self._validate_browser_receipt(
+                    item, policy, expected, allowed, expected_binding, preview_url=preview_url,
+                )
+                if failure is not None:
+                    return failure
+            if stale_missing:
+                return _reason(
+                    "evidence", "assertion_stale",
+                    "The host-recorded browser verdict belongs to another turn of this conversation.",
+                )
+            if len(required_viewports) == 1:
+                return _reason(
+                    "evidence", "assertion_viewport",
+                    "The host did not observe the required browser viewport.",
+                )
             return _reason(
-                "evidence", "assertion_mismatch",
-                "The recorded assertions differ from the owner-authored assertions.",
-            )
-        if receipt.get("refusal"):
-            return _reason("evidence", "browser_refusal", str(receipt["refusal"]))
-        allowed = {origin_key(origin) for origin in policy.allowed_origins}
-        if receipt.get("origin") not in allowed:
-            return _reason(
-                "evidence", "assertion_origin",
-                "The host-recorded verdict was observed outside the owner's allowed origins.",
+                "evidence", "assertion_viewport",
+                f"The host did not observe all required browser viewports: missing {', '.join(missing_viewports)}.",
             )
         missing: list[str] = []
         mismatched: list[str] = []
@@ -371,9 +472,6 @@ class ResultContractEvaluator:
                 "evidence", "browser_artifact_mismatch",
                 f"The retained browser artifacts do not meet their media/size bound: {', '.join(mismatched)}.",
             )
-        if not receipt.get("passed"):
-            detail = "a truncated snapshot" if receipt.get("truncated") else "failed page assertions"
-            return _reason("evidence", "assertion_failed", f"The host-evaluated browser assertions did not pass: {detail}.")
         return None
 
     @staticmethod

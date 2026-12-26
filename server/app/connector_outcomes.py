@@ -4,6 +4,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
+GoalEffect = Literal["read", "write", "publish", "deploy", "delete"]
 Outcome = Literal["confirmed", "conflict", "unknown", "not_dispatched"]
 Basis = Literal["current_state", "acknowledged_identity", "insufficient_evidence", "stale_before_image", "refused"]
 

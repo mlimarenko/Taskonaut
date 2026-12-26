@@ -13,7 +13,7 @@ from app.connector_errors import ConnectorError
 from app.connectors import TOOLS as ALL_TOOLS
 from app.connectors import Connectors
 from app.db import Store, now
-from app.sonarqube import MAX_RESPONSE_BYTES, SonarQube, source_capture
+from app.integrations.sonarqube import MAX_RESPONSE_BYTES, SonarQube, source_capture
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from pydantic import ValidationError
@@ -114,7 +114,7 @@ class SonarTest(unittest.IsolatedAsyncioTestCase):
         def factory(**kw):
             return original(transport=kw.pop("transport", None) or httpx.MockTransport(respond), **kw)
 
-        return patch("app.sonarqube.httpx.AsyncClient", side_effect=factory)
+        return patch("app.integrations.sonarqube.httpx.AsyncClient", side_effect=factory)
 
 
 class ReadTests(SonarTest):
@@ -183,19 +183,29 @@ class ReadTests(SonarTest):
 
         def respond(request):
             requests.append(request)
+            if request.url.path == "/api/qualitygates/project_status":
+                return httpx.Response(200, json={"projectStatus": {"status": "ERROR", "conditions": [
+                    {"status": "ERROR", "metricKey": "new_coverage", "comparator": "LT",
+                     "errorThreshold": "60", "actualValue": "0.0"},
+                ]}})
             return httpx.Response(200, json=component())
 
         with self.transport(respond):
             result = await adapter_call(self.adapter(), "sonarqube_project_status", {"project_key": "taskonaut"})
-        request = requests[-1]
-        self.assertEqual(request.url.path, "/api/measures/component")
+        self.assertEqual([r.url.path for r in requests], ["/api/measures/component", "/api/qualitygates/project_status"])
+        request = requests[0]
         self.assertEqual(request.url.params["component"], "taskonaut")
         self.assertEqual(request.url.params["metricKeys"],
                          "alert_status,bugs,vulnerabilities,code_smells,coverage,duplicated_lines_density")
         self.assertNotIn("branch", request.url.params)
+        self.assertEqual(dict(requests[1].url.params), {"projectKey": "taskonaut"})
         self.assertEqual(result["project"], {"key": "taskonaut", "name": "Taskonaut", "qualifier": "TRK"})
         self.assertEqual(result["branch"], {"name": None, "scope": "default"})
         self.assertEqual(result["quality_gate"], {"metric": "alert_status", "status": "OK"})
+        self.assertEqual(result["quality_gate_conditions"], [{
+            "metric_key": "new_coverage", "status": "ERROR", "comparator": "LT",
+            "error_threshold": "60", "actual_value": "0.0",
+        }])
         self.assertNotIn("analysis", result)
         self.assertEqual(result["measures"], [
             {"metric": "bugs", "value": "3"}, {"metric": "coverage", "value": "81.5"},
@@ -215,14 +225,18 @@ class ReadTests(SonarTest):
 
         def respond(request):
             requests.append(request)
+            if request.url.path == "/api/qualitygates/project_status":
+                return httpx.Response(200, json={"projectStatus": {"status": "OK", "conditions": []}})
             return httpx.Response(200, json=component())
 
         with self.transport(respond):
             result = await adapter_call(self.adapter(),
                 "sonarqube_project_status", {"project_key": "taskonaut", "branch": "feature/read-only"},
             )
-        self.assertEqual(requests[-1].url.params["branch"], "feature/read-only")
+        self.assertEqual(requests[0].url.params["branch"], "feature/read-only")
+        self.assertEqual(dict(requests[1].url.params), {"projectKey": "taskonaut", "branch": "feature/read-only"})
         self.assertEqual(result["branch"], {"name": "feature/read-only", "scope": "branch"})
+        self.assertEqual(result["quality_gate_conditions"], [])
         self.assertIn("branch=feature%2Fread-only", result["source"]["link"])
 
     async def test_an_absent_quality_gate_is_null_and_never_assumed(self):
@@ -304,22 +318,121 @@ class ReadTests(SonarTest):
             with self.subTest(arguments=arguments), self.assertRaises(ValidationError):
                 await adapter_call(adapter, "sonarqube_project_status", arguments)
 
-    def test_the_catalog_binds_three_reads_and_two_guarded_writes(self):
+    def test_the_catalog_binds_five_reads_and_four_guarded_writes(self):
         operations = [name for name, spec in ALL_TOOLS.items() if spec[0] == "sonarqube"]
         self.assertEqual(sorted(operations), [
+            "sonarqube_issue_comment", "sonarqube_issue_transition",
+            "sonarqube_project_coverage", "sonarqube_project_duplications",
             "sonarqube_project_exclusions_set", "sonarqube_project_findings",
             "sonarqube_project_status", "sonarqube_projects", "sonarqube_quality_gate_select",
         ])
         reads = [name for name in operations if not ALL_TOOLS[name][1]]
         writes = [name for name in operations if ALL_TOOLS[name][1]]
         self.assertEqual(sorted(reads), [
+            "sonarqube_project_coverage", "sonarqube_project_duplications",
             "sonarqube_project_findings", "sonarqube_project_status", "sonarqube_projects",
         ])
         self.assertEqual(sorted(writes), [
+            "sonarqube_issue_comment", "sonarqube_issue_transition",
             "sonarqube_project_exclusions_set", "sonarqube_quality_gate_select",
         ])
         self.assertTrue(all(ALL_TOOLS[name].reconciliation for name in writes))
         self.assertFalse(any(ALL_TOOLS[name].reconciliation for name in reads))
+
+    async def test_project_duplications_lists_files_and_shows_bounded_blocks(self):
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            if request.url.path == "/api/measures/component_tree":
+                return httpx.Response(200, json={
+                    "paging": {"pageIndex": 1, "pageSize": 50, "total": 1},
+                    "baseComponent": {"key": "taskonaut", "name": "Taskonaut", "qualifier": "TRK"},
+                    "components": [{
+                        "key": "taskonaut:src/gen.ts", "name": "gen.ts", "qualifier": "FIL", "path": "src/gen.ts",
+                        "measures": [
+                            {"metric": "duplicated_blocks", "value": "5"},
+                            {"metric": "duplicated_lines", "value": "120"},
+                            {"metric": "duplicated_lines_density", "value": "15.2"},
+                        ],
+                    }],
+                })
+            return httpx.Response(200, json={
+                "duplications": [
+                    {"blocks": [{"from": 1, "size": 20, "_ref": "1"}, {"from": 40, "size": 20, "_ref": "1"}]}
+                    for _ in range(105)
+                ],
+                "files": {"1": {
+                    "key": "taskonaut:src/gen.ts", "name": "src/gen.ts",
+                    "project": "taskonaut", "projectName": "Taskonaut",
+                }},
+            })
+
+        with self.transport(respond):
+            listed = await adapter_call(self.adapter(), "sonarqube_project_duplications", {"project_key": "taskonaut"})
+            detail = await adapter_call(self.adapter(), "sonarqube_project_duplications",
+                                        {"project_key": "taskonaut", "component_path": "src/gen.ts"})
+        self.assertEqual(dict(requests[0].url.params), {
+            "component": "taskonaut", "qualifiers": "FIL",
+            "metricKeys": "duplicated_blocks,duplicated_lines,duplicated_lines_density",
+            "s": "metric", "metricSort": "duplicated_lines", "asc": "false", "ps": "50", "p": "1",
+        })
+        self.assertEqual(listed["files"][0]["measures"]["duplicated_lines"], "120")
+        _, meta_list = source_capture("sonarqube_project_duplications", listed)
+        self.assertEqual(meta_list["source_completeness"], "complete")
+        self.assertEqual(dict(requests[1].url.params), {"key": "taskonaut:src/gen.ts"})
+        self.assertEqual(detail["total_groups"], 105)
+        self.assertTrue(detail["truncated"])
+        self.assertEqual(len(detail["duplications"]), 100)
+        self.assertEqual(detail["files"]["1"]["project_name"], "Taskonaut")
+        _, meta_detail = source_capture("sonarqube_project_duplications", detail)
+        self.assertEqual(meta_detail["observed_scope"]["component_path"], "src/gen.ts")
+        self.assertEqual(meta_detail["source_completeness"], "partial")
+
+    async def test_project_duplications_rejects_foreign_component_and_traversal(self):
+        with self.assertRaises(ValidationError):
+            await adapter_call(self.adapter(), "sonarqube_project_duplications",
+                               {"project_key": "taskonaut", "component_path": "../secret.py"})
+        with self.transport(lambda _req: httpx.Response(200, json={
+            "paging": {"pageIndex": 1, "pageSize": 50, "total": 1},
+            "baseComponent": {"key": "taskonaut", "name": "Taskonaut", "qualifier": "TRK"},
+            "components": [{
+                "key": "other:src/a.py", "name": "a.py", "qualifier": "FIL", "path": "src/a.py", "measures": [],
+            }],
+        })), self.assertRaises(ConnectorError) as caught:
+            await adapter_call(self.adapter(), "sonarqube_project_duplications", {"project_key": "taskonaut"})
+        self.assertEqual(caught.exception.code, "invalid_context_identity")
+
+    async def test_project_coverage_reads_period_values_and_sorts_new_code(self):
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(200, json={
+                "paging": {"pageIndex": 1, "pageSize": 50, "total": 1},
+                "baseComponent": {"key": "taskonaut", "name": "Taskonaut", "qualifier": "TRK"},
+                "components": [{
+                    "key": "taskonaut:src/app.py", "name": "app.py", "qualifier": "FIL", "path": "src/app.py",
+                    "measures": [
+                        {"metric": "coverage", "value": "55.0"},
+                        {"metric": "uncovered_lines", "value": "20"},
+                        {"metric": "new_coverage", "period": {"index": 1, "value": "0.0"}},
+                        {"metric": "new_uncovered_lines", "period": {"index": 1, "value": "12"}},
+                    ],
+                }],
+            })
+
+        with self.transport(respond):
+            result = await adapter_call(self.adapter(), "sonarqube_project_coverage",
+                                        {"project_key": "taskonaut", "new_code_only": True})
+        self.assertEqual(requests[0].url.params["metricSort"], "new_uncovered_lines")
+        self.assertEqual(result["files"][0]["measures"], {
+            "coverage": "55.0", "uncovered_lines": "20",
+            "new_coverage": "0.0", "new_uncovered_lines": "12",
+        })
+        _, metadata = source_capture("sonarqube_project_coverage", result)
+        self.assertTrue(metadata["observed_scope"]["new_code_only"])
+        self.assertEqual(metadata["source_completeness"], "complete")
 
 
 class AnalyzedReadTests(SonarTest):
@@ -376,6 +489,10 @@ class AnalyzedReadTests(SonarTest):
                 self.assertEqual(result["branch"], {"name": "release/1.0", "scope": "main" if is_main else "branch"})
                 self.assertEqual(result["analysis"], {"key": "AYanalysis1", "revision": SHA, "required_revision": SHA})
                 self.assertEqual(result["quality_gate"], {"metric": "alert_status", "status": "ERROR"})
+                self.assertEqual(result["quality_gate_conditions"], [{
+                    "metric_key": "coverage", "status": None, "comparator": None,
+                    "error_threshold": None, "actual_value": None,
+                }])
                 self.assertEqual(result["measures"], [])
                 self.assertEqual(result["missing_measures"], [])
                 self.assertNotIn("conditions", result["quality_gate"])
@@ -728,9 +845,37 @@ class AnalyzedReadTests(SonarTest):
             self.arguments(issue_key="AYissue1", page=2, analysis_key="AYanalysis1"),
             self.arguments(issue_key="bad key"),
             self.arguments(issue_key="../issue"),
+            self.arguments(issue_key="AYissue1", types=["BUG"]),
+            self.arguments(types=["BUG", "BUG"]),
+            self.arguments(severities=["MAJOR", "MAJOR"]),
         ):
             with self.subTest(arguments=arguments), self.assertRaises(ValidationError):
                 await adapter_call(adapter, "sonarqube_project_findings", arguments)
+
+    async def test_filtered_findings_pass_filters_preserve_scope_and_are_never_clean(self):
+        requests = []
+        with self.route(analyses=[analysis_body(), analysis_body()],
+                        pages=[finding_page([], total=0)], requests=requests):
+            result = await adapter_call(
+                self.adapter(), "sonarqube_project_findings",
+                self.arguments(types=["CODE_SMELL", "BUG"], severities=["CRITICAL", "MAJOR"],
+                               in_new_code_period=True),
+            )
+        self.assertEqual(dict(requests[3].url.params), {
+            "componentKeys": "taskonaut", "statuses": "OPEN,CONFIRMED,REOPENED",
+            "ps": "50", "p": "1", "branch": "release/1.0",
+            "types": "CODE_SMELL,BUG", "severities": "CRITICAL,MAJOR", "inNewCodePeriod": "true",
+        })
+        self.assertTrue(result["coverage"]["complete"])
+        self.assertFalse(result["coverage"]["clean"])
+        self.assertEqual(result["coverage"]["types"], ["CODE_SMELL", "BUG"])
+        self.assertEqual(result["coverage"]["severities"], ["CRITICAL", "MAJOR"])
+        self.assertTrue(result["coverage"]["in_new_code_period"])
+        _, metadata = source_capture("sonarqube_project_findings", result)
+        self.assertTrue(metadata["observed_scope"]["filtered"])
+        self.assertEqual(metadata["observed_scope"]["types"], ["CODE_SMELL", "BUG"])
+        self.assertEqual(metadata["observed_scope"]["severities"], ["CRITICAL", "MAJOR"])
+        self.assertTrue(metadata["observed_scope"]["in_new_code_period"])
 
 
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
@@ -823,7 +968,7 @@ class EnrollmentTests(unittest.IsolatedAsyncioTestCase):
         def factory(**kw):
             return original(transport=kw.pop("transport", None) or httpx.MockTransport(respond), **kw)
 
-        return patch("app.sonarqube.httpx.AsyncClient", side_effect=factory)
+        return patch("app.integrations.sonarqube.httpx.AsyncClient", side_effect=factory)
 
     def client(self):
         app = FastAPI()
@@ -961,7 +1106,7 @@ class SonarQubeWriteOperationTests(unittest.IsolatedAsyncioTestCase):
         def factory(**kw):
             return original(transport=kw.pop("transport", None) or httpx.MockTransport(respond), **kw)
 
-        return patch("app.sonarqube.httpx.AsyncClient", side_effect=factory)
+        return patch("app.integrations.sonarqube.httpx.AsyncClient", side_effect=factory)
 
     async def test_quality_gate_select_posts_the_exact_gate_name_and_confirms_readback(self):
         seen = []
@@ -1175,6 +1320,218 @@ class SonarQubeWriteOperationTests(unittest.IsolatedAsyncioTestCase):
             "key": "sonar.exclusions", "values": ["dist/**"], "inherited": True,
         }]})
 
+    async def test_project_exclusions_set_accepts_cpd_and_test_inclusions(self):
+        for key, pattern in (
+            ("sonar.cpd.exclusions", "**/*.gen.ts"),
+            ("sonar.test.inclusions", "**/*.test.tsx"),
+        ):
+            with self.subTest(key=key):
+                seen = []
+
+                def respond(request, setting_key=key, value=pattern):
+                    seen.append((request.method, request.url.path, request.url.params))
+                    if request.method == "POST":
+                        return httpx.Response(204)
+                    return httpx.Response(200, json={"settings": [
+                        {"key": setting_key, "values": [value]},
+                    ]})
+
+                with self.transport(respond):
+                    result = await adapter_call(
+                        self.adapter(), "sonarqube_project_exclusions_set",
+                        {"project_key": "taskonaut", "setting_key": key, "value": pattern},
+                    )
+                self.assertEqual(seen[0][2]["key"], key)
+                self.assertEqual(result["setting"], {"key": key, "values": [pattern]})
+
+    async def test_issue_comment_posts_once_confirms_readback_and_guards_token(self):
+        reason = "Verified test fixture stub, no real risk."
+        seen = []
+
+        def respond(request):
+            seen.append((request.method, request.url.path, dict(request.url.params)))
+            if request.method == "POST":
+                return httpx.Response(200, json={
+                    "issue": {"key": "AYissue1", "comments": [{"key": "c1", "markdown": reason}]},
+                })
+            comments = [{"key": "c1", "markdown": reason}] if any(m == "POST" for m, _, _ in seen) else []
+            return httpx.Response(200, json={
+                "paging": {"total": 1},
+                "issues": [{"key": "AYissue1", "project": "taskonaut",
+                            "component": "taskonaut:src/app.py", "issueStatus": "OPEN",
+                            "comments": comments}],
+            })
+
+        with self.transport(respond):
+            result = await adapter_call(
+                self.adapter(), "sonarqube_issue_comment",
+                {"project_key": "taskonaut", "issue_key": "AYissue1", "reason": reason},
+            )
+        self.assertEqual([(m, p) for m, p, _ in seen], [
+            ("GET", "/api/issues/search"),
+            ("POST", "/api/issues/add_comment"),
+            ("GET", "/api/issues/search"),
+        ])
+        self.assertEqual(seen[1][2], {"issue": "AYissue1", "text": reason})
+        self.assertEqual(result["issue"]["comment_key"], "c1")
+        self.assertTrue(result["complete"])
+
+        with self.assertRaises(ConnectorError) as err_tok:
+            await adapter_call(
+                self.adapter(), "sonarqube_issue_comment",
+                {"project_key": "taskonaut", "issue_key": "AYissue1", "reason": f"Leak {TOKEN} should fail."},
+            )
+        self.assertFalse(err_tok.exception.dispatched)
+
+        with self.transport(respond):
+            outcome, basis, observed = await self.adapter().reconcile(
+                {"path": "issues/add_comment",
+                 "desired": {"project_key": "taskonaut", "issue_key": "AYissue1",
+                             "comment_sha256": result["issue"]["comment_sha256"]}},
+                {"comment_key": "c1"}, credentials=WRITE_CREDENTIALS,
+            )
+        self.assertEqual((outcome, basis), ("confirmed", "current_state"))
+        self.assertEqual(observed["comments_count"], 1)
+
+    async def test_issue_transition_posts_once_requires_comment_and_confirms_readback(self):
+        for transition, expected_status in (("accept", "ACCEPTED"), ("falsepositive", "FALSE_POSITIVE")):
+            with self.subTest(transition=transition):
+                seen = []
+
+                def respond(request, exp=expected_status, tr=transition, seen=seen):
+                    seen.append((request.method, request.url.path, dict(request.url.params)))
+                    if request.method == "POST":
+                        return httpx.Response(200, json={"issue": {"key": "AYissue1"}})
+                    if request.url.params.get("additionalFields") == "transitions,comments":
+                        return httpx.Response(200, json={
+                            "paging": {"total": 1},
+                            "issues": [{"key": "AYissue1", "project": "taskonaut",
+                                        "component": "taskonaut:src/app.py", "status": "OPEN",
+                                        "issueStatus": "OPEN", "transitions": ["accept", "falsepositive"],
+                                        "comments": [{"key": "c1", "markdown": "Verified reason."}]}],
+                        })
+                    return httpx.Response(200, json={
+                        "paging": {"total": 1},
+                        "issues": [{"key": "AYissue1", "project": "taskonaut",
+                                    "component": "taskonaut:src/app.py", "status": "RESOLVED",
+                                    "issueStatus": exp, "resolution": "WONTFIX" if tr == "accept" else "FALSE-POSITIVE"}],
+                    })
+
+                with self.transport(respond):
+                    result = await adapter_call(
+                        self.adapter(), "sonarqube_issue_transition",
+                        {"project_key": "taskonaut", "issue_key": "AYissue1", "transition": transition},
+                    )
+                self.assertEqual([(m, p) for m, p, _ in seen], [
+                    ("GET", "/api/issues/search"),
+                    ("POST", "/api/issues/do_transition"),
+                    ("GET", "/api/issues/search"),
+                ])
+                self.assertEqual(seen[1][2], {"issue": "AYissue1", "transition": transition})
+                self.assertEqual(result["issue"]["issue_status"], expected_status)
+                self.assertTrue(result["complete"])
+
+    async def test_issue_transition_guards_ownership_comment_disallowed_and_conflict(self):
+        # Foreign project refused before any POST
+        seen = []
+
+        def foreign(request):
+            seen.append(request.method)
+            return httpx.Response(200, json={
+                "paging": {"total": 1},
+                "issues": [{"key": "AYissue1", "project": "other",
+                            "component": "other:src/app.py", "issueStatus": "OPEN"}],
+            })
+
+        with self.transport(foreign), self.assertRaises(ConnectorError) as err:
+            await adapter_call(
+                self.adapter(), "sonarqube_issue_transition",
+                {"project_key": "taskonaut", "issue_key": "AYissue1", "transition": "falsepositive"},
+            )
+        self.assertEqual(err.exception.code, "invalid_context_identity")
+        self.assertEqual(seen, ["GET"])
+
+        # Missing comment refused before POST
+        seen.clear()
+
+        def no_comment(request):
+            seen.append(request.method)
+            return httpx.Response(200, json={
+                "paging": {"total": 1},
+                "issues": [{"key": "AYissue1", "project": "taskonaut",
+                            "component": "taskonaut:src/app.py", "issueStatus": "OPEN",
+                            "transitions": ["accept"], "comments": []}],
+            })
+
+        with self.transport(no_comment), self.assertRaises(ConnectorError) as err_cm:
+            await adapter_call(
+                self.adapter(), "sonarqube_issue_transition",
+                {"project_key": "taskonaut", "issue_key": "AYissue1", "transition": "accept"},
+            )
+        self.assertEqual(err_cm.exception.code, "comment_required")
+        self.assertFalse(err_cm.exception.dispatched)
+        self.assertEqual(seen, ["GET"])
+
+        # Disallowed transition refused before POST
+        seen.clear()
+
+        def disallowed(request):
+            seen.append(request.method)
+            return httpx.Response(200, json={
+                "paging": {"total": 1},
+                "issues": [{"key": "AYissue1", "project": "taskonaut",
+                            "component": "taskonaut:src/app.py", "issueStatus": "OPEN",
+                            "transitions": ["confirm"], "comments": [{"key": "c1", "markdown": "ok"}]}],
+            })
+
+        with self.transport(disallowed), self.assertRaises(ConnectorError) as err_tr:
+            await adapter_call(
+                self.adapter(), "sonarqube_issue_transition",
+                {"project_key": "taskonaut", "issue_key": "AYissue1", "transition": "accept"},
+            )
+        self.assertEqual(err_tr.exception.code, "transition_not_allowed")
+        self.assertEqual(seen, ["GET"])
+
+        # Readback mismatch reports conflict
+        def mismatch(request):
+            if request.method == "POST":
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={
+                "paging": {"total": 1},
+                "issues": [{"key": "AYissue1", "project": "taskonaut",
+                            "component": "taskonaut:src/app.py", "issueStatus": "OPEN",
+                            "transitions": ["accept"], "comments": [{"key": "c1", "markdown": "ok"}]}],
+            })
+
+        with self.transport(mismatch), self.assertRaises(ConnectorError) as err_cf:
+            await adapter_call(
+                self.adapter(), "sonarqube_issue_transition",
+                {"project_key": "taskonaut", "issue_key": "AYissue1", "transition": "accept"},
+            )
+        self.assertEqual(err_cf.exception.code, "outcome_conflict")
+
+    async def test_issue_transition_reconcile_observes_without_replay(self):
+        seen = []
+
+        def respond(request):
+            seen.append(request.method)
+            return httpx.Response(200, json={
+                "paging": {"total": 1},
+                "issues": [{"key": "AYissue1", "project": "taskonaut",
+                            "component": "taskonaut:src/app.py", "status": "RESOLVED",
+                            "issueStatus": "FALSE_POSITIVE", "resolution": "FALSE-POSITIVE"}],
+            })
+
+        with self.transport(respond):
+            outcome, basis, observed = await self.adapter().reconcile(
+                {"path": "issues/do_transition",
+                 "desired": {"project_key": "taskonaut", "issue_key": "AYissue1", "transition": "falsepositive"}},
+                None, credentials=WRITE_CREDENTIALS,
+            )
+        self.assertEqual(seen, ["GET"])
+        self.assertEqual((outcome, basis), ("confirmed", "current_state"))
+        self.assertEqual(observed["issue_status"], "FALSE_POSITIVE")
+
     async def test_writes_refused_before_dispatch_without_write_consent(self):
         called = False
 
@@ -1187,6 +1544,8 @@ class SonarQubeWriteOperationTests(unittest.IsolatedAsyncioTestCase):
             for op, args in (
                 ("sonarqube_quality_gate_select", {"project_key": "taskonaut", "gate_name": "example way"}),
                 ("sonarqube_project_exclusions_set", {"project_key": "taskonaut", "setting_key": "sonar.exclusions", "value": "dist/**"}),
+                ("sonarqube_issue_comment", {"project_key": "taskonaut", "issue_key": "AYissue1", "reason": "Accepted test fixture debt."}),
+                ("sonarqube_issue_transition", {"project_key": "taskonaut", "issue_key": "AYissue1", "transition": "accept"}),
             ):
                 with self.subTest(op=op):
                     with self.assertRaises(ConnectorError) as error:

@@ -5,11 +5,15 @@
 .native-analytics .analytics-filters > [data-slot="select-trigger"] { width: auto; flex: 0 1 220px; min-width: 140px; max-width: 100%; font-size: 13px; }
 .native-analytics .analytics-filter-note { margin: -16px 0 28px; color: var(--ui-muted); font-size: 12px; line-height: 1.6; max-width: 75ch; }
 .native-analytics .analytics-section { min-width: 0; margin-bottom: 40px; }
-.native-analytics .analytics-budget { max-width: 75ch; overflow-wrap: anywhere; }
-.native-analytics .analytics-budget p { margin-block: 12px; line-height: 1.6; }
-.native-analytics .analytics-budget-values { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 16px; }
+.native-analytics .analytics-budget { overflow-wrap: anywhere; }
+.native-analytics .analytics-budget p { max-width: 75ch; margin-block: 10px; line-height: 1.55; }
+.native-analytics .analytics-budget-values { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: 16px; margin-block: 16px; }
 .native-analytics .analytics-budget-values dt { color: var(--ui-muted); font-size: 12px; }
-.native-analytics .analytics-budget-values dd { margin: 4px 0 0; font-variant-numeric: tabular-nums; }
+.native-analytics .analytics-budget-values dd { margin: 4px 0 0; font-size: 16px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.native-analytics .analytics-budget-details { margin-top: 12px; }
+.native-analytics .analytics-budget-details > summary { cursor: pointer; font-size: 13px; color: var(--ui-muted); padding-block: 4px; }
+.native-analytics .analytics-budget-details > summary:hover { color: var(--ui-foreground); }
+.native-analytics .analytics-budget-details p { font-size: 13px; color: var(--ui-muted); }
 .native-analytics .analytics-section > :is(h2, h3) { margin-bottom: 20px; }
 .native-settings .native-analytics h2 { font-size: 16px; font-weight: 450; }
 .native-settings .native-analytics h3 { font-size: 14px; font-weight: 450; }
@@ -185,9 +189,13 @@
 .native-analytics .process-step-summary small { color: var(--ui-muted); font-size: var(--ui-text-meta); overflow-wrap: anywhere; }
 .native-analytics .process-step-time { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .native-analytics .process-step-duration { font-size: 13px; font-variant-numeric: tabular-nums; }
-.native-analytics .process-step-bar { display: flex; height: 4px; overflow: hidden; border-radius: 2px; background: var(--ui-border); }
+.native-analytics .process-step-bar { display: flex; height: 6px; overflow: hidden; border-radius: 3px; background: var(--ui-border); }
 .native-analytics .process-step-bar .is-model { background: var(--ui-primary); }
-.native-analytics .process-step-bar .is-other { background: var(--ui-border); }
+.native-analytics .process-step-bar .is-sandbox { background: var(--ui-success, #16a34a); }
+.native-analytics .process-step-bar .is-wait { background: var(--ui-warning, #d97706); }
+.native-analytics .process-step-bar .is-connector { background: var(--ui-info, #0284c7); }
+.native-analytics .process-step-bar .is-retry { background: var(--ui-danger); }
+.native-analytics .process-step-bar .is-other { background: var(--ui-muted); opacity: .35; }
 .native-analytics .process-step-chevron { display: flex; justify-content: flex-end; color: var(--ui-muted); }
 .native-analytics .process-step-detail { margin: 0 0 16px 36px; padding: 16px; border-radius: var(--ui-radius-detail); background: var(--ui-canvas); }
 .native-analytics .process-step-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 0 0 14px; }
@@ -222,12 +230,19 @@
 }
 .native-analytics .process-step-detail .analytics-table-frame { max-height: 360px; overflow: auto; }
 .native-analytics .process-step-detail .analytics-table-frame thead th { position: sticky; top: 0; z-index: 1; background: var(--ui-canvas); }
-.native-analytics .process-legend { display: flex; align-items: center; gap: 16px; margin-top: 14px; color: var(--ui-muted); font-size: 12px; }
+.native-analytics .process-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-top: 14px; color: var(--ui-muted); font-size: 12px; }
 .native-analytics .process-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .native-analytics .process-legend i { width: 10px; height: 4px; border-radius: 2px; }
 .native-analytics .process-legend .is-model { background: var(--ui-primary); }
+.native-analytics .process-legend .is-sandbox { background: var(--ui-success, #16a34a); }
+.native-analytics .process-legend .is-wait { background: var(--ui-warning, #d97706); }
+.native-analytics .process-legend .is-connector { background: var(--ui-info, #0284c7); }
+.native-analytics .process-legend .is-retry { background: var(--ui-danger); }
 .native-analytics .process-legend .is-other { background: var(--ui-muted); opacity: .35; }
-.native-analytics .process-step-bar .is-other { background: var(--ui-muted); opacity: .35; }
+.native-analytics .process-step-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 12px; }
+.native-analytics .process-step-replay-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--ui-foreground); }
+.native-analytics .process-step-replay-status { margin: 0; font-size: 12px; color: var(--ui-muted); }
+.native-analytics .process-step-replay-status[data-tone="error"] { color: var(--ui-danger); }
 .native-analytics .process-detail-copy { min-width: 0; }
 .native-analytics .process-step-detail .analytics-table-frame table { min-width: 620px; }
 @media (max-width: 760px) {

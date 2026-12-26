@@ -13,6 +13,7 @@ export const readOnlyAccountHints = {
   victoriametrics: "connections.metricsTokenHelp",
   prometheus: "connections.metricsTokenHelp",
   zabbix: "connections.zabbixTokenHelp",
+  wazuh: "connections.wazuhTokenHelp",
   bookstack: "connections.bookstackTokenHelp",
   confluence: "connections.confluenceTokenHelp",
 } as const satisfies Partial<Record<ConnectionType["provider"], string>>

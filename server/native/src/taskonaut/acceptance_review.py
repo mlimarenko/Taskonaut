@@ -1,7 +1,5 @@
 """Optional installation selection for the independent acceptance reviewer."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, model_validator

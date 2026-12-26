@@ -6,7 +6,7 @@ import type { Turn } from "./conversation-state"
 import { rootTurn } from "./work-timeline"
 import { downloadDebugTrace } from "./debug-trace"
 import { getTurnFailureDetails, type TurnFailureDetails as FailureDetails } from "./generated/api"
-import { useI18n, t, formatDate, formatNumber, localizedError, localizedTurnError, turnFailureNotice } from "./i18n"
+import { useI18n, t, admissionNotices, formatDate, formatNumber, gatewayBudgetExhaustedMessage, localizedError, localizedTurnError, turnFailureNotice } from "./i18n"
 import { formatDuration } from "./agent-graph-run-presentation"
 import { outcomeCause } from "./turn-outcome"
 import { closeDetailsOnEscape } from "./disclosure"
@@ -21,6 +21,7 @@ export type TurnFailureInput = {
   sessionId: string; turn: Turn; canInspect: boolean; onDenied: () => void; noSavedAnswer?: boolean
   historical?: boolean
   onActivity?: () => void
+  failureDetails?: FailureDetails | null
 }
 
 /** A newer queued turn does not erase the failure details of the last failed turn. */
@@ -43,10 +44,10 @@ export function failedTurnsByRoot(turns: readonly Turn[]): Map<string, Turn> {
   return byRoot
 }
 
-export function TurnFailure({ sessionId, turn, canInspect, onDenied, noSavedAnswer, historical, onActivity }: TurnFailureInput) {
+export function TurnFailure({ sessionId, turn, canInspect, onDenied, noSavedAnswer, historical, onActivity, failureDetails }: TurnFailureInput) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
-  const [details, setDetails] = useState<FailureDetails | null>(null)
+  const [details, setDetails] = useState<FailureDetails | null>(failureDetails ?? null)
   const [loadError, setLoadError] = useState<unknown>(null)
   const [actionError, setActionError] = useState<unknown>(null)
   const [revision, setRevision] = useState(0)
@@ -61,8 +62,8 @@ export function TurnFailure({ sessionId, turn, canInspect, onDenied, noSavedAnsw
   denied.current = onDenied
   const inspect = canInspect && (!historical || open)
   useEffect(() => {
-    setDetails(null); setLoadError(null); setActionError(null); setCopied(false); setManualCopy(false)
-    if (!inspect) return
+    setDetails(failureDetails ?? null); setLoadError(null); setActionError(null); setCopied(false); setManualCopy(false)
+    if (!inspect || failureDetails) return
     const controller = new AbortController()
     const token = csrfToken()
     void getTurnFailureDetails({
@@ -75,18 +76,29 @@ export function TurnFailure({ sessionId, turn, canInspect, onDenied, noSavedAnsw
       if (reason instanceof ApiError && [401, 403].includes(reason.status)) denied.current()
     })
     return () => controller.abort()
-  }, [sessionId, turn.id, turn.error, inspect, revision])
-  const elapsed = turn.finished_at && turn.created_at
-    ? (Date.parse(turn.finished_at) - Date.parse(turn.created_at)) / 1000 : null
+  }, [sessionId, turn.id, turn.error, inspect, revision, failureDetails])
+  const elapsed = typeof turn.elapsed_seconds === "number" ? turn.elapsed_seconds
+    : turn.finished_at && turn.created_at
+      ? (Date.parse(turn.finished_at) - Date.parse(turn.created_at)) / 1000 : null
   const contextDetails = inspect && details?.session_id === sessionId && details.turn_id === turn.id ? details : null
   const notice = turnFailureNotice(turn.error)
-  const cause = outcomeCause(contextDetails?.runtime?.exception_chain, contextDetails?.reasoning_only)
+  const chainCause = outcomeCause(contextDetails?.runtime?.exception_chain, contextDetails?.reasoning_only)
+  const cause = chainCause !== "unknown" ? chainCause
+    : turn.error === gatewayBudgetExhaustedMessage ? "gateway_budget"
+    : (Object.keys(admissionNotices) as (keyof typeof admissionNotices)[]).find(key => admissionNotices[key] === turn.error) ?? "unknown"
   const guidance = cause === "prior_dispatch" ? t("runOutcome.priorHelp")
+    : cause === "catalog_unavailable" ? t("runOutcome.catalogUnavailableHelp")
+    : cause === "inference_access_denied" ? t("runOutcome.inferenceAccessDeniedHelp")
+    : cause === "admission_timeout" ? t("runOutcome.admissionTimeoutHelp")
     : cause === "holds" ? t("runOutcome.holdsHelp")
     : cause === "budget" ? t("runOutcome.budgetHelp")
+    : cause === "gateway_budget" ? t("runOutcome.gatewayBudgetHelp")
+    : cause === "connection" ? t("runOutcome.connectionHelp")
     : contextDetails?.unverified_actions ? null
     : notice === "rate-limit" ? t("workspace.turnFailureRateLimitGuidance")
     : notice === "overload" ? t("workspace.turnFailureOverloadGuidance")
+    : notice === "unavailable" ? t("workspace.turnFailureUnavailableGuidance")
+    : notice === "quota-exceeded" ? t("workspace.turnFailureQuotaExceededGuidance")
     : notice === "non-text-input" ? `${localizedTurnError(turn.error)} ${t("workspace.turnFailureNonTextInputGuidance")}`
     : t("workspace.turnFailureGuidance")
   const duration = elapsed === null || !Number.isFinite(elapsed) || elapsed < 0 ? null
@@ -104,6 +116,13 @@ export function TurnFailure({ sessionId, turn, canInspect, onDenied, noSavedAnsw
           {guidance}
           {contextDetails && contextDetails.unverified_actions > 0 && ` ${t("runOutcome.unverified", { number: formatNumber(contextDetails.unverified_actions) })}`}
         </p>
+        {contextDetails && (contextDetails.completed_steps > 0 || contextDetails.completed_tool_calls > 0) && <p className="turn-failure-guidance">
+          {t("workspace.turnFailureCompletedWork", {
+            steps: formatNumber(contextDetails.completed_steps),
+            tools: formatNumber(contextDetails.completed_tool_calls),
+          })}
+          {contextDetails.last_completed_step && ` ${t("workspace.turnFailureLastCompletedStep", { step: contextDetails.last_completed_step })}`}
+        </p>}
         {canInspect && onActivity && <Button type="button" size="sm" variant="outline" className="failure-activity" onClick={onActivity}>
           {t("chat.activity")}
         </Button>}

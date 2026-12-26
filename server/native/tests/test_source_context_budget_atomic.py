@@ -10,7 +10,7 @@ from app.context_budget import (
     admit_source_page,
     admit_source_request,
 )
-from app.context_contracts import ContextLimits
+from app.context_policy import ContextLimits
 
 
 class SourceContextBudgetAtomicTests(unittest.TestCase):

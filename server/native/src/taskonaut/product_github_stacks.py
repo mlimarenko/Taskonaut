@@ -1,7 +1,5 @@
 """Native GitHub stacks with complete membership and per-PR authorization."""
 
-from __future__ import annotations
-
 from itertools import pairwise
 from typing import TYPE_CHECKING, Literal
 

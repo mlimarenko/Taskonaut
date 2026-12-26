@@ -1,9 +1,50 @@
 .agent-graph-wiring { display: grid; gap: 18px; min-width: 0; }
+.agent-graph-wiring-section > .agent-graph-wiring-meta { margin-block: 6px; }
+.graph-choice-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px;
+  padding: 12px 6px; background: transparent; color: var(--ui-foreground);
+  font: inherit; text-align: start; overflow-wrap: anywhere; cursor: pointer;
+  border: 0; border-radius: var(--ui-radius-row);
+}
+.graph-choice-row + .graph-choice-row { border-top: 1px solid var(--ui-border); }
+.graph-choice-row:hover:not(:disabled) { background: var(--ui-secondary); }
+.graph-choice-row:disabled { cursor: default; }
+.graph-choice-row:focus-visible, .graph-input-row summary:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
+.graph-choice-row > strong { text-transform: capitalize; }
+.graph-choice-row > :is(span, small) { grid-column: 1 / -1; }
+.graph-choice-row > svg, .graph-choice-row > small, .graph-input-row summary span { color: var(--ui-muted); }
+.graph-choice-row > small, .graph-input-row summary span { font-size: var(--ui-text-meta); }
+.graph-input-row { min-width: 0; overflow-wrap: anywhere; }
+.graph-input-row summary { padding-block: 6px; cursor: pointer; }
+.graph-input-row summary span { margin-inline-start: 10px; }
+.graph-input-row .agent-graph-binding-row { padding-block: 8px; }
+.task-preview { display: grid; gap: 16px; overflow-wrap: anywhere; font-size: 14px; }
+.task-preview section { display: grid; gap: 4px; min-width: 0; }
+.task-preview h3, .task-preview p { margin: 0; font-size: inherit; line-height: 1.5; }
+.task-preview h3 { font-weight: 600; }
+.task-preview .task-instructions { white-space: pre-wrap; }
+@media (any-pointer: coarse), (max-width: 660px) {
+  .graph-input-row summary, .agent-graph-wiring-head [data-slot="button"] { min-height: 44px; }
+}
 .agent-graph-wiring-section { display: grid; gap: 2px; min-width: 0; }
-.agent-graph-wiring-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 38px; border-bottom: 1px solid var(--ui-border); }
+.agent-graph-wiring-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 8px; min-height: 36px; border-bottom: 1px solid var(--ui-border); }
 .agent-graph-wiring-head h3 { margin: 0; font-size: 13px; font-weight: 600; line-height: 1.4; }
+.agent-graph-wiring-head-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .agent-graph-wiring-head [data-slot="button"] { color: var(--ui-muted); }
 .agent-graph-wiring-head [data-slot="button"]:hover { color: var(--ui-foreground); }
+.agent-graph-chip {
+  display: inline-flex; align-items: center;
+  padding: 1px 6px; border-radius: var(--ui-radius-detail);
+  background: var(--ui-secondary); color: var(--ui-muted);
+  font-size: 11px; font-weight: 500; line-height: 1.5;
+}
+.agent-graph-chip-required { color: var(--ui-foreground); }
+.agent-graph-default-note {
+  display: inline-flex; align-items: center; justify-self: start;
+  margin: 8px 0 0; padding: 2px 8px; border-radius: var(--ui-radius-detail);
+  background: var(--ui-secondary); color: var(--ui-muted);
+  font-size: 12px; line-height: 1.5;
+}
 
 .agent-graph-wiring-list { margin: 0; padding: 0; list-style: none; }
 .agent-graph-wiring-list > li { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; padding: 10px 0; }
@@ -24,7 +65,7 @@
 .agent-graph-wiring-route { display: grid; grid-template-columns: minmax(0, 0.6fr) auto minmax(0, 1.3fr) auto; align-items: baseline; gap: 8px; width: 100%; min-height: 40px; padding: 7px 4px; border: 0; border-radius: var(--ui-radius-row); background: transparent; color: var(--ui-foreground); font: inherit; text-align: start; cursor: pointer; }
 .agent-graph-wiring-route:hover, .agent-graph-wiring-route[aria-expanded="true"] { background: var(--ui-background); }
 .agent-graph-wiring-route:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 1px; }
-.agent-graph-wiring-route code { min-width: 0; overflow-wrap: anywhere; color: var(--ui-foreground); font-family: var(--ui-font-mono); font-size: 12px; }
+.agent-graph-wiring-route .agent-graph-route-outcome { min-width: 0; overflow-wrap: anywhere; color: var(--ui-foreground); font-size: 13px; font-weight: 600; }
 .agent-graph-wiring-route svg { align-self: center; width: 14px; height: 14px; color: var(--ui-muted); }
 .agent-graph-wiring-arrow { color: var(--ui-muted); }
 .agent-graph-wiring-targets { display: grid; gap: 2px; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
@@ -63,7 +104,7 @@
 @media (max-width: 660px) {
   .agent-graph-wiring-grid { grid-template-columns: minmax(0, 1fr); }
   .agent-graph-wiring-route { grid-template-columns: minmax(0, 1fr) auto; }
-  .agent-graph-wiring-route code, .agent-graph-wiring-targets { grid-column: 1; }
+  .agent-graph-wiring-route .agent-graph-route-outcome, .agent-graph-wiring-targets { grid-column: 1; }
   .agent-graph-wiring-arrow { display: none; }
   .agent-graph-wiring-route svg { grid-column: 2; grid-row: 1 / span 2; }
   .agent-graph-wiring-choice, .agent-graph-wiring-route, .agent-graph-wiring-edit { min-height: 44px; }

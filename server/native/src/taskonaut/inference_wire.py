@@ -1,16 +1,17 @@
-"""One wire contract for text-only Responses requests and finite output ceilings.
+"""One wire contract for Responses requests and finite output ceilings.
 
 Both the finite qualification policy and the standing product budget validate the
 same physical request. Keeping the shared checks here prevents a route from
 gaining an unchecked dialect simply because another admission mode owns it.
 """
 
-from __future__ import annotations
-
+import base64
 import hashlib
 from typing import Any
 
 from .inference_routes import DECISION_OUTPUT_CEILING
+
+INVALID_INLINE_IMAGE = "Invalid inline image."
 
 TEXT_PART_TYPES = frozenset({
     "message", "input_text", "output_text", "text", "function_call",
@@ -57,7 +58,26 @@ def validate_text_input(value: Any) -> None:
             validate_text_input(child)
 
 
-def validate_wire(body: dict[str, Any], *, output_limit: int | None, native_output: int | None = None) -> None:
+def _validate_image(part: dict[str, Any]) -> None:
+    from .images import MAX_UPLOAD_BYTES, MEDIA_TYPES, image_type
+
+    url = part.get("image_url")
+    if (set(part) - {"type", "image_url", "detail"} or part.get("detail", "auto") not in ("auto", "low", "high")
+            or not isinstance(url, str) or not url.startswith("data:image/")):
+        raise NonTextInputError(INVALID_INLINE_IMAGE)
+    header, _, payload = url.partition(",")
+    if header not in {f"data:{mime};base64" for mime in MEDIA_TYPES.values()} or len(payload) > 4 * ((MAX_UPLOAD_BYTES + 2) // 3):
+        raise NonTextInputError(INVALID_INLINE_IMAGE)
+    try:
+        raw = base64.b64decode(payload, validate=True)
+        if len(raw) > MAX_UPLOAD_BYTES or header != f"data:{image_type(raw)};base64":
+            raise ValueError
+    except ValueError:
+        raise NonTextInputError(INVALID_INLINE_IMAGE) from None
+
+
+def validate_wire(body: dict[str, Any], *, output_limit: int | None, native_output: int | None = None,
+                  allow_images: bool = False) -> None:
     """Allow omission only when the provider's full output is covered."""
     output = body.get("max_output_tokens")
     if "max_output_tokens" in body:
@@ -80,7 +100,21 @@ def validate_wire(body: dict[str, Any], *, output_limit: int | None, native_outp
         not isinstance(tool, dict) or tool.get("type") != "function" for tool in tools
     ):
         raise ValueError("Only native function tools are permitted.")
-    validate_text_input(body.get("input"))
+    inputs = body.get("input")
+    if not allow_images or not isinstance(inputs, list):
+        validate_text_input(inputs)
+        return
+    for message in inputs:
+        if not (isinstance(message, dict) and message.get("role") == "user"
+                and message.get("type", "message") == "message" and isinstance(message.get("content"), list)):
+            validate_text_input(message)
+            continue
+        validate_text_input({k: v for k, v in message.items() if k != "content"})
+        for part in message["content"]:
+            if isinstance(part, dict) and part.get("type") == "input_image":
+                _validate_image(part)
+            else:
+                validate_text_input(part)
 
 
 MAX_DECISION_QUESTIONS = 8

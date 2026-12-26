@@ -2,7 +2,7 @@
 import json
 from collections.abc import Mapping
 from contextlib import nullcontext
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, UTC
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 from uuid import uuid4
@@ -41,14 +41,14 @@ def cost_status(row: Mapping[str, object], *, key_hash: str, gateway_scope: str,
 
 
 def stamp(value):
-    parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    parsed = datetime.fromisoformat(str(value))
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).isoformat()
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat()
 
 
 def period(start=None, end=None):
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(UTC).date()
     start, end = start or today.replace(day=1), end or today
     if start > end or (end - start).days > 92:
         raise HTTPException(422, 'Choose a date range of up to 93 days, with start before end.')
@@ -184,7 +184,7 @@ class Spend:
     def begin(self, run, model, *, startup=False, request_id=None, connection=None):
         request_id = request_id or str(uuid4())
         user_id = run['active_user_id'] if run['chat_enabled'] else run['owner_id']
-        retry_at = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
+        retry_at = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
         with (self.store.connect() if connection is None else nullcontext(connection)) as conn:
             if connection is None:
                 conn.begin_write()

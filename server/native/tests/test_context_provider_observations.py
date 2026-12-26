@@ -6,8 +6,8 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import MAX_RESPONSE_BYTES, GitLab
-from app.youtrack_tools import YouTrack
+from app.integrations.gitlab import MAX_RESPONSE_BYTES, GitLab
+from app.integrations.youtrack import YouTrack
 
 INSTANCE = "88888888-8888-4888-8888-888888888888"
 
@@ -29,7 +29,7 @@ class ProviderObservationTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json=[{"id": "a" * 40}], headers={"x-next-page": "2"})
 
         transport = httpx.MockTransport(respond)
-        with patch("app.gitlab.httpx.AsyncClient", side_effect=lambda **kw: original(transport=transport, **kw)):
+        with patch("app.integrations.gitlab.httpx.AsyncClient", side_effect=lambda **kw: original(transport=transport, **kw)):
             result = await adapter_call(adapter, "gitlab_repository_commits", {"project_id": "12", "ref": "a" * 40})
         self.assertEqual(calls[0].url.path, "/api/v4/projects/12/repository/commits")
         self.assertEqual(calls[0].url.params["ref_name"], "a" * 40)
@@ -41,7 +41,7 @@ class ProviderObservationTests(unittest.IsolatedAsyncioTestCase):
         adapter = GitLab(SimpleNamespace(credentials=AsyncMock(return_value=credentials)))
         original = httpx.AsyncClient
         transport = httpx.MockTransport(lambda request: httpx.Response(200, content=b"x" * (MAX_RESPONSE_BYTES + 1)))
-        with (patch("app.gitlab.httpx.AsyncClient", side_effect=lambda **kw: original(transport=transport, **kw)),
+        with (patch("app.integrations.gitlab.httpx.AsyncClient", side_effect=lambda **kw: original(transport=transport, **kw)),
               self.assertRaises(ConnectorError)):
             await adapter_call(adapter, "gitlab_projects", {})
 
@@ -54,7 +54,7 @@ class ProviderObservationTests(unittest.IsolatedAsyncioTestCase):
                 self.addAsyncCleanup(adapter.close)
                 headers = {} if header is None else {"x-next-page": header}
                 transport = httpx.MockTransport(lambda request, headers=headers: httpx.Response(200, json=[], headers=headers))
-                with patch("app.gitlab.httpx.AsyncClient", side_effect=lambda transport=transport, **kw: original(transport=transport, **kw)):
+                with patch("app.integrations.gitlab.httpx.AsyncClient", side_effect=lambda transport=transport, **kw: original(transport=transport, **kw)):
                     result = await adapter_call(adapter, "gitlab_projects", {})
                 self.assertIs(result["coverage"]["has_more"], has_more)
                 self.assertEqual(result["coverage"]["complete"], complete)
@@ -83,7 +83,7 @@ class ProviderObservationTests(unittest.IsolatedAsyncioTestCase):
                         "updated": updated})
 
                 transport = httpx.MockTransport(respond)
-                with patch("app.youtrack_tools.httpx.AsyncClient", side_effect=lambda transport=transport, **kw: original(transport=transport, **kw)):
+                with patch("app.integrations.youtrack.httpx.AsyncClient", side_effect=lambda transport=transport, **kw: original(transport=transport, **kw)):
                     result = await adapter_call(adapter, "youtrack_issue_read", {"issue_id": "ABC-2"})
                 self.assertEqual(result["complete"], complete)
                 self.assertEqual(result["source_changed"], not complete)

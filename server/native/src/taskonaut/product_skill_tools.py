@@ -1,7 +1,5 @@
 """Agent management of the canonical skill library, with atomic write receipts."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from typing import Any, Literal

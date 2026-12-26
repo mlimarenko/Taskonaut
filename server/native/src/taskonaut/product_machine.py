@@ -8,8 +8,6 @@ minimum of the delegation, requested and root deadlines; a later token never
 rebinds or extends the original admitted authority.
 """
 
-from __future__ import annotations
-
 import json
 import re
 import secrets

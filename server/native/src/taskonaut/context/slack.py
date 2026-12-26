@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import json
 import logging
 from collections.abc import Mapping
@@ -34,70 +32,93 @@ class SlackThreadReader(Protocol):
     async def __call__(self, scope: RunScope) -> tuple[str, bool]: ...
 
 
+async def _slack_thread_records(slack: ProductSlack, scope: RunScope):
+    database = slack.runtime.database
+    async with database.sessions() as db:
+        thread = await db.scalar(select(SlackThreadRecord).where(
+            SlackThreadRecord.session_id == scope.session_id,
+        ))
+        source = await db.get(SlackTurnSource, scope.turn_id)
+        if source is None:
+            # Historical continuation can admit its first turn before the
+            # adapter's second receipt transaction. Generic provenance is
+            # already committed atomically with that turn's message.
+            saved = await db.get(MessageSource, f"user:{scope.turn_id}")
+            if saved is not None and saved.kind == "slack":
+                origin = json.loads(database.security.unseal(saved.data))
+                keys = ("instance_id", "team_id", "channel_id", "thread_ts", "message_ts", "user_id")
+                if all(isinstance(origin.get(key), str) and origin[key] for key in keys):
+                    source = SlackTurnSource(turn_id=scope.turn_id, **{key: origin[key] for key in keys})
+        turn = await db.get(Turn, scope.turn_id)
+        binding = await db.get(ProductSlackBinding, scope.session_id)
+    return thread, source, turn, binding
+
+
+def _valid_slack_thread_records(scope: RunScope, thread, source, turn, binding) -> bool:
+    return not (
+        thread is None or source is None or turn is None or binding is None
+        or turn.session_id != scope.session_id or turn.actor_id != scope.actor_id
+        or (
+            source.instance_id, source.team_id, source.channel_id, source.thread_ts
+        ) != (thread.instance_id, thread.team_id, thread.channel_id, thread.thread_ts)
+        or (binding.instance_id, binding.team_id, binding.channel_id, binding.thread_ts)
+        != (source.instance_id, source.team_id, source.channel_id, source.thread_ts)
+        or source.channel_id.startswith("D")
+    )
+
+
+async def _slack_thread_installation(slack: ProductSlack, source: SlackTurnSource, binding: ProductSlackBinding):
+    installed = await source_database(slack.installation, source.instance_id)
+    if installed["team_id"] != source.team_id or installed["authority"] != binding.connection_authority:
+        return None
+    return installed
+
+
+async def _slack_thread_context(
+    slack: ProductSlack, scope: RunScope, source: SlackTurnSource,
+    binding: ProductSlackBinding, installed: Mapping[str, Any],
+) -> tuple[str, bool]:
+    host = SlackHost(
+        bot_user_id=installed["user_id"],
+        workspace_id=source.team_id,
+        exclude_prefixes=ASIDE_PREFIXES,
+    )
+    origin = {
+        "team_id": source.team_id,
+        "channel_id": source.channel_id,
+        "thread_ts": source.thread_ts,
+        "message_ts": source.message_ts,
+    }
+    grants = [
+        grant for grant in scope.grants if grant.kind == "slack"
+        and grant.policy.get("product", {}).get("access") == "organization"
+        and not grant.policy["product"].get("personal_owner")
+    ]
+    if len(grants) > 1:
+        raise HTTPException(403, "Slack thread context requires one selected organization account.")
+    grant = grants[0] if grants else None
+    await _authorize(slack, scope, binding, installed, grant)
+
+    async def token():
+        if grant is None:
+            return await slack.bot_token(installed)
+        await _authorize(slack, scope, binding, installed, grant)
+        return (await slack.connections.credentials(scope, grant))["access_token"]
+
+    context = await _read(slack, token, host, origin, source.message_ts)
+    await _authorize(slack, scope, binding, installed, grant)
+    return _render(context), context["status"] in {"complete", "partial"}
+
+
 def make_slack_thread_reader(slack: ProductSlack) -> SlackThreadReader:
     async def read(scope: RunScope) -> tuple[str, bool]:
-        database = slack.runtime.database
-        async with database.sessions() as db:
-            thread = await db.scalar(select(SlackThreadRecord).where(
-                SlackThreadRecord.session_id == scope.session_id,
-            ))
-            source = await db.get(SlackTurnSource, scope.turn_id)
-            if source is None:
-                # Historical continuation can admit its first turn before the
-                # adapter's second receipt transaction. Generic provenance is
-                # already committed atomically with that turn's message.
-                saved = await db.get(MessageSource, f"user:{scope.turn_id}")
-                if saved is not None and saved.kind == "slack":
-                    origin = json.loads(database.security.unseal(saved.data))
-                    keys = ("instance_id", "team_id", "channel_id", "thread_ts", "message_ts", "user_id")
-                    if all(isinstance(origin.get(key), str) and origin[key] for key in keys):
-                        source = SlackTurnSource(turn_id=scope.turn_id, **{key: origin[key] for key in keys})
-            turn = await db.get(Turn, scope.turn_id)
-            binding = await db.get(ProductSlackBinding, scope.session_id)
-        if (
-            thread is None or source is None or turn is None or binding is None
-            or turn.session_id != scope.session_id or turn.actor_id != scope.actor_id
-            or (
-                source.instance_id, source.team_id, source.channel_id, source.thread_ts
-            ) != (thread.instance_id, thread.team_id, thread.channel_id, thread.thread_ts)
-            or (binding.instance_id, binding.team_id, binding.channel_id, binding.thread_ts)
-            != (source.instance_id, source.team_id, source.channel_id, source.thread_ts)
-            or source.channel_id.startswith("D")
-        ):
+        thread, source, turn, binding = await _slack_thread_records(slack, scope)
+        if not _valid_slack_thread_records(scope, thread, source, turn, binding):
             return "", False
-        installed = await source_database(slack.installation, source.instance_id)
-        if installed["team_id"] != source.team_id or installed["authority"] != binding.connection_authority:
+        installed = await _slack_thread_installation(slack, source, binding)
+        if installed is None:
             return "", False
-        host = SlackHost(
-            bot_user_id=installed["user_id"],
-            workspace_id=source.team_id,
-            exclude_prefixes=ASIDE_PREFIXES,
-        )
-        origin = {
-            "team_id": source.team_id,
-            "channel_id": source.channel_id,
-            "thread_ts": source.thread_ts,
-            "message_ts": source.message_ts,
-        }
-        grants = [
-            grant for grant in scope.grants if grant.kind == "slack"
-            and grant.policy.get("product", {}).get("access") == "organization"
-            and not grant.policy["product"].get("personal_owner")
-        ]
-        if len(grants) > 1:
-            raise HTTPException(403, "Slack thread context requires one selected organization account.")
-        grant = grants[0] if grants else None
-        await _authorize(slack, scope, binding, installed, grant)
-
-        async def token():
-            if grant is None:
-                return await slack.bot_token(installed)
-            await _authorize(slack, scope, binding, installed, grant)
-            return (await slack.connections.credentials(scope, grant))["access_token"]
-
-        context = await _read(slack, token, host, origin, source.message_ts)
-        await _authorize(slack, scope, binding, installed, grant)
-        return _render(context), context["status"] in {"complete", "partial"}
+        return await _slack_thread_context(slack, scope, source, binding, installed)
 
     return read
 

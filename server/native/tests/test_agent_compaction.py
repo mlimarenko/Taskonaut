@@ -2,6 +2,8 @@ import unittest
 from types import SimpleNamespace
 
 from pydantic_ai import RunContext
+from pydantic_ai._compaction_requests import CompactionRequests
+from pydantic_ai.capabilities import CompactionModelRequest, CompactionRequest
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.test import TestModel
@@ -19,19 +21,30 @@ class AgentCompactionTests(unittest.IsolatedAsyncioTestCase):
             for _ in range(12)
             for item in (ModelRequest.user_text_prompt("question " * 80), ModelResponse(parts=[TextPart("answer " * 80)]))
         ]
-        ctx = RunContext(deps=SimpleNamespace(model=alias, graph=graph), model=model, usage=RunUsage(), messages=messages)
+        requests = CompactionRequests()
+        ctx = RunContext(deps=SimpleNamespace(model=alias, graph=graph), model=model, usage=RunUsage(),
+                         messages=messages, _compaction_requests=requests)
         request = ModelRequestContext(
             model=model, messages=messages, model_settings={"temperature": 0.3},
             model_request_parameters=ModelRequestParameters(),
         )
         compaction = GraphCompaction(
-            max_fraction=0.75, keep_messages=2, request_settings=lambda ctx: {},
+            keep_messages=2, request_settings=lambda ctx: {},
             window_for_alias=window_for_alias,
         )
         # A graph selection is required by the durable summary operation.
         if graph is not None:
             graph.selection = SimpleNamespace(effort=None)
-        result = await compaction.before_model_request(ctx, request)
+        await compaction.prepare_model_request(ctx, request)
+        if requests.requested is None:
+            return request
+        self.assertEqual(requests.requested.reason, "threshold")
+        result = await compaction.compact_history(ctx, CompactionRequest(
+            reason="threshold", messages=messages, conversation_request=CompactionModelRequest(
+                model=model, settings=request.model_settings, parameters=request.model_request_parameters,
+            ),
+        ))
+        self.assertIsNotNone(result)
         return result
 
     async def test_selected_alias_controls_builtin_summary_for_root_child_and_ordinary_runs(self):

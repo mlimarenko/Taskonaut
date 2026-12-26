@@ -1,7 +1,5 @@
 """User authentication and encrypted application records; no agent-owned authority."""
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import json

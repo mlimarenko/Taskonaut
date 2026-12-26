@@ -1,7 +1,5 @@
 """Root-agent goal tools; completion takes effect only after answer settlement."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from typing import Annotated, Any, Literal

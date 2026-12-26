@@ -83,7 +83,12 @@ marks the request to close, not EOF.
 not gateway compute time. `chunk_processing_ns` covers local checks, usage
 capture and authorization when a graph output hold is active.
 `downstream_pause_ns` measures suspension after yielding bytes, not just
-network time. All three intervals are inside the inference activity. No
+network time. `authorization_ns` is part of `chunk_processing_ns`, not an
+additional interval. `authorization_checks` counts live scope checks, not tokens.
+`interruption` distinguishes a transport failure during the upstream read
+from cancellation, consumer closure or a refused permission check. Cancellation
+alone does not identify the peer that closed a connection. A missing cause is
+unknown. All three intervals are inside the inference activity. No
 response bytes or headers are recorded.
 
 Use authorized read-only queries for database evidence. Select only required

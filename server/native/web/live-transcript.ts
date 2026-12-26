@@ -1,6 +1,11 @@
 /** Presentation of the SDK's root-only stream. Saved messages remain authoritative. */
 import type { LiveEvent as LiveEventFrame, SessionActivity, TextEvent, TurnEvidence } from "./generated/api"
 
+export function atTranscriptEnd(view: Pick<HTMLElement, "scrollHeight" | "clientHeight" | "scrollTop">) {
+  // scrollTop can be fractional while the two heights are rounded.
+  return view.scrollHeight - view.clientHeight - view.scrollTop <= 1
+}
+
 /** One server frame; activity rows also record when the browser received them. */
 export type LiveEvent = LiveEventFrame & { created_at?: string }
 /** Tool and capability frames, which the activity panel keeps. */

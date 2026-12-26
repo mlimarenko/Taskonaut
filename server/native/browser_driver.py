@@ -1,5 +1,4 @@
 """Guest-local supervisor. Playwright runs only in its disposable worker."""
-from __future__ import annotations
 
 import json
 import math

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from app.connector_errors import ConnectorError
 from app.context_budget import SourceContextBudget, SourceContextBudgetExceeded
-from app.context_contracts import ContextLimits
+from app.context_policy import ContextLimits
 from app.github import CIChecks, GitHub, ReadPullRequest, github_source_budgets
 from app.github_coding import File, Ref
 

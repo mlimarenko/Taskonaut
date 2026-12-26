@@ -5,8 +5,6 @@ Text, Markdown, HTML, XML and SVG are returned as JSON strings, never documents.
 The original /api/files/{id} attachment route remains unchanged.
 """
 
-from __future__ import annotations
-
 import asyncio
 import codecs
 import re

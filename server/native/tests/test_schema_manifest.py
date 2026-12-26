@@ -16,6 +16,17 @@ from app import schema_migrations as migration
 from app.schema_initializers import TABLES
 
 
+def manifest_node(node: ast.AST) -> str:
+    """Revision 2 includes Load contexts but omits empty lists and default import flags."""
+    for child in list(ast.walk(node)):
+        for name, value in list(ast.iter_fields(child)):
+            if (name == "is_lazy" and value == 0) or (
+                value == [] and getattr(child._field_types[name], "__origin__", None) is list
+            ):
+                delattr(child, name)
+    return ast.dump(node, show_empty=True)
+
+
 class SchemaManifestTests(unittest.TestCase):
     def test_schema_initializers_have_a_versioned_manifest(self):
         root = Path(__file__).resolve().parents[2]
@@ -27,13 +38,12 @@ class SchemaManifestTests(unittest.TestCase):
                         and node.name.startswith('initialize_')):
                     component = node.name.removeprefix('initialize_')
                     node.name = 'initialize_schema'
-                    sources[f'{component}.py:initialize_schema'] = ast.dump(node, include_attributes=False)
+                    sources[f'{component}.py:initialize_schema'] = manifest_node(node)
                     continue
                 if isinstance(node, ast.FunctionDef) and node.name in {
                         'initialize_schema', '_initialize_schema', 'initialize_defaults'}:
-                    sources[f'{path.name}:{node.name}'] = ast.dump(node, include_attributes=False)
-        sources['database_schema'] = ast.dump(
-            ast.parse((root / 'app/database_schema.py').read_text()), include_attributes=False)
+                    sources[f'{path.name}:{node.name}'] = manifest_node(node)
+        sources['database_schema'] = manifest_node(ast.parse((root / 'app/database_schema.py').read_text()))
         sources['components'] = list(migration.COMPONENTS)
         sources['trace_tables'] = sorted(TABLES)
         self.assertEqual(

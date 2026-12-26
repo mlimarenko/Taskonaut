@@ -1,7 +1,5 @@
 """One graph-bound prepared-runner command and its durable effect receipt."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import posixpath
@@ -14,7 +12,7 @@ from pydantic_ai.workspaces import WorkspaceRef
 from sqlalchemy import select, update
 
 from .agent_graph_contracts import WorkspaceNode
-from .contracts import NativeToolInvocation, RunScope
+from .contracts import TOOL_PAYLOAD, WORKSPACE_REF, NativeToolInvocation, RunScope
 from .effects import EffectReceipts
 from .models import Effect, Event, Session, now
 from .runner_capacity import RunnerCapacity
@@ -26,6 +24,8 @@ from .runner_workspace import RunnerBackend
 # tools resolve relative paths from it. Keeping the value here avoids a runner
 # round trip before authorization.
 RUNNER_WORKING_DIR = "/workspace"
+_WORKSPACE_CALL = TypeAdapter(WorkspaceCall)
+_WORKSPACE_RESULT = TypeAdapter(WorkspaceCallResult)
 
 
 @dataclass(frozen=True)
@@ -71,7 +71,7 @@ class WorkspaceOperations:
             if invocation.definition_digest != digest:
                 raise ValueError("The registered tool definition changed.")
             args = registered.function_schema.validator.validate_python(json.loads(invocation.arguments_json))
-            args = TypeAdapter(Any).dump_python(args, mode="json")
+            args = TOOL_PAYLOAD.dump_python(args, mode="json")
             if not isinstance(args, dict):
                 raise TypeError("The registered tool arguments are not an object.")
             return invocation, toolset, args
@@ -111,7 +111,7 @@ class WorkspaceOperations:
         await self.database.graphs.authorize_authority(db, scope, operation=invocation.operation,
                                                        tool_definition=definition)
         session = await db.get(Session, scope.session_id, populate_existing=True)
-        retained = TypeAdapter(WorkspaceRef).validate_json(session.workspace) if session and session.workspace else None
+        retained = WORKSPACE_REF.validate_json(session.workspace) if session and session.workspace else None
         if session is None or session.workspace_scope != scope.workspace_key or retained != ref:
             raise PermissionError("The workflow file workspace binding changed.")
         identity = invocation.reservation_identity
@@ -133,12 +133,12 @@ class WorkspaceOperations:
     async def _file_write_content(
         self, invocation: NativeToolInvocation, args: dict[str, Any], observations: dict[str, Any],
     ) -> bytes:
-        from pydantic_ai_harness.filesystem._toolset import (
-            _apply_replacements,
-            _bytes_hash,
-            _check_expected_hash,
-            _is_binary,
-            _replacements,
+        from pydantic_ai_harness.file_system._content import (
+            apply_replacements,
+            bytes_hash,
+            check_expected_hash,
+            is_binary,
+            normalize_replacements,
         )
 
         if observations.get("target_is_dir"):
@@ -148,19 +148,19 @@ class WorkspaceOperations:
             saved = observations.get("source")
             if saved is None:
                 raise PermissionError("The workflow file source has not been observed.")
-            source = TypeAdapter(WorkspaceCallResult).validate_json(json.dumps(saved)).data
+            source = _WORKSPACE_RESULT.validate_json(json.dumps(saved)).data
             if args.get("expected_hash") is not None:
-                _check_expected_hash(args["path"], _bytes_hash(source), args["expected_hash"])
+                check_expected_hash(args["path"], bytes_hash(source), args["expected_hash"])
         if invocation.operation == "write_file":
             # write_file overwrites by contract; the SDK may skip its own stat of a
             # new target, so only a refused parent is disqualifying here.
             if observations.get("parent_is_dir") is False:
                 raise PermissionError("The workflow file parent is not a directory.")
             return args["content"].encode("utf-8")
-        if source is None or _is_binary(source):
+        if source is None or is_binary(source):
             raise PermissionError("The workflow edit requires an observed text file.")
-        edits = _replacements(args.get("old_text"), args.get("new_text"), args.get("replacements"))
-        return _apply_replacements(source.decode("utf-8"), edits, args["path"]).encode("utf-8")
+        edits = normalize_replacements(args.get("old_text"), args.get("new_text"), args.get("replacements"))
+        return apply_replacements(source.decode("utf-8"), edits, args["path"]).encode("utf-8")
 
     async def authorize_workflow_file_call(
         self, scope: RunScope, invocation: NativeToolInvocation, ref: WorkspaceRef, call: WorkspaceCall, *, activity_key: str,
@@ -169,8 +169,7 @@ class WorkspaceOperations:
         invocation, _, args = self._workflow_file_arguments(invocation)
         if not isinstance(activity_key, str) or not 1 <= len(activity_key) <= 4096:
             raise PermissionError("The workspace activity identity is invalid.")
-        adapter = TypeAdapter(WorkspaceCall)
-        call = adapter.validate_json(adapter.dump_json(call))
+        call = _WORKSPACE_CALL.validate_json(_WORKSPACE_CALL.dump_json(call))
         if (call.method not in {"ensure", "realpath", "stat", "read_bytes", "write_bytes"}
                 or call.command != "" or call.shell or call.env is not None or call.timeout is not None
                 or (call.method != "write_bytes" and call.data != b"")
@@ -178,12 +177,13 @@ class WorkspaceOperations:
             raise PermissionError("The workspace request is not a file-tool suboperation.")
         identity = "graph-file:" + hashlib.sha256(invocation.reservation_identity.encode()).hexdigest()
         key = hashlib.sha256(activity_key.encode()).hexdigest()
-        fingerprint = hashlib.sha256(adapter.dump_json(call)).hexdigest()
+        encoded_call = _WORKSPACE_CALL.dump_json(call)
+        fingerprint = hashlib.sha256(encoded_call).hexdigest()
         binding = {"session": scope.session_id, "turn": scope.turn_id, "actor": scope.actor_id,
                    "authority": invocation.authority_id, "input": invocation.input_id,
                    "invocation": invocation.reservation_identity, "fingerprint": invocation.fingerprint,
                    "definition": invocation.definition_digest, "output_hold": invocation.output_hold,
-                   "ref": TypeAdapter(WorkspaceRef).dump_python(ref, mode="json")}
+                   "ref": WORKSPACE_REF.dump_python(ref, mode="json")}
         # Authority, reservations and any retained evidence are read first; the
         # target spelling is derived locally, so no workspace I/O precedes them.
         state: dict[str, Any] | None = None
@@ -204,7 +204,7 @@ class WorkspaceOperations:
                     if previous.get("request") != fingerprint or previous.get("phase") != "completed":
                         raise PermissionError("The workspace activity changed or has an uncertain outcome.")
                     saved = state["observations"]["source"] if previous.get("source_result") else previous["result"]
-                    result = TypeAdapter(WorkspaceCallResult).validate_json(json.dumps(saved))
+                    result = _WORKSPACE_RESULT.validate_json(json.dumps(saved))
                     target = WorkflowFileTarget(ref=ref, cwd=state["cwd"], path=state["path"], parent=state["parent"])
                     return WorkspaceFilePermit(identity, key, binding, fingerprint, call, target, result)
                 if state.get("mutation") is not None or len(state["operations"]) >= 64:
@@ -232,7 +232,7 @@ class WorkspaceOperations:
                                      data=await self._file_write_content(invocation, args, observations))
         else:
             raise PermissionError("The workspace request is not a suboperation of the retained file tool.")
-        if adapter.dump_json(call) != adapter.dump_json(expected):
+        if encoded_call != _WORKSPACE_CALL.dump_json(expected):
             raise PermissionError("The workspace request payload differs from the retained file operation.")
         async with self.database.sessions.begin() as db:
             await self.database.graphs.lock_run(db, invocation.root_id)
@@ -270,12 +270,11 @@ class WorkspaceOperations:
         self, scope: RunScope, permit: WorkspaceFilePermit, result: WorkspaceCallResult,
     ) -> None:
         """Record one confirmed call result under its original claim."""
-        adapter = TypeAdapter(WorkspaceCallResult)
-        encoded = adapter.dump_json(result)
+        encoded = _WORKSPACE_RESULT.dump_json(result)
         if len(encoded) > permit.binding["output_hold"]:
             raise PermissionError("The workspace result exceeds its reserved output allowance.")
-        result = adapter.validate_json(encoded)
-        payload = adapter.dump_python(result, mode="json")
+        result = _WORKSPACE_RESULT.validate_json(encoded)
+        payload = _WORKSPACE_RESULT.dump_python(result, mode="json")
         if scope.graph is None:
             raise PermissionError("The workflow file result has no graph binding.")
         async with self.database.sessions.begin() as db:

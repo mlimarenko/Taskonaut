@@ -6,15 +6,15 @@ import { Card } from "@/components/ui/card"
 import {
   getAgentGraphRun, getAgentGraphSteps, listSessionFiles,
   type ContextRevision, type GraphPublication, type GraphRunStatus, type GraphStep,
-  type GraphUsageAttribution, type GraphWaitProgress, type ModelDescriptor, type SessionFile,
+  type GraphUsageAttribution, type GraphWaitProgress, type ModelDescriptor, type ResultReason, type SessionFile,
   type TurnWorkProgress,
 } from "./generated/api"
 import { ApiError } from "./api"
 import { useResource } from "./settings-state"
 import { closeDetailsOnEscape, closeLayerOnEscape } from "./disclosure"
-import { useI18n, formatDate, formatNumber } from "./i18n"
+import { useI18n, formatDate, formatNumber, type catalogs } from "./i18n"
 import { effortLabel } from "./model-selection"
-import { dollars } from "./analytics-format"
+import { UsdAmount } from "./usd-amount"
 import { nodeKindLabelKeys } from "./agent-graph-fields-model"
 import { automationSourceLabel } from "./automation-helpers.js"
 import { ProductRecordTable } from "./product-list"
@@ -29,9 +29,9 @@ import {
 import {
   currentRunStep, nextRunAction, nodeVisitSelection, outputPages, readableStepLabel, stepAction, type VisitLabel,
 } from "./agent-graph-run-presentation"
-import { graphRunWindow, visitActivity, visitTiming, type VisitActivity } from "./agent-graph-timeline-model"
+import { connectorAttemptCopy, graphRunWindow, visitActivity, visitTiming, type VisitActivity } from "./agent-graph-timeline-model"
 import type { WorkProgress } from "./use-work-progress"
-import { AgentGraphTimeline } from "./agent-graph-timeline"
+import { AgentGraphTimeline, ConnectorAttemptDetails } from "./agent-graph-timeline"
 import { RunPath, visitStateLabels } from "./agent-graph-run-path"
 import { StepInputs } from "./agent-graph-step-settings"
 import { downloadBlob } from "./file-links"
@@ -178,13 +178,65 @@ function SectionSummary({ children, focusKey }: { children: React.ReactNode; foc
 const waitModes = { timer: "graphs.waitTimer", read_predicate: "graphs.waitPredicate", question: "graphs.waitQuestion", approval: "graphs.waitApproval", external_event: "graphs.waitExternalEvent" } as const
 const waitStates = { waiting: "graphs.waitStateWaiting", deferred: "graphs.waitStateDeferred", satisfied: "graphs.waitStateSatisfied", timeout: "graphs.waitStateTimeout", unavailable: "graphs.waitStateUnavailable" } as const
 
-function ResultReasons({ result }: { result: NonNullable<GraphRunStatus["result"]> }) {
+type MessageKey = keyof typeof catalogs.en
+const resultReasonKeys = new Map<string, MessageKey>([
+  ["input_missing", "graphRun.resultReason.input_missing"],
+  ["input_type", "graphRun.resultReason.input_type"],
+  ["output_missing", "graphRun.resultReason.output_missing"],
+  ["output_type", "graphRun.resultReason.output_type"],
+  ["artifact_unavailable", "graphRun.resultReason.artifact_unavailable"],
+  ["artifact_foreign", "graphRun.resultReason.artifact_foreign"],
+  ["artifact_stale", "graphRun.resultReason.artifact_stale"],
+  ["artifact_missing", "graphRun.resultReason.artifact_missing"],
+  ["artifact_mismatch", "graphRun.resultReason.artifact_mismatch"],
+  ["acceptance_corrupt", "graphRun.resultReason.acceptance_corrupt"],
+  ["source_missing", "graphRun.resultReason.source_missing"],
+  ["source_foreign", "graphRun.resultReason.source_foreign"],
+  ["source_stale", "graphRun.resultReason.source_stale"],
+  ["target_missing", "graphRun.resultReason.target_missing"],
+  ["target_foreign", "graphRun.resultReason.target_foreign"],
+  ["target_stale", "graphRun.resultReason.target_stale"],
+  ["target_unaccepted", "graphRun.resultReason.target_unaccepted"],
+  ["acceptance_missing", "graphRun.resultReason.acceptance_missing"],
+  ["acceptance_foreign", "graphRun.resultReason.acceptance_foreign"],
+  ["acceptance_stale", "graphRun.resultReason.acceptance_stale"],
+  ["acceptance_not_accepted", "graphRun.resultReason.acceptance_not_accepted"],
+  ["assertion_not_executed", "graphRun.resultReason.assertion_not_executed"],
+  ["assertion_corrupt", "graphRun.resultReason.assertion_corrupt"],
+  ["assertion_stale", "graphRun.resultReason.assertion_stale"],
+  ["assertion_mismatch", "graphRun.resultReason.assertion_mismatch"],
+  ["browser_refusal", "graphRun.resultReason.browser_refusal"],
+  ["assertion_origin", "graphRun.resultReason.assertion_origin"],
+  ["assertion_target", "graphRun.resultReason.assertion_target"],
+  ["assertion_viewport", "graphRun.resultReason.assertion_viewport"],
+  ["browser_artifact_missing", "graphRun.resultReason.browser_artifact_missing"],
+  ["browser_artifact_mismatch", "graphRun.resultReason.browser_artifact_mismatch"],
+  ["assertion_failed", "graphRun.resultReason.assertion_failed"],
+  ["predicate_missing", "graphRun.resultReason.predicate_missing"],
+  ["predicate_error", "graphRun.resultReason.predicate_error"],
+  ["predicate_false", "graphRun.resultReason.predicate_false"],
+])
+const resultReasonRequirementKeys = new Map<ResultReason["requirement"], MessageKey>([
+  ["input", "graphRun.resultReasonFallback.input"],
+  ["output", "graphRun.resultReasonFallback.output"],
+  ["artifact", "graphRun.resultReasonFallback.artifact"],
+  ["evidence", "graphRun.resultReasonFallback.evidence"],
+  ["predicate", "graphRun.resultReasonFallback.predicate"],
+])
+
+function resultReasonKey(reason: Pick<ResultReason, "code" | "requirement">): MessageKey {
+  return resultReasonKeys.get(reason.code)
+    ?? resultReasonRequirementKeys.get(reason.requirement)
+    ?? "graphRun.resultReasonFallback.other"
+}
+
+export function ResultReasons({ result }: { result: Pick<NonNullable<GraphRunStatus["result"]>, "reasons" | "state"> }) {
   const { t } = useI18n()
   return <section className="agent-graph-result-reasons" aria-label={t("graphs.resultReasons")}>
     <h4>{t("graphs.resultReasons")}</h4>
     {result.reasons.length ? <ul>{result.reasons.map((reason, index) => <li key={`${reason.requirement}:${reason.code}:${index}`}>
        <strong>{t(`graphs.resultRequirement.${reason.requirement}`)}</strong>
-      <p>{reason.message}</p>
+      <p>{t(resultReasonKey(reason))}</p>
     </li>)}</ul> : <p className="muted">{t(result.state === "satisfied" ? "graphs.resultSatisfied" : "workspace.notRecorded")}</p>}
   </section>
 }
@@ -287,17 +339,17 @@ function VisitUsage({ step }: { step: GraphStep }) {
   const attemptCostText = (attempt: GraphStep["attempts"][number]) => {
     if (attempt.cost_status === "pending") return t("graphs.usage.status.pending")
     const value = attemptCost(attempt)
-    return value === null ? t("graphs.usage.notReported") : dollars(Number(value))
+    return value === null ? t("graphs.usage.notReported") : <UsdAmount value={value} />
   }
   return <section aria-label={t("graphs.usage.title")}>
     <dl>
       <dt>{t("graphs.usage.knownSubtotal")}</dt>
-      <dd>{cost.knownUsd === null ? t("graphs.usage.unknown") : dollars(Number(cost.knownUsd))}</dd>
+      <dd>{cost.knownUsd === null ? t("graphs.usage.unknown") : <UsdAmount value={cost.knownUsd} />}</dd>
       <dt>{t("graphs.usage.stateHeader")}</dt><dd>{t(`graphs.usage.state.${cost.state}`)}</dd>
       <dt>{t("graphs.usage.lastUpdate")}</dt>
       <dd>{step.updated_at ? formatDate(step.updated_at, { dateStyle: "medium", timeStyle: "medium" }) : t("graphs.rationale.notRecorded")}</dd>
       <dt>{t("graphs.usage.retried")}</dt><dd>{formatNumber(step.retried_attempts)}</dd>
-      {cost.reservationUsd !== null && <><dt>{t("graphs.usage.reserved")}</dt><dd>{dollars(Number(cost.reservationUsd))}</dd></>}
+      {cost.reservationUsd !== null && <><dt>{t("graphs.usage.reserved")}</dt><dd><UsdAmount value={cost.reservationUsd} /></dd></>}
     </dl>
     {cost.unknown && <p role="status" className="agent-graph-cost-unknown">{t("graphs.usage.unknownNotice")}</p>}
     {cost.incomplete && <p className="muted">{t("graphs.usage.partialNotice", {
@@ -352,7 +404,8 @@ function VisitDetail({ step, turnId, label, pending, files, filesLoading, filesE
   sessionId: string
   onOpenArtifact?: (resource: OutputResource, sessionId: string) => void
 }) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
+  const connectorCopy = connectorAttemptCopy(locale)
   const missingLabels: Record<string, string> = {
     node_output: t("graphs.missing.node_output"),
     inference_usage: t("graphs.missing.inference_usage"),
@@ -394,10 +447,12 @@ function VisitDetail({ step, turnId, label, pending, files, filesLoading, filesE
       {step.reasoning_tokens !== null && <span>{t("graphs.rationale.reasoningTokens")}: {formatNumber(step.reasoning_tokens)}</span>}
       {activity.tools.length > 0 && <span>{t(toolsLimited ? "graphRun.recentCalls" : "graphRun.recordedCalls")}: {formatNumber(activity.tools.length)}</span>}
       {modelStep && !activity.tools.length && toolsLimited === false && <span>{t("graphRun.noLinkedTools")}</span>}
+      {step.connector_attempts?.length ? <span>{connectorCopy.title}: {formatNumber(step.connector_attempts.length)}</span> : null}
       {step.cost.state === "partial" && <span>{t("graphRun.costPartialHint")}</span>}
     </div>
     {action !== "none" && <p className="muted">{t(action === "answer" ? "graphRun.actionAnswer" : "graphRun.actionStop")}</p>}
     {step.wait && <WaitProgress wait={step.wait} historical={!pending && isPendingWait(step.wait)} />}
+    <ConnectorAttemptDetails attempts={step.connector_attempts} />
     {children}
     {(parent || step.outcome || next) && <div className="run-step-route">
       {parent && <Button type="button" size="sm" variant="ghost" onClick={() => onSelect(parent.ordinal)}>
@@ -492,7 +547,7 @@ function VisitDetail({ step, turnId, label, pending, files, filesLoading, filesE
           <dt>{t("graphs.visitNext")}</dt><dd>{step.next_visit === null ? t("graphs.none") : formatNumber(step.next_visit)}</dd>
           <dt>{t("graphs.visitReservations")}</dt><dd>{t("graphs.model")}: {formatNumber(step.model_reservations)} · {t("graphs.toolCalls")}: {formatNumber(step.tool_reservations)}</dd>
           <dt>{t("graphs.visitTokens")}</dt><dd>{tokenText(step.input_tokens)} / {tokenText(step.output_tokens)}</dd>
-          <dt>{t("graphs.visitCost")}</dt><dd>{step.cost_usd !== null && Number.isFinite(Number(step.cost_usd)) ? dollars(Number(step.cost_usd)) : t("graphs.usage.unknown")}</dd>
+          <dt>{t("graphs.visitCost")}</dt><dd>{step.cost_usd !== null && Number.isFinite(Number(step.cost_usd)) ? <UsdAmount value={step.cost_usd} /> : t("graphs.usage.unknown")}</dd>
         </dl>
         {!hasOutput && <p className="muted">{t("graphs.visitDataEmpty")}</p>}
         {step.missing.length > 0 && <section aria-label={t("graphs.visitMissing")}>
@@ -802,9 +857,8 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, activeTurnId, sc
     {run.result && <span>{t("graphRun.resultShort")}: {t(`graphs.resultState.${run.result.state}`)}</span>}
     {runModel && <span>{runModel}</span>}
     {runUsage.knownUsd !== null
-      ? <span title={runUsage.pending || runUsage.unpriced ? t("graphRun.costPartialHint") : undefined}>
-          {dollars(Number(runUsage.knownUsd))}{runUsage.pending || runUsage.unpriced ? "+" : ""}
-        </span>
+      ? <UsdAmount value={runUsage.knownUsd} suffix={runUsage.pending || runUsage.unpriced ? "+" : undefined}
+          hint={runUsage.pending || runUsage.unpriced ? t("graphRun.costPartialHint") : undefined} />
       : runUsage.attempts > 0 && <span>{t("graphRun.attemptsShort", { count: formatNumber(runUsage.attempts) })}</span>}
     {!open && steps.length > 0 && <span>{t("graphRun.viewSteps")}: {formatNumber(steps.length)}</span>}
     {!open && loadFailure && <span className="error">{t("graphRun.panelStale")}</span>}
@@ -947,7 +1001,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, activeTurnId, sc
             <dl className="agent-graph-run-usage">
               <dt>{t("graphs.usage.attempts")}</dt><dd>{formatNumber(runUsage.attempts)}</dd>
               <dt>{t("graphs.usage.knownSubtotal")}</dt>
-              <dd>{runUsage.knownUsd === null ? t("graphs.usage.unknown") : dollars(Number(runUsage.knownUsd))}</dd>
+              <dd>{runUsage.knownUsd === null ? t("graphs.usage.unknown") : <UsdAmount value={runUsage.knownUsd} />}</dd>
               <dt>{t("graphs.usage.unpriced")}</dt><dd>{formatNumber(runUsage.unpriced)}</dd>
               <dt>{t("graphs.usage.visits")}</dt>
               <dd>{t("graphs.usage.visitCounts", {

@@ -1,6 +1,8 @@
-"""Read prepared-runner availability from the worker before graph admission."""
+"""Read prepared-runner availability from the worker before graph admission.
 
-from __future__ import annotations
+The probe calls the private in-cluster worker Service over plain HTTP. The
+request carries a short-lived signed proof and never leaves the cluster network.
+"""
 
 import asyncio
 import hashlib
@@ -9,9 +11,10 @@ from typing import TYPE_CHECKING, Annotated, Any
 import httpx
 from fastapi import APIRouter, HTTPException, Request
 from itsdangerous import BadData, URLSafeTimedSerializer
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_ai.workspaces import WorkspaceRef
 
+from .contracts import WORKSPACE_REF
 from .runner_capacity import RunnerCapacity
 from .runner_contracts import RunnerAdmission, RunnerMode, RunnerScope
 
@@ -19,10 +22,11 @@ if TYPE_CHECKING:
     from .database import Database
     from .product_config import Role
 
+RUNNER_PROBE_UNAUTHORIZED = "The runner availability request is not authorized."
+
 RUNNER_PROBE_PATH = "/_taskonaut/runner-capability"
 MAX_PROOF_BYTES = 8192
 PROBE_AGE_SECONDS = 10
-WORKSPACE = TypeAdapter(WorkspaceRef)
 
 
 class RunnerProbeRequest(BaseModel):
@@ -69,7 +73,7 @@ class RemoteRunnerProbe:
         try:
             request = RunnerProbeRequest(
                 installation=self.installation, session_id=session_id, scope=scope, modes=modes, required=required,
-                workspace=WORKSPACE.validate_python(workspace) if workspace is not None else None,
+                workspace=WORKSPACE_REF.validate_python(workspace) if workspace is not None else None,
                 workspace_scope=workspace_scope,
             )
         except ValidationError:
@@ -85,7 +89,8 @@ class RemoteRunnerProbe:
                 ) as client,
             ):
                 response = await client.post(
-                    f"http://worker:8787{RUNNER_PROBE_PATH}",
+                    # Private Kubernetes Service; signed proof never leaves the cluster.
+                    f"http://worker:8787{RUNNER_PROBE_PATH}",  # NOSONAR: private in-cluster Service
                     headers={"Authorization": f"Bearer {proof}"},
                 )
         except (httpx.RequestError, TimeoutError):
@@ -124,20 +129,20 @@ def runner_probe_routes(database: Database, installation: str, secret: str) -> A
     async def runner_capability(request: Request) -> RunnerProbeResponse:
         scheme, _, proof = request.headers.get("authorization", "").partition(" ")
         if not installation or scheme != "Bearer" or not proof or len(proof) > MAX_PROOF_BYTES:
-            raise HTTPException(403, "The runner availability request is not authorized.")
+            raise HTTPException(403, RUNNER_PROBE_UNAUTHORIZED)
         try:
             probe = RunnerProbeRequest.model_validate(signer.loads(proof, max_age=PROBE_AGE_SECONDS))
         except (BadData, ValidationError):
-            raise HTTPException(403, "The runner availability request is not authorized.") from None
+            raise HTTPException(403, RUNNER_PROBE_UNAUTHORIZED) from None
         if probe.installation != installation or tuple(sorted(set(probe.modes))) != probe.modes:
-            raise HTTPException(403, "The runner availability request is not authorized.")
+            raise HTTPException(403, RUNNER_PROBE_UNAUTHORIZED)
         # The issuing role holds the actor/scope admission transaction. Here
         # only inspect availability; the new turn does not exist in this
         # snapshot and this reply is not authority to reserve or execute.
         async with database.sessions() as db:
             admission = await RunnerCapacity(database).capability(
                 db, probe.session_id, probe.scope, modes=probe.modes, required=probe.required,
-                workspace=WORKSPACE.dump_python(probe.workspace, mode="json") if probe.workspace is not None else None,
+                workspace=WORKSPACE_REF.dump_python(probe.workspace, mode="json") if probe.workspace is not None else None,
                 workspace_scope=probe.workspace_scope,
             )
         return RunnerProbeResponse(proof_sha256=hashlib.sha256(proof.encode()).hexdigest(), admission=admission)

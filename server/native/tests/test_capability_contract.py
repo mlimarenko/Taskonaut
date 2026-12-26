@@ -176,7 +176,7 @@ class DiscoveredToolTests(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
 
         import httpx
-        from app.youtrack_tools import YouTrack
+        from app.integrations.youtrack import YouTrack
 
         credentials = {"base_url": "https://youtrack.example.test", "token": "synthetic-token",
                        "project_ids": ["0-1"]}
@@ -193,7 +193,7 @@ class DiscoveredToolTests(unittest.IsolatedAsyncioTestCase):
 
         original = httpx.AsyncClient
         transport = httpx.MockTransport(respond)
-        with patch("app.youtrack_tools.httpx.AsyncClient", side_effect=lambda **kw: original(transport=transport, **kw)):
+        with patch("app.integrations.youtrack.httpx.AsyncClient", side_effect=lambda **kw: original(transport=transport, **kw)):
             result = await YouTrack(connectors).call("youtrack_article_read", {"article_id": "ABC-A-2"},
                                                      instance_id="88888888-8888-4888-8888-888888888888")
         self.assertEqual(result["article"]["content"], "Source")

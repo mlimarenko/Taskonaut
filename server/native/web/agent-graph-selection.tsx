@@ -57,7 +57,7 @@ export async function loadGraphChoices(signal: AbortSignal): Promise<GraphChoice
  * `draftKey` opts a new-session consumer into keeping its choice in browser
  * storage. Sessions keep their choice on the server and pass nothing.
  */
-export function useAgentGraphSelection(scope: string, sessionId?: string, enabled = true, initial?: GraphConfigurationInput | null, draftKey?: string | null, contextPin?: GraphPinnedRevision | null) {
+export function useAgentGraphSelection(scope: string, sessionId?: string, enabled = true, initial?: GraphConfigurationInput | null, draftKey?: string | null, contextPin?: GraphPinnedRevision | null, offerLatestRevisions = false) {
   const key = `graph-selection:${scope}:${sessionId ?? "new"}`
   const storageKey = sessionId ? null : draftKey ?? null
   const catalogFailure = useRef<{ key: string; reason: unknown } | null>(null)
@@ -97,7 +97,7 @@ export function useAgentGraphSelection(scope: string, sessionId?: string, enable
     ? [catalog.data.selected, initial?.graph].filter((graph): graph is GraphReference => Boolean(graph))
     : []
   const contextPins = [catalog.data?.pinned, contextPin].filter((item): item is GraphPinnedRevision => Boolean(item))
-  const choices = catalog.data ? graphChoices(catalog.data.publications, catalog.data.models, reference, catalog.data.workspaceDefault, retained, contextPins) : []
+  const choices = catalog.data ? graphChoices(catalog.data.publications, catalog.data.models, reference, catalog.data.workspaceDefault, retained, contextPins, offerLatestRevisions) : []
   // Precedence: an explicit draft selection, then the stored choice for its own
   // exact graph, then the graph's entry default. A default is not a stored pin.
   const requested = catalog.data?.instance ? catalog.data.persisted : resolveGraphSelection(reference, chosen, catalog.data?.selected ?? null, catalog.data?.persisted, initial)
@@ -257,7 +257,7 @@ export function AgentGraphSelectionControl({ state, disabled = false, hiddenGrap
     {!compact && state.dialogEntry && entry ? <span className="model-selection-fixed" title={entry.id}>
       {t("graphs.entryNode")}: {entry.label || entry.id}
     </span> : null}
-    {!compact && entry?.kind === "decision" ? <span className="model-selection-fixed">{t("graphFields.decisionAlias")} · {entry.selection?.model}</span> : null}
+    {!compact && entry?.kind === "decision" && entry.selection ? <FixedModelLabel models={catalog.data.models} value={entry.selection} /> : null}
     {!compact && effective ? <FixedModelLabel models={catalog.data.models} value={effective} /> : null}
     {onResetSavedModel && <GraphModelResetButton disabled={disabled} onClick={() => {
       onResetSavedModel()

@@ -18,7 +18,7 @@ from taskonaut.connections import SelectedConnection, admitted_catalog_operation
 from taskonaut.contracts import Grant, RunScope
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.product_connector_execution import CanonicalConnectorExecution
-from taskonaut.remediation_admission import (
+from taskonaut.integrations.remediation_admission import (
     requires_host_only,
     validate_remediation_admission,
     validate_saved_remediation_source,

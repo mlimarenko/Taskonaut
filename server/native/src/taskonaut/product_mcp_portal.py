@@ -1,7 +1,6 @@
 """Opted-in MCP clients use the same typed actions as the process editor and chat."""
 
-from __future__ import annotations
-
+import copy
 import json
 import logging
 from dataclasses import dataclass
@@ -14,8 +13,9 @@ from mcp import types
 from pydantic import BaseModel, ConfigDict, TypeAdapter, create_model
 
 from . import product_mcp_tokens
+from .agent_graph_api import GraphBundleImportRoute, GraphImportRoute, validate_graph_import
 from .contracts import NewSession
-from .agent_graph_api import GraphImportRoute, validate_graph_import
+from .mcp_write_helpers import format_mcp_audit_fields
 from .product_mcp_library import PRODUCT_ACTIONS
 from .product_routes import Reader
 from .settings_api import SettingsRoute
@@ -62,8 +62,8 @@ _CHAT = {
     "getSessionAgentGraph": ("get_session_process", "Read the chat's selected or pinned process and inputs."),
     "createSession": ("create_session", "Create an empty chat. Set body.visibility explicitly. Reuse its id for retries."),
     "createSessionMessage": (
-        "run_process", "Send a task to a chat. Set body.prompt and a unique body.request_key, plus "
-        "body.graph={id,revision} for a new process. Reuse the same chat, key and body on retry. Returns the turn id.",
+        "run_process", ("Send a task to a chat. Set body.prompt and a unique body.request_key, plus "
+        "body.graph={id,revision} for a new process. Reuse the same chat, key and body on retry. Returns the turn id."),
     ),
     "listSessionMessages": ("list_messages", "Read chat messages and results after a message id."),
     "getProductRun": ("get_run", "Read run status using a turn id as run_id."),
@@ -82,6 +82,30 @@ _CHAT = {
     ),
     "cancelQueuedTurn": ("cancel_queued_task", "Cancel your task before admission."),
     "stopSession": ("stop_session", "Request a stop of the active turn in a chat."),
+    "answerSessionQuestions": (
+        "answer_questions",
+        "Answer ordinary pending clarification questions without permitting approvals or browser logins.",
+    ),
+    "startSessionRun": (
+        "start_session_run",
+        "Create a conversation and submit its initial task in one step.",
+    ),
+    "forkAgentGraphRun": (
+        "replay_from_node",
+        "Fork an agent graph run from a verified prefix and replay from the target node.",
+    ),
+    "getRepoKnowledge": (
+        "get_repo_knowledge",
+        "Read cached repository knowledge for a currently authorized repository.",
+    ),
+    "upsertRepoKnowledge": (
+        "upsert_repo_knowledge",
+        "Save cached repository knowledge for a currently authorized repository.",
+    ),
+    "getOperatorInbox": (
+        "get_operator_inbox",
+        "Read pending questions, approvals, effects, recent reviews, and automation alerts.",
+    ),
 }
 _EDITOR = {
     "getSettingsPerformanceProcesses": ("get_process_performance", "Compare process performance for a time range."),
@@ -94,27 +118,40 @@ _EDITOR = {
     "previewAgentGraphPlan": ("preview_process", "Preview the execution plan for a definition and chosen outcomes."),
     "createAgentGraph": ("create_process", "Create a draft with body.definition and body.expected_version=0."),
     "saveAgentGraphDraft": (
-        "save_process", "Save the full body.definition using body.expected_version from get_process_draft. "
-        "On a conflict, read the draft again before editing.",
+        "save_process", ("Save the full body.definition using body.expected_version from get_process_draft. "
+        "On a conflict, read the draft again before editing."),
     ),
     "publishAgentGraph": ("publish_process", "Publish the expected draft version as an immutable process revision."),
-    "listAgentGraphRevisions": ("list_process_revisions", "List saved revisions newest first. Page with before. "
-                                "Use get_process_revision for each definition to explain nodes, branches and changes."),
+    "rollbackAgentGraphRevision": (
+        "rollback_process_revision",
+        "Restore a process draft from a historical revision and optionally publish a new revision.",
+    ),
+    "listAgentGraphRevisions": (
+        "list_process_revisions", ("List saved revisions newest first. Page with before. "
+        "Use get_process_revision for each definition to explain nodes, branches and changes."),
+    ),
     "importAgentGraph": ("import_process", "Import a portable process document."),
     "exportAgentGraph": ("export_process", "Export a saved process revision."),
+    "exportAgentGraphBundle": ("export_process_bundle", "Export selected processes and dependencies as a bundle."),
+    "previewAgentGraphImport": ("preview_process_import", "Preview importing a process or bundle without saving."),
+    "importAgentGraphBundle": ("import_process_bundle", "Import a process or bundle. Preview first and send expected_versions."),
     "unpublishAgentGraph": ("unpublish_process", "Unpublish the expected draft version."),
     "retireAgentGraph": ("archive_process", "Archive an eligible process."),
     "setAgentGraphCatalogPresence": ("set_process_catalog_presence", "Change catalog visibility for the current revision."),
     "setDefaultAgentGraph": ("set_default_process", "Select the workspace default process."),
+    "runProcessEval": (
+        "run_process_eval",
+        "Evaluate a historical agent graph run against deterministic assertions.",
+    ),
 }
 
 
 _SessionInput = create_model(
-    "McpNewSession", __base__=NewSession, visibility=(NewSession.model_fields["visibility"].annotation, ...),
+    "McpNewSession", __base__=NewSession, visibility=(NewSession.model_fields["visibility"].rebuild_annotation(), ...),
 )
 _SwarmInput = create_model(
     "McpNewSwarm", __base__=NewSwarm,
-    visibility=(NewSwarm.model_fields["visibility"].annotation, ...),
+    visibility=(NewSwarm.model_fields["visibility"].rebuild_annotation(), ...),
     workers=(NewSwarm.model_fields["workers"].rebuild_annotation(), ...),
     budget_seconds=(NewSwarm.model_fields["budget_seconds"].rebuild_annotation(), ...),
 )
@@ -141,6 +178,10 @@ class _Action:
     output: TypeAdapter
     tool: types.Tool
 
+    @cached_property
+    def input_schema(self) -> dict[str, Any]:
+        return self.arguments.model_json_schema()
+
     @classmethod
     def bind(cls, route, actor, name: str, description: str) -> _Action:
         dep = route.dependant
@@ -161,6 +202,9 @@ class _Action:
         if (
             type(route.original_route) is not APIRoute and not (
                 type(route.original_route) is GraphImportRoute and route.operation_id == "importAgentGraph"
+                or type(route.original_route) is GraphBundleImportRoute and route.operation_id in {
+                    "previewAgentGraphImport", "importAgentGraphBundle",
+                }
                 or settings and isinstance(route.original_route, SettingsRoute)
             )
             or [(d.name, d.call) for d in guard.dependencies] != ([] if product else [("user", actor)])
@@ -173,11 +217,11 @@ class _Action:
             or route.response_model_include or route.response_model_exclude
         ):
             raise RuntimeError(f"Unsupported portal action contract: {name}")
-        arguments = create_model(
-            route.operation_id + "Arguments", __config__=ConfigDict(extra="forbid"),
-            **{f.name: (_INPUTS.get(f.field_info.annotation, f.field_info.annotation), f.field_info)
-               for f in [*dep.path_params, *dep.query_params, *dep.body_params]},
-        )
+        fields: dict[str, Any] = {
+            f.name: (_INPUTS.get(f.field_info.annotation, f.field_info.annotation), f.field_info)
+            for f in [*dep.path_params, *dep.query_params, *dep.body_params]
+        }
+        arguments = create_model(route.operation_id + "Arguments", __config__=ConfigDict(extra="forbid"), **fields)
         schema = arguments.model_json_schema()
         # Do not put the entire graph type system in the model context for every edit.
         if "body" in schema["properties"] and len(json.dumps(schema)) > 4096:
@@ -186,7 +230,7 @@ class _Action:
         tool = types.Tool(
             name=name, description=description, input_schema=schema,
             annotations=types.ToolAnnotations(read_only_hint=route.methods == {"GET"} or name in {
-                "validate_process", "preview_process",
+                "validate_process", "preview_process", "preview_process_import", "export_process_bundle",
             }),
         )
         return cls(route.original_route, arguments, TypeAdapter(route.response_model), tool)
@@ -228,19 +272,27 @@ class PortalTools:
             query = _SchemaRequest.model_validate(arguments)
             if query.tool not in actions:
                 raise HTTPException(404)
-            schema = actions[query.tool].arguments.model_json_schema()
-            definitions = schema.pop("$defs", {})
+            schema = actions[query.tool].input_schema
             if query.definition is not None:
+                definitions = schema.get("$defs", {})
                 if query.definition not in definitions:
                     raise HTTPException(404)
                 schema = definitions[query.definition]
-            return {"result": schema}
+            else:
+                schema = {key: value for key, value in schema.items() if key != "$defs"}
+            return {"result": copy.deepcopy(schema)}
         if name not in actions:
             raise HTTPException(404)
         action = actions[name]
         if name == "import_process":
             raw = json.dumps(arguments.get("body"), ensure_ascii=False, separators=(",", ":")).encode()
             validate_graph_import(raw)
+        elif name in {"preview_process_import", "import_process_bundle"}:
+            raw = json.dumps(arguments.get("body"), ensure_ascii=False, separators=(",", ":")).encode()
+            validate_graph_import(
+                raw, max_bytes=GraphBundleImportRoute.max_bytes, max_items=GraphBundleImportRoute.max_items,
+                max_size=GraphBundleImportRoute.max_size, max_depth=GraphBundleImportRoute.max_depth,
+            )
         params = dict(action.arguments.model_validate(arguments, extra="forbid"))
         if name == "restore_session":
             await self.prefetch(reader.user, params, deleted=True)
@@ -258,16 +310,32 @@ class PortalTools:
             guard = action.route.dependant.dependencies[0]
             params["user"] = reader.user
             if guard.call is not self.actor:
+                if guard.call is None:
+                    raise RuntimeError(f"Missing portal actor guard: {name}")
                 context = {guard.request_param_name: request} if guard.request_param_name else {}
                 params["user"] = await guard.call(user=reader.user, **context)
-        value = await action.route.endpoint(**params)
+        read_only = action.tool.annotations is not None and action.tool.annotations.read_only_hint
+        try:
+            value = await action.route.endpoint(**params)
+        except Exception as error:
+            if not read_only:
+                _audit_write(name, arguments, error, reader.user.id, request.state.mcp_token_id)
+            raise
         if isinstance(action.route, SettingsRoute):
             await product_mcp_tokens.require_current(self.app.state.runtime, reader, request.state.mcp_token_id)
-        if not action.tool.annotations.read_only_hint:
-            logger.info("MCP action=%s actor=%s client=%s", name, reader.user.id, request.state.mcp_token_id)
+        if not read_only:
+            _audit_write(name, arguments, value, reader.user.id, request.state.mcp_token_id)
         if name == "list_process_drafts":
             return {"result": [{"id": d.definition.id, "name": d.definition.name, "version": d.version,
                                  "published_revision": d.published_revision} for d in value]}
         if action.route.status_code == 204:
             return {"result": None}
         return {"result": action.output.dump_python(action.output.validate_python(value), mode="json", by_alias=True)}
+
+
+def _audit_write(name: str, arguments: dict, outcome: Any, actor: str, client: str) -> None:
+    audit = format_mcp_audit_fields(name, arguments, outcome)
+    logger.info(
+        "MCP write audit %s actor=%s client=%s",
+        json.dumps(audit, sort_keys=True, separators=(",", ":")), actor, client,
+    )

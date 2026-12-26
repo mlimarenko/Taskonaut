@@ -5,8 +5,6 @@ and delivery pump lifetimes, including drain. This module elects no coordinator
 and starts no old agent runtime. Existing source Slack rows remain historical.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import hmac
@@ -77,6 +75,8 @@ if TYPE_CHECKING:
     from .runtime import Runtime
 
 logger = logging.getLogger(__name__)
+SLACK_INSTALLATION_CHANGED = "The Slack installation changed."
+
 DELIVERY_POLL_SECONDS = 3.0
 MIN_DELIVERY_INTERVAL = 1.0
 
@@ -312,7 +312,7 @@ class ProductSlack:
     async def require_installation(self, installed: dict) -> None:
         current = await source_database(self.installation, installed["instance_id"])
         if current["authority"] != installed["authority"]:
-            raise HTTPException(403, "The Slack installation changed.")
+            raise HTTPException(403, SLACK_INSTALLATION_CHANGED)
 
     async def bot_token(self, installed: dict) -> str:
         """Delegate the captured generation and epoch to the canonical reader."""
@@ -331,7 +331,7 @@ class ProductSlack:
             )
         except ConnectorError as error:
             if error.code in {"access_changed", "connection_not_found"}:
-                raise HTTPException(403, "The Slack installation changed.") from None
+                raise HTTPException(403, SLACK_INSTALLATION_CHANGED) from None
             raise HTTPException(503, "The Slack installation is unavailable.") from None
         await self.require_installation(installed)
         return token
@@ -372,7 +372,7 @@ class ProductSlack:
                 conn.begin_write()
                 current = self.installation(instance_id, connection=conn)
                 if current["authority"] != installed["authority"]:
-                    raise HTTPException(403, "The Slack installation changed.")
+                    raise HTTPException(403, SLACK_INSTALLATION_CHANGED)
                 return self.store.slack_identity_in(conn, team, user, instance_id=instance_id)
 
         identity = await source_database(enroll)

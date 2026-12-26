@@ -1,7 +1,5 @@
 """Application authority at the Temporal activity execution boundary."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
@@ -9,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import HTTPException
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallResult
 from pydantic_ai.durable_exec.temporal._transports import _WorkspaceCallWire
 from pydantic_ai.workspaces import WorkspaceRef
@@ -21,6 +19,8 @@ from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput, 
 from . import execution_budget
 from .contracts import (
     MAX_OUTPUT_HOLD,
+    TOOL_PAYLOAD,
+    WORKSPACE_REF,
     GuidanceChanged,
     NativeToolInvocation,
     RunScope,
@@ -28,8 +28,13 @@ from .contracts import (
 )
 from .database import Database
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
-from .performance import computer_timing
-from .product_continuation_errors import admission_error_type
+from .performance import computer_timing, tool_timing
+from .product_continuation_errors import (
+    GATEWAY_BUDGET_EXCEEDED_MESSAGE,
+    GATEWAY_BUDGET_EXCEEDED_TYPE,
+    admission_error_type,
+    gateway_budget_exceeded,
+)
 from .telemetry import activity_attributes
 
 DECISION_ACTIVITY = "taskonaut_execute_decision_node_v1"
@@ -53,6 +58,18 @@ class AuthorizedActivity(ActivityInboundInterceptor):
         super().__init__(next)
         self.database = database
 
+    async def _authorize_graph_attempt(self, db, scope: RunScope, input_id: str | None, info):
+        # Reuse the visit and policy from this transaction only. Each new attempt
+        # must still observe grant revocation, steering and the current deadline.
+        _, node, policy = await self.database._authorize_scope(scope, input_id=input_id, db=db)
+        graphs = self.database.graphs
+        if scope.authority_id is None:
+            node = await graphs.authorize(db, scope)
+        if node is None:
+            raise PermissionError("The activity has no authorized graph visit.")
+        remaining = await graphs._remaining_seconds(db, scope, node, policy)
+        return node, attempt_deadline(info, remaining)
+
     async def _prepared_workspace_reference(
         self, db: Any, scope: RunScope, reference: WorkspaceRef | None,
     ) -> WorkspaceRef:
@@ -73,7 +90,7 @@ class AuthorizedActivity(ActivityInboundInterceptor):
         if (prepared.get("authority") != scope.authority_id
                 or prepared.get("workspace_scope") != scope.workspace_key):
             raise PermissionError("The prepared computer binding changed.")
-        prepared_ref = TypeAdapter(WorkspaceRef).validate_python(prepared["reference"])
+        prepared_ref = WORKSPACE_REF.validate_python(prepared["reference"])
         if reference is not None and reference != prepared_ref:
             raise PermissionError("The workspace reference differs from its preparation.")
         return prepared_ref
@@ -89,17 +106,20 @@ class AuthorizedActivity(ActivityInboundInterceptor):
         # that invocation's completed preparation without dispatching a workspace call.
         prepared = await read_preparation(self.database, db, *preparation_binding(scope, receipt))
         ref = await self._prepared_workspace_reference(db, scope, None)
-        adapter = TypeAdapter(WorkspaceRef)
         session = await db.get(Session, scope.session_id)
         if (ref.provider != "runner" or session is None or session.workspace_scope != scope.workspace_key
-                or not session.workspace or adapter.validate_json(session.workspace) != ref
-                or prepared != {"reference": adapter.dump_python(ref, mode="json"), "working_dir": RUNNER_WORKING_DIR}):
+                or not session.workspace or WORKSPACE_REF.validate_json(session.workspace) != ref
+                or prepared != {"reference": WORKSPACE_REF.dump_python(ref, mode="json"), "working_dir": RUNNER_WORKING_DIR}):
             raise PermissionError("The tool has no current prepared workspace attachment.")
         return WorkspaceCallResult(ref=ref, text=RUNNER_WORKING_DIR)
 
     async def execute_activity(self, input: ExecuteActivityInput) -> Any:
         info = activity.info()
         name = info.activity_type
+        from .worker_capacity import STEP_APPEND_ACTIVITY
+
+        if name == STEP_APPEND_ACTIVITY:
+            return await self.execute_step_append(input, info)
         model_activity = name.endswith(("__model_request", "__model_request_stream",
                                         "__capability__summarizing_compaction__summarize"))
         # These are SDK-persisted activity names, fixed by our pinned agent/capability IDs.
@@ -142,13 +162,11 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                     "agent__taskonaut__capability__taskonaut_interactive_delegation__start",
                     "agent__taskonaut__capability__taskonaut_interactive_delegation__send_message",
                 }:
-                    await self.database.authorize_scope(scope, input_id=input_id)
-                    if scope.graph is not None:
+                    if scope.graph is None:
+                        await self.database.authorize_scope(scope, input_id=input_id)
+                    else:
                         async with self.database.sessions.begin() as db:
-                            node_policy = await self.database.graphs.authorize(db, scope)
-                            deadline = attempt_deadline(
-                                info, await self.database.graphs.remaining_seconds(db, scope, node_policy),
-                            )
+                            node_policy, deadline = await self._authorize_graph_attempt(db, scope, input_id, info)
                             if scope.authority_id is not None and "__workspace__" in name:
                                 wire = input.args[0] if input.args else None
                                 if wire is None:
@@ -163,7 +181,7 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                                     session = await db.get(Session, scope.session_id)
                                     reference = getattr(wire, "ref", None)
                                     try:
-                                        retained_ref = (TypeAdapter(WorkspaceRef).validate_json(session.workspace)
+                                        retained_ref = (WORKSPACE_REF.validate_json(session.workspace)
                                                         if session is not None and session.workspace else None)
                                     except ValueError:
                                         retained_ref = None
@@ -296,7 +314,7 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                                                     or not info.activity_type.endswith(
                                                         f"__toolset__{toolset.id}__call_tool")):
                                                 raise ValueError("Native tool owner changed.")
-                                            from pydantic_ai_harness.filesystem._toolset import (
+                                            from pydantic_ai_harness.file_system import (
                                                 FileSystemToolset,
                                             )
 
@@ -308,13 +326,13 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                                                 carried = serialized.get("workspace_ref")
                                                 if session is None or not session.workspace or carried is None:
                                                     raise ValueError("Native workspace binding is missing.")
-                                                retained = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
-                                                supplied = TypeAdapter(WorkspaceRef).validate_python(carried)
+                                                retained = WORKSPACE_REF.validate_json(session.workspace)
+                                                supplied = WORKSPACE_REF.validate_python(carried)
                                                 if (retained != supplied or retained.provider != "runner"
                                                         or session.workspace_scope != scope.workspace_key):
                                                     raise ValueError("Native workspace binding changed.")
                                             normalized = registered.function_schema.validator.validate_python(wire.tool_args)
-                                            normalized = TypeAdapter(Any).dump_python(normalized, mode="json")
+                                            normalized = TOOL_PAYLOAD.dump_python(normalized, mode="json")
                                             if NativeToolInvocation.canonical_arguments(normalized) != receipt.arguments_json:
                                                 raise ValueError("Native tool arguments changed.")
                                         if (receipt.root_id != scope.graph.run_id or receipt.authority_id != scope.authority_id
@@ -379,18 +397,14 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                     type="TaskonautMissingExecutionScope", non_retryable=True,
                 )
             try:
-                await self.database.authorize_scope(scope, input_id=input_id)
                 if scope.graph is None:
                     raise PermissionError("The decision activity has no admitted graph visit.")
                 async with self.database.sessions.begin() as db:
                     from .agent_graph_contracts import DecisionNode
 
-                    node = await self.database.graphs.authorize(db, scope)
+                    node, deadline = await self._authorize_graph_attempt(db, scope, input_id, info)
                     if not isinstance(node, DecisionNode):
                         raise PermissionError("The active graph visit is not a decision node.")
-                    deadline = attempt_deadline(
-                        info, await self.database.graphs.remaining_seconds(db, scope, node),
-                    )
             except (PermissionError, HTTPException) as error:
                 from .agent_graph_service import GraphBudgetExceeded
 
@@ -433,10 +447,14 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                             and serialized.get("run_id") == scope.root_run_id),
             )
         if scope is not None and name.endswith("__call_tool"):
-            serialized = getattr(input.args[0], "serialized_run_context", {}) if input.args else {}
+            wire = input.args[0] if input.args else None
+            serialized = getattr(wire, "serialized_run_context", {})
             call_id = serialized.get("tool_call_id") if isinstance(serialized, dict) else None
             attributes = activity_attributes(scope, info, call_id=call_id)
-            with self.database.tracer.start_as_current_span("taskonaut.tool.attempt", attributes=attributes):
+            with (
+                self.database.tracer.start_as_current_span("taskonaut.tool.attempt", attributes=attributes),
+                tool_timing(self.database, scope, getattr(wire, "tool_def", None), call_id),
+            ):
                 return await self.execute_with_deadline(input, deadline)
         if scope is not None and name.endswith("__workspace__call") and input.args:
             wire = input.args[0]
@@ -521,9 +539,37 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                     type=admission_error_type(getattr(usage.admission_error, "basis", "other")),
                     non_retryable=True,
                 ) from error
+            if gateway_budget_exceeded(error):
+                raise ApplicationError(
+                    GATEWAY_BUDGET_EXCEEDED_MESSAGE, type=GATEWAY_BUDGET_EXCEEDED_TYPE, non_retryable=True,
+                ) from None
             raise
         finally:
             INFERENCE_ACTIVITY.reset(token)
+
+    async def execute_step_append(self, input: ExecuteActivityInput, info: Any) -> Any:
+        from .stores import recovery_append
+
+        if info.attempt not in (1, 2):
+            raise ApplicationError("Invalid append attempt.", non_retryable=True)
+        deadline = attempt_deadline(info)
+        if info.schedule_to_close_timeout is None:
+            raise ApplicationError("Append has no schedule deadline.", non_retryable=True)
+        remaining = (info.scheduled_time + info.schedule_to_close_timeout - datetime.now(UTC)).total_seconds()
+        schedule_deadline = asyncio.get_running_loop().time() + remaining
+        deadline = schedule_deadline if deadline is None else min(deadline, schedule_deadline)
+        count = [0]
+        token = recovery_append.set(count if info.attempt == 2 else None)
+        try:
+            result = await self.execute_with_deadline(input, deadline)
+            if info.attempt == 2 and count[0] != 1:
+                raise ValueError("Recovery did not verify exactly one event.")
+            return result
+        except Exception as error:
+            raise ApplicationError("Step event append failed.", type="TaskonautStepAppendFailed",
+                                   non_retryable=True) from error
+        finally:
+            recovery_append.reset(token)
 
     async def _check_workspace_result(
         self, scope: RunScope, receipt: NativeToolInvocation | None, result: Any,
@@ -534,9 +580,9 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                 raise PermissionError("The workspace result has no retained binding.")
             if pinned and (not isinstance(result, WorkspaceCallResult) or result.ref != binding):
                 raise PermissionError("The workspace startup result differs from its prepared binding.")
-            if len(TypeAdapter(Any).dump_json(result)) > MAX_OUTPUT_HOLD:
+            if len(TOOL_PAYLOAD.dump_json(result)) > MAX_OUTPUT_HOLD:
                 raise PermissionError("The workspace result exceeds its reserved output allowance.")
-        elif len(TypeAdapter(Any).dump_json(result)) > receipt.output_hold:
+        elif len(TOOL_PAYLOAD.dump_json(result)) > receipt.output_hold:
             raise PermissionError("The workspace result exceeds its reserved output allowance.")
         await self.database.authorize_scope(scope, input_id=receipt.input_id if receipt is not None else None)
 

@@ -1,5 +1,5 @@
 import type {
-  GraphRunStatus, GraphStep, GraphStepAttempt, TurnWorkProgress, WorkAgentProgress, WorkToolProgress,
+  ConnectorAttempt, GraphRunStatus, GraphStep, GraphStepAttempt, TurnWorkProgress, WorkAgentProgress, WorkToolProgress,
 } from "./generated/api"
 
 export function graphRunWindow(run: Pick<GraphRunStatus, "run_id" | "turns">) {
@@ -23,6 +23,41 @@ export type TimelineAttempt = {
   endKnown: boolean
   /** The native end was recorded before the native start; no interval is drawn. */
   inconsistent: boolean
+}
+
+export type TimelineConnectorAttempt = {
+  attempt: number
+  outcome: ConnectorAttempt["outcome"]
+  reason: ConnectorAttempt["reason"]
+  statusCode: number | null
+  start: number | null
+  end: number | null
+  endKnown: boolean
+  inconsistent: boolean
+  /** Measured connector execution interval, never the gap between calls. */
+  callMs: number | null
+  /** Planned next retry instant; not an observed interval. */
+  retryAt: number | null
+  /** Actual elapsed time from the previous failed call to this call's start. */
+  waitBeforeMs: number | null
+  waitExpected: boolean
+  waitStart: number | null
+  waitEnd: number | null
+  waitInconsistent: boolean
+}
+
+export type ConnectorTimeSummary = {
+  attempts: number
+  callsMs: number | null
+  callsComplete: boolean
+  waitMs: number | null
+  waitComplete: boolean
+}
+
+export type ConnectorTimingSummary = ConnectorTimeSummary & {
+  rows: TimelineConnectorAttempt[]
+  latestOutcome: ConnectorAttempt["outcome"]
+  nextRetryAt: number | null
 }
 
 export type TimelineOperation = {
@@ -56,6 +91,7 @@ export type TimelineVisit = {
   nodeVisitIndex: number
   nodeVisitCount: number
   attempts: TimelineAttempt[]
+  connectorAttempts: TimelineConnectorAttempt[]
   operations: TimelineOperation[]
 }
 
@@ -67,6 +103,7 @@ export type RunTimeline = {
   domainEnd: number | null
   durationMs: number | null
   visits: TimelineVisit[]
+  connectorTime: ConnectorTimeSummary | null
   unlinked: TimelineOperation[]
 }
 
@@ -74,6 +111,121 @@ function instant(value: string | null | undefined): number | null {
   if (!value) return null
   const parsed = Date.parse(value)
   return Number.isFinite(parsed) ? parsed : null
+}
+
+function unionMs(intervals: readonly { start: number; end: number }[]): number {
+  if (!intervals.length) return 0
+  const ordered = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end)
+  let total = 0
+  let start = ordered[0].start
+  let end = ordered[0].end
+  for (const interval of ordered.slice(1)) {
+    if (interval.start <= end) end = Math.max(end, interval.end)
+    else { total += end - start; start = interval.start; end = interval.end }
+  }
+  return total + end - start
+}
+
+/** Connector calls in attempt order, with actual inter-call gaps kept separate from planned retries. */
+export function connectorAttemptRows(attempts: readonly ConnectorAttempt[]): TimelineConnectorAttempt[] {
+  const ordered = [...attempts].sort((a, b) => a.attempt - b.attempt)
+  let previous: { outcome: ConnectorAttempt["outcome"]; end: number | null } | null = null
+  return ordered.map(item => {
+    const start = instant(item.started_at)
+    const end = instant(item.finished_at)
+    const inconsistent = start !== null && end !== null && end < start
+    const callMs = start !== null && end !== null && end >= start ? end - start : null
+    const waitExpected = previous !== null && previous.outcome !== "success"
+    const waitStart = waitExpected ? previous!.end : null
+    const waitEnd = waitExpected ? start : null
+    const waitInconsistent = waitStart !== null && waitEnd !== null && waitEnd < waitStart
+    const waitBeforeMs = waitStart !== null && waitEnd !== null && waitEnd >= waitStart ? waitEnd - waitStart : null
+    const row: TimelineConnectorAttempt = {
+      attempt: item.attempt, outcome: item.outcome, reason: item.reason, statusCode: item.status_code,
+      start, end, endKnown: end !== null, inconsistent, callMs, retryAt: instant(item.retry_at),
+      waitBeforeMs, waitExpected, waitStart, waitEnd, waitInconsistent,
+    }
+    previous = { outcome: item.outcome, end }
+    return row
+  })
+}
+
+/** Union of recorded call and wait intervals; overlapping parallel branches are never summed as wall time. */
+export function connectorSummary(rows: readonly TimelineConnectorAttempt[]): ConnectorTimeSummary | null {
+  if (!rows.length) return null
+  const callsComplete = rows.every(row => row.callMs !== null)
+  const expectedWaits = rows.filter(row => row.waitExpected)
+  const waitComplete = expectedWaits.every(row => row.waitBeforeMs !== null && !row.waitInconsistent)
+  const calls = rows.flatMap(row => row.callMs !== null && row.start !== null && row.end !== null
+    ? [{ start: row.start, end: row.end }] : [])
+  const waits = expectedWaits.flatMap(row => row.waitBeforeMs !== null && row.waitStart !== null && row.waitEnd !== null
+    ? [{ start: row.waitStart, end: row.waitEnd }] : [])
+  return {
+    attempts: rows.length,
+    callsComplete,
+    callsMs: callsComplete ? unionMs(calls) : null,
+    waitComplete,
+    waitMs: waitComplete ? unionMs(waits) : null,
+  }
+}
+
+/** One visit's connector timing, absent when the historical row has no connector attempts. */
+export function connectorTiming(attempts: readonly ConnectorAttempt[] | undefined | null): ConnectorTimingSummary | null {
+  if (!attempts?.length) return null
+  const rows = connectorAttemptRows(attempts)
+  const summary = connectorSummary(rows)
+  const latest = rows[rows.length - 1]
+  if (!summary || !latest) return null
+  return {
+    ...summary, rows, latestOutcome: latest.outcome,
+    nextRetryAt: latest.outcome === "retry" ? latest.retryAt : null,
+  }
+}
+
+/** Component-local bilingual copy; connector retry keys reuse no shared dictionary. */
+export function connectorAttemptCopy(locale: string) {
+  const ru = locale.startsWith("ru")
+  return {
+    title: ru ? "Попытки коннектора" : "Connector attempts",
+    attempts: ru ? "Попытки" : "Attempts",
+    calls: ru ? "Время вызовов коннектора" : "Connector call time",
+    wait: ru ? "Фактическая пауза между вызовами" : "Actual wait between calls",
+    planned: ru ? "Следующий повтор (план)" : "Next retry (planned)",
+    outcome: ru ? "Итог" : "Outcome",
+    note: ru
+      ? "Показаны только вызовы коннектора и паузы между ними; остальное время шага может включать другую работу."
+      : "Only connector calls and gaps between them are shown; other visit time may include other work.",
+    parallelNote: ru
+      ? "Пересекающиеся параллельные интервалы считаются один раз."
+      : "Overlapping parallel intervals count once.",
+    none: "—",
+    outcomes: {
+      retry: ru ? "Повтор" : "Retry",
+      success: ru ? "Успешно" : "Succeeded",
+      failed: ru ? "Ошибка" : "Failed",
+      exhausted: ru ? "Исчерпано" : "Exhausted",
+    },
+    reasons: {
+      network: ru ? "Сеть" : "Network",
+      timeout: ru ? "Тайм-аут" : "Timeout",
+      rate_limit: ru ? "Лимит частоты" : "Rate limit",
+      server_error: ru ? "Ошибка сервера" : "Server error",
+    },
+    columns: {
+      attempt: ru ? "Попытка" : "Attempt",
+      outcome: ru ? "Итог" : "Outcome",
+      reason: ru ? "Причина" : "Reason",
+      status: ru ? "HTTP" : "HTTP",
+      call: ru ? "Вызов" : "Call",
+      waitBefore: ru ? "Пауза перед" : "Wait before",
+      planned: ru ? "План повтора" : "Retry plan",
+    },
+    timeline: {
+      attempt: (number: string) => ru ? `Вызов коннектора ${number}` : `Connector attempt ${number}`,
+      wait: ru ? "Фактическая пауза между вызовами" : "Actual wait between calls",
+      planned: (time: string) => ru ? `Повтор по плану: ${time}` : `Retry planned: ${time}`,
+    },
+  }
 }
 
 function attemptRow(attempt: GraphStepAttempt): TimelineAttempt {
@@ -164,17 +316,20 @@ export function buildRunTimeline({ steps, work, turnId, window, open }: {
       .filter(attempt => attempt.status !== "not_dispatched")
       .map(attemptRow)
     for (const attempt of attempts) { observe(attempt.start); observe(attempt.end) }
+    const connectorAttempts = connectorAttemptRows(step.connector_attempts ?? [])
+    for (const attempt of connectorAttempts) { observe(attempt.start); observe(attempt.end) }
     const key = keys[index]
     const nodeVisitIndex = (nodeSeen.get(key) ?? 0) + 1
     nodeSeen.set(key, nodeVisitIndex)
     return {
       ordinal: step.ordinal, nodeId: step.node_id, delegated: step.delegated,
       start, end, inconsistent, observedAt, nodeVisitIndex, nodeVisitCount: nodeCounts.get(key) ?? 1,
-      attempts, operations: operations(activity.visits.get(step.ordinal)!, true),
+      attempts, connectorAttempts, operations: operations(activity.visits.get(step.ordinal)!, true),
     }
   })
 
   const unlinked = operations(activity.unlinked, false)
+  const connectorTime = connectorSummary(visits.flatMap(visit => visit.connectorAttempts))
 
   const admittedAt = instant(window.created_at)
   const finishedAt = open ? null : instant(window.finished_at)
@@ -184,7 +339,7 @@ export function buildRunTimeline({ steps, work, turnId, window, open }: {
   return {
     admittedAt, finishedAt, open, domainStart, domainEnd,
     durationMs: admittedAt !== null && finishedAt !== null && finishedAt >= admittedAt ? finishedAt - admittedAt : null,
-    visits, unlinked,
+    visits, connectorTime, unlinked,
   }
 }
 

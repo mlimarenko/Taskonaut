@@ -1,7 +1,5 @@
 """Native Temporal worker and idempotent application-to-workflow dispatch."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import time
@@ -33,7 +31,7 @@ from .runtime import Runtime, configure
 from .settings_runtime import SETTINGS_ACTIVITIES, SETTINGS_WORKFLOWS, settings_worker_identity
 from .structured_logging import log_event
 from .swarm_runtime import SWARM_ACTIVITIES, SwarmWorkflow, dispatch_missions
-from .telemetry import CorrelationTracing, runtime_role
+from .telemetry import runtime_role
 from .worker_capacity import ActivityCapacity, WorkerPools
 from .workflow import TurnWorkflow
 
@@ -50,6 +48,12 @@ def _age_ms(stamp: str) -> float:
         return 0.0
 
 
+def worker_interceptors(runtime: Runtime) -> list[Interceptor]:
+    """Worker interceptors; correlation tracing is registered once on the
+    connection, and Temporal prepends client interceptors to this list."""
+    return [ExecutionAuthority(runtime.database), ActivityCapacity()]
+
+
 def make_worker(runtime: Runtime) -> WorkerPools:
     if runtime.client is None:
         raise RuntimeError("Connect to Temporal before creating the worker.")
@@ -62,12 +66,11 @@ def make_worker(runtime: Runtime) -> WorkerPools:
         from .product_automations import PRODUCT_AUTOMATION_ACTIVITIES, PRODUCT_AUTOMATION_WORKFLOWS
         product_workflows.extend(PRODUCT_AUTOMATION_WORKFLOWS)
         product_activities.extend(PRODUCT_AUTOMATION_ACTIVITIES)
-    # The client interceptor injects W3C context; the worker interceptor
-    # extracts it, so worker-side workflow and activity spans continue the
-    # same trace instead of starting unparented ones.
-    interceptors: list[Interceptor] = [
-        CorrelationTracing(runtime.database.tracer), ExecutionAuthority(runtime.database), ActivityCapacity(),
-    ]
+    # The connection's CorrelationTracing injects and extracts W3C context, and
+    # Temporal prepends client interceptors to this list, so worker-side
+    # workflow and activity spans continue the same trace; a second
+    # registration here would emit duplicate spans per activity.
+    interceptors: list[Interceptor] = worker_interceptors(runtime)
     agent_plugins = [AgentPlugin(runtime.agent), AgentPlugin(runtime.acceptance_agent)]
     identity = settings_worker_identity()
     drain = getattr(runtime, "product_drain", None)
@@ -320,6 +323,8 @@ async def reconcile_workflows(runtime: Runtime, *, stop: asyncio.Event | None = 
     """
     from .background_stop import pause
 
+    loop = asyncio.get_running_loop()
+    last_maintenance = -float("inf")
     while stop is None or not stop.is_set():
         try:
             client = await runtime.connect()
@@ -339,6 +344,21 @@ async def reconcile_workflows(runtime: Runtime, *, stop: asyncio.Event | None = 
                         "Execution ended before the application could confirm settlement. "
                         "Inspect the saved activity before repeating an action.",
                         only_unsettled=True,
+                    )
+            interval = runtime.settings.session_auto_archive_interval_seconds
+            if loop.time() - last_maintenance >= interval:
+                last_maintenance = loop.time()
+                healed = await runtime.database.heal_orphaned_running_sessions()
+                cleared_goals = await runtime.database.clear_deleted_session_goals()
+                archived = await runtime.database.archive_stale_sessions()
+                if healed or cleared_goals or archived:
+                    logger.info(
+                        "Session maintenance completed.",
+                        extra={
+                            "healed_running_sessions": healed,
+                            "cleared_deleted_session_goals": cleared_goals,
+                            "archived_stale_sessions": archived,
+                        },
                     )
         except asyncio.CancelledError:
             raise

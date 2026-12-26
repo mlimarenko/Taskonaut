@@ -234,8 +234,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         from taskonaut.settings import _operating_candidate
 
         # A fixture operating state: no installation.json, no budget grant.
-        token = _operating_candidate.set({})
-        try:
+        with _operating_candidate.set({}):
             self.native_settings = Settings(
                 _env_file=None, data_dir=Path(self.directory.name),
                 database_url=POSTGRES, product_mode="existing",
@@ -259,8 +258,6 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
                     )
                 ],
             )
-        finally:
-            _operating_candidate.reset(token)
         self.native_settings.provision_models((
             CHAT_MODEL, CRON_MODEL, "dialog-step-model", "support-step-model", "billing-step-model",
         ))
@@ -771,7 +768,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             cursor = await db.get(Cursor, (automation, YOUTRACK_ENGINE))
             cursor.last_message_id = 1000 * YOUTRACK_CURSOR_BASE
 
-        with patch("app.youtrack_tools.httpx.AsyncClient", youtrack.provider_client(provider)):
+        with patch("app.integrations.youtrack.httpx.AsyncClient", youtrack.provider_client(provider)):
             await events._poll_youtrack(automation)
         # One scoped read of the declared SUPPORT project; the adapter scans its
         # own page to completion, and the sibling account is never queried.
@@ -814,7 +811,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         assert binding_row.selection is not None
         self.assertEqual(binding_row.selection.model, youtrack.SUPPORT_MODEL)
         # A repeated page and the same event never start a second turn.
-        with patch("app.youtrack_tools.httpx.AsyncClient", youtrack.provider_client(provider)):
+        with patch("app.integrations.youtrack.httpx.AsyncClient", youtrack.provider_client(provider)):
             await events._poll_youtrack(automation)
         again = await events.admit(occurrence)
         self.assertEqual(again["status"], "admitted", again)
@@ -1013,6 +1010,45 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         original["entries"][0].update({"connection_id": "", "event": source.model_dump(mode="json")})
         original["nodes"][1]["inputs"] = {"is_bug": {"kind": "input", "key": "bug"}}
         manifest = AgentGraphDefinition.model_validate(original)
+        events, automation, application, url, headers = await self._publish_webhook(source, manifest)
+        request = {"event": {"state": "approved"}, "item": {"id": "W-42", "revision": 1, "bug": True}}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=application), base_url="http://test") as client:
+            refused = await client.post(url, json=request)
+            self.assertEqual(refused.status_code, 401)
+            invalid = await client.post(url, headers=headers, json=request | {
+                "item": request["item"] | {"bug": 1},
+            })
+            self.assertEqual(invalid.status_code, 422)
+            accepted = await client.post(url, headers=headers, json=request | {"entry_node_id": "first"})
+            self.assertEqual((accepted.status_code, accepted.json()), (200, {"status": "accepted"}))
+            async with self.database.sessions() as db:
+                occurrence = await db.scalar(text(
+                    f'SELECT occurrence FROM "{self.product}".automation_events WHERE automation_id=:id'
+                ), {"id": automation})
+            run = await events.admit(occurrence)
+            self.assertEqual(run["status"], "admitted", run)
+            duplicate = await client.post(url, headers=headers, json=request | {"unselected": "changed"})
+            self.assertEqual((duplicate.status_code, duplicate.json()), (200, {"status": "duplicate"}))
+            conflict = await client.post(url, headers=headers, json=request | {
+                "item": request["item"] | {"bug": False},
+            })
+            self.assertEqual(conflict.status_code, 409)
+            updated = await client.post(url, headers=headers, json=request | {
+                "item": request["item"] | {"revision": 2},
+            })
+            self.assertEqual((updated.status_code, updated.json()), (200, {"status": "accepted"}))
+        async with self.database.sessions() as db:
+            graph_run = await db.get(AgentGraphRun, run["turn_id"])
+            self.assertEqual(graph_run.node_id, "support")
+            binding, _ = await self.database.graphs.binding(db, run["turn_id"])
+            scope = RunScope(run["session_id"], run["turn_id"], self.owner, CRON_MODEL, graph=binding)
+            inputs = await self.database.graphs.resolve_node_inputs(db, scope, manifest.node("support"), {}, manifest)
+            self.assertEqual(inputs, {"is_bug": True})
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Occurrence).where(
+                Occurrence.automation_id == automation,
+            )), 1)
+
+    async def _publish_webhook(self, source, manifest):
         definition = Definition.model_validate({
             "name": "External intake", "prompt": "Evaluate the admitted inputs.",
             "triggers": [{"id": "request", "event": source}],
@@ -1049,40 +1085,71 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         application = FastAPI()
         application.include_router(event_routes(events))
         url = f"/hooks/automations/{automation}/webhook"
-        request = {"event": {"state": "approved"}, "item": {"id": "W-42", "revision": 1, "bug": True}}
+        return events, automation, application, url, {"X-Webhook-Secret": receiver_credential}
+
+    async def test_connector_filters_before_replay_safe_graph_admission(self):
+        source = EventTrigger.model_validate({
+            "provider": "webhook", "event": "alert.firing",
+            "webhook_connector": {
+                "name": "Monitoring",
+                "envelope": {"title": ["commonLabels", "alertname"], "state": ["status"]},
+                "events": [{"id": "alert.firing", "label": "Page on call", "where": [
+                    {"path": ["status"], "one_of": ["firing"]},
+                    {"path": ["commonLabels", "severity"], "one_of": ["critical"]},
+                ]}],
+            },
+        })
+        original = event_graph().model_dump(mode="json")
+        original["entries"][0].update({"connection_id": "", "event": source.model_dump(mode="json")})
+        manifest = AgentGraphDefinition.model_validate(original)
+        events, automation, application, url, headers = await self._publish_webhook(source, manifest)
+        request = {"status": "firing", "commonLabels": {"severity": "critical", "alertname": "DatabaseDown"},
+                   "entry_node_id": "first", "private": "do-not-project"}
+        security = self.identity.legacy_security
+        sid = "connector-preview"
+        cookie = security.signer.dumps({
+            "sid": sid, "role": "admin", "method": "password", "user_id": self.owner, "auth_version": 1,
+        })
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=application), base_url="http://localhost",
+            cookies={"workspace_session": cookie}, headers={"origin": "http://localhost"},
+        ) as owner:
+            validate = "/api/product/automations/validate-connector"
+            catalogue = source.webhook_connector.model_dump(mode="json", exclude_none=True)
+            self.assertEqual((await owner.post(validate, json=catalogue)).status_code, 403)
+            owner.headers["x-csrf-token"] = security.csrf(sid)
+            self.assertEqual((await owner.post(validate, json=catalogue | {"events": []})).status_code, 422)
+            validated = await owner.post(validate, json=catalogue)
+            self.assertEqual(validated.json(), source.webhook_connector.model_dump(mode="json"))
+            preview = await owner.post(
+                f"/api/product/automations/{automation}/test-event", json={"provider": "webhook", "payload": request},
+            )
+            self.assertEqual(preview.status_code, 200)
+            self.assertIs(preview.json()["started"], False)
+            self.assertEqual(preview.json()["context"]["matched_trigger_ids"], ["request"])
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=application), base_url="http://test") as client:
             refused = await client.post(url, json=request)
             self.assertEqual(refused.status_code, 401)
-            headers = {"X-Webhook-Secret": receiver_credential}
-            invalid = await client.post(url, headers=headers, json=request | {
-                "item": request["item"] | {"bug": 1},
-            })
-            self.assertEqual(invalid.status_code, 422)
-            accepted = await client.post(url, headers=headers, json=request | {"entry_node_id": "first"})
-            self.assertEqual((accepted.status_code, accepted.json()), (200, {"status": "accepted"}))
-            async with self.database.sessions() as db:
-                occurrence = await db.scalar(text(
-                    f'SELECT occurrence FROM "{self.product}".automation_events WHERE automation_id=:id'
-                ), {"id": automation})
-            run = await events.admit(occurrence)
-            self.assertEqual(run["status"], "admitted", run)
-            duplicate = await client.post(url, headers=headers, json=request | {"unselected": "changed"})
-            self.assertEqual((duplicate.status_code, duplicate.json()), (200, {"status": "duplicate"}))
-            conflict = await client.post(url, headers=headers, json=request | {
-                "item": request["item"] | {"bug": False},
-            })
-            self.assertEqual(conflict.status_code, 409)
-            updated = await client.post(url, headers=headers, json=request | {
-                "item": request["item"] | {"revision": 2},
-            })
-            self.assertEqual((updated.status_code, updated.json()), (200, {"status": "accepted"}))
+            for body, expected in (
+                (request | {"status": "resolved"}, "ignored"),
+                (request | {"commonLabels": {"severity": "warning"}}, "ignored"),
+                (request, "accepted"), (dict(reversed(request.items())), "duplicate"),
+            ):
+                response = await client.post(url, headers=headers, json=body)
+                self.assertEqual((response.status_code, response.json()), (202, {"status": expected}))
+        async with self.database.sessions() as db:
+            occurrence, context = (await db.execute(text(
+                f'SELECT occurrence, context FROM "{self.product}".automation_events '
+                "WHERE automation_id=:id AND status='native_pending'"
+            ), {"id": automation})).one()
+            self.assertEqual(json.loads(context), preview.json()["context"] | {"native_generation": 1})
+            self.assertEqual(json.loads(context)["title"], "DatabaseDown")
+            self.assertNotIn("do-not-project", context)
+        run = await events.admit(occurrence)
+        self.assertEqual(run["status"], "admitted", run)
         async with self.database.sessions() as db:
             graph_run = await db.get(AgentGraphRun, run["turn_id"])
             self.assertEqual(graph_run.node_id, "support")
-            binding, _ = await self.database.graphs.binding(db, run["turn_id"])
-            scope = RunScope(run["session_id"], run["turn_id"], self.owner, CRON_MODEL, graph=binding)
-            inputs = await self.database.graphs.resolve_node_inputs(db, scope, manifest.node("support"), {}, manifest)
-            self.assertEqual(inputs, {"is_bug": True})
             self.assertEqual(await db.scalar(select(func.count()).select_from(Occurrence).where(
                 Occurrence.automation_id == automation,
             )), 1)

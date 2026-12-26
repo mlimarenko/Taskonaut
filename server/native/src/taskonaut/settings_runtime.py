@@ -6,8 +6,6 @@ Integration:
 * Keep the existing dispatcher: scheduled admissions use Database.submit.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json

@@ -10,8 +10,6 @@ were already present in the exported ledger keep their ordinary recovery and
 settlement semantics.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re
@@ -48,6 +46,10 @@ REQUESTS = ProductInferenceRequest.__tablename__
 USAGE = "taskonaut_inference_usage"
 RECEIPT = "taskonaut_financial_carry_receipt"
 CARRY_REQUESTS = "taskonaut_financial_carry_requests"
+CARRIED_RECEIPT_INCOMPLETE = "The protected financial carry receipt is incomplete."
+MANIFEST_ABSENCE_INVALID = "The financial manifest absence evidence is invalid."
+SOURCE_MEMBERSHIP_BYTES_INVALID = "The original source membership request bytes are invalid."
+NATIVE_SCHEMA_LABEL = "target native schema"
 
 REQUEST_COLUMNS = (
     "id", "request_key", "logical_key", "session_id", "turn_id", "actor_id",
@@ -149,7 +151,7 @@ class CarryPin:
 def target_schemas(state: Mapping[str, Any], values: Mapping[str, str]) -> TargetSchemas:
     """Bind the manifest target schemas to the persisted installation and its configuration."""
     product_schema = _schema(state.get("product_schema"), "target product schema")
-    native_schema = _schema(state.get("native_schema"), "target native schema")
+    native_schema = _schema(state.get("native_schema"), NATIVE_SCHEMA_LABEL)
     configured = fresh_schema_names(values)
     if configured != (product_schema, native_schema):
         raise InstallationError(
@@ -198,7 +200,7 @@ def carry_pin_from_state(state: Mapping[str, Any]) -> CarryPin | None:
             ids=frozenset(carried["ids"]),
         )
     except (KeyError, TypeError, ValueError):
-        raise InstallationError("The protected financial carry receipt is incomplete.") from None
+        raise InstallationError(CARRIED_RECEIPT_INCOMPLETE) from None
 
 
 def protected_financial_state(settings) -> dict[str, Any]:
@@ -322,13 +324,13 @@ def _validate_carried(
             raise InstallationError("An absent carried subset cannot name a source receipt or membership.")
         absence = carried["absence"]
         if not isinstance(absence, dict) or set(absence) != ABSENCE_KEYS:
-            raise InstallationError("The financial manifest absence evidence is invalid.")
+            raise InstallationError(MANIFEST_ABSENCE_INVALID)
         if absence["source_record"] != ABSENCE_RECORD:
-            raise InstallationError("The financial manifest absence evidence is invalid.")
+            raise InstallationError(MANIFEST_ABSENCE_INVALID)
         if not isinstance(absence["source_state_sha256"], str) or not re.fullmatch(
             SHA256_PATTERN, absence["source_state_sha256"],
         ):
-            raise InstallationError("The financial manifest absence evidence is invalid.")
+            raise InstallationError(MANIFEST_ABSENCE_INVALID)
         if (absence["source_database_schema"], absence["source_native_schema"],
                 absence["source_database_identity"]) != (
             source["database_schema"], source["native_schema"], source["database_identity"],
@@ -385,11 +387,11 @@ def _validate_carried(
         try:
             row = json.loads(request_json)
         except (ValueError, TypeError):
-            raise InstallationError("The original source membership request bytes are invalid.") from None
+            raise InstallationError(SOURCE_MEMBERSHIP_BYTES_INVALID) from None
         if not isinstance(row, list) or len(row) != len(REQUEST_COLUMNS) or canonical(row).decode() != request_json:
-            raise InstallationError("The original source membership request bytes are invalid.")
+            raise InstallationError(SOURCE_MEMBERSHIP_BYTES_INVALID)
         if row[0] != request_id or row[1] != request_key:
-            raise InstallationError("The original source membership request bytes are invalid.")
+            raise InstallationError(SOURCE_MEMBERSHIP_BYTES_INVALID)
         ledger = by_id.get(request_id)
         if ledger is None or canonical([ledger[name] for name in REQUEST_COLUMNS]).decode() != request_json:
             raise InstallationError("A carried request is missing from or differs in the imported ledger.")
@@ -426,7 +428,7 @@ def validate_document(
     if not re.fullmatch(DATABASE_IDENTITY_PATTERN, source.get("database_identity", "")):
         raise InstallationError("The financial manifest source database identity is invalid.")
     target_schema = _schema(pinned_target["database_schema"], "target database schema")
-    target_native = _schema(pinned_target["native_schema"], "target native schema")
+    target_native = _schema(pinned_target["native_schema"], NATIVE_SCHEMA_LABEL)
     if target_schema == target_native:
         raise InstallationError("The financial manifest target schemas must be distinct.")
     if not re.fullmatch(DATABASE_IDENTITY_PATTERN, pinned_target.get("database_identity", "")):
@@ -812,7 +814,7 @@ async def carried_request_ids(connection, *, pin: CarryPin | None) -> frozenset[
 
 async def bind_carried_request_membership(connection, manifest: Manifest, native_schema: str) -> None:
     """Bind only the verified source-validated subset to its existing receipt."""
-    schema = _schema(native_schema, "target native schema")
+    schema = _schema(native_schema, NATIVE_SCHEMA_LABEL)
     try:
         exists = await connection.scalar(text("SELECT to_regclass(:name) IS NOT NULL"),
                                          {"name": _qualify(schema, CARRY_REQUESTS)})
@@ -890,7 +892,7 @@ async def install_financial_state(
     state = read_state(environment)
     _preflight(state, environment, manifest, state_sha256)
     assert state is not None
-    native_schema = _schema(state["native_schema"], "target native schema")
+    native_schema = _schema(state["native_schema"], NATIVE_SCHEMA_LABEL)
     product_schema = _schema(state["product_schema"], "target product schema")
     if (product_schema, native_schema) != (target.product_schema, target.native_schema):
         raise InstallationError("The protected installation schema pair changed after manifest validation.")
@@ -1036,7 +1038,7 @@ async def verify_activation_carry(
         raise InstallationError("The protected operating grant chain is invalid.") from None
     if (carry.get("version") != 2 or carry.get("manifest_sha256") is None
             or carry.get("db_receipt_sha256") is None or not isinstance(carry.get("carried"), dict)):
-        raise InstallationError("The protected financial carry receipt is incomplete.")
+        raise InstallationError(CARRIED_RECEIPT_INCOMPLETE)
     if not isinstance(source := carry.get("source"), dict):
         raise InstallationError("The protected financial carry source is incomplete.")
     chain = [*history, current]
@@ -1081,11 +1083,11 @@ def compare_reference(standing, reference: Mapping[str, Any]) -> None:
 
 
 async def _verify_db_receipt_from_state(connection, carry: dict[str, Any], native_schema: str) -> None:
-    schema = _schema(native_schema, "target native schema")
+    schema = _schema(native_schema, NATIVE_SCHEMA_LABEL)
     target = carry.get("target")
     source = carry.get("source")
     if not isinstance(target, dict) or not isinstance(source, dict):
-        raise InstallationError("The protected financial carry receipt is incomplete.")
+        raise InstallationError(CARRIED_RECEIPT_INCOMPLETE)
     actual = await actual_database_identity(connection)
     if actual != target.get("database_identity"):
         raise InstallationError(
@@ -1109,7 +1111,7 @@ async def _verify_db_receipt_from_state(connection, carry: dict[str, Any], nativ
         raise InstallationError("The committed financial carry target changed.")
     carried = carry.get("carried")
     if not isinstance(carried, dict):
-        raise InstallationError("The protected financial carry receipt is incomplete.")
+        raise InstallationError(CARRIED_RECEIPT_INCOMPLETE)
     pin = CarryPin(
         manifest_sha256=carry["manifest_sha256"],
         receipt_sha256=carry["db_receipt_sha256"],

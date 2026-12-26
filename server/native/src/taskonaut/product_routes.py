@@ -1,12 +1,10 @@
 """Source-qualified reads and explicit fenced continuation for Taskonaut.
 
 Mount ``routes(runtime, actor)`` after Runtime supplies product_identity,
-product_history and product_files. This includes their /api/product routes and
-the authenticated original ZIP alias; do not mount those routers twice.
+product_history and product_files. This includes the authenticated original ZIP
+alias and the files/continuation routes; do not mount those routers twice.
 Standalone mode exposes the same /api/history contract with native rows only.
 """
-
-from __future__ import annotations
 
 import asyncio
 import base64
@@ -18,22 +16,25 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import quote
 
 from cryptography.fernet import InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import MISSING, Field
 from sqlalchemy import and_, case, column, false, func, or_, select, table
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, with_expression
 
 from .database import SESSION_METADATA, conversation_entry
 from .delegation_models import DelegatedSession
 from .goal_models import Goal
+from .message_sources import MessageSources, source_view
 from .models import Message, Session, SessionPreference, SessionRead, Turn, User
 from .product_files import routes as file_routes
 from .product_history import (
     MAX_MESSAGE_CHARS,
+    MAX_MESSAGE_PARTS,
     MAX_OFFSET,
     MAX_PAGE,
     HistoryMessage,
+    HistoryMessagePart,
     HistorySession,
     Principal,
     ResponseModel,
@@ -41,7 +42,6 @@ from .product_history import (
     bounded,
     prepare_history_query,
 )
-from .product_history import routes as legacy_routes
 from .product_identity import ProductAuthorityBusy
 from .product_machine import MachineOutputDenied, live_sessions
 from .swarm_models import SwarmMember
@@ -58,6 +58,8 @@ HistoryTurnId = Annotated[str, Field(min_length=1, max_length=36)]
 SEARCH_ROWS = 1000
 SEARCH_BYTES = 4 * 1024 * 1024
 CIPHER_CHARS = 180_000
+SEARCH_BATCH = 16
+HISTORY_CONTENT = with_expression(Message.content, func.substr(Message.content, 1, CIPHER_CHARS + 1))
 SourceState = Literal["available", "unavailable", "disabled"]
 
 
@@ -126,6 +128,17 @@ class HistoryMessagePage(ResponseModel):
     content_limit: int | MISSING = absent()
     attachments_truncated: bool | MISSING = absent()
     source_format: str | MISSING = absent()
+
+
+class HistoryChildrenPage(ResponseModel):
+    sessions: list[SourcedHistorySession]
+    has_more: bool
+    next_offset: int | None
+
+
+class HistoryReadState(ResponseModel):
+    id: str
+    unread: bool | None
 
 
 def sourced(row: dict[str, Any], source: Source) -> dict[str, Any]:
@@ -460,39 +473,54 @@ class ProductReadService:
             ).order_by(Session.updated_at.desc(), Session.id.desc()).limit(offset + limit + 1))).mappings()
             candidates.update({r["id"]: self.native_view(r) for r in title_rows})
             # Never select encrypted native working snapshots or another user's private messages.
-            stream = await db.stream(select(
-                Message.id, Message.session_id, Message.turn_id, Message.role, Message.author_id, Message.identity,
-                func.substr(Message.content, 1, CIPHER_CHARS + 1).label("content"),
-            ).join(Session, Session.id == Message.session_id).where(
+            stream = await db.stream_scalars(select(Message).options(HISTORY_CONTENT).join(
+                Session, Session.id == Message.session_id,
+            ).where(
                 self.visible(reader), Message.role.in_(("user", "assistant")),
                 Message.id.in_([row.id for row in planned]),
-            ).order_by(Message.id.desc()).limit(SEARCH_ROWS + 1).execution_options(yield_per=16))
+            ).order_by(Message.id.desc()).limit(SEARCH_ROWS + 1).execution_options(yield_per=SEARCH_BATCH))
+            needle = query.casefold()
             try:
-                async for row in stream.mappings():
-                    scanned += 1
-                    consumed += len(row["content"])
-                    if scanned > SEARCH_ROWS or consumed > SEARCH_BYTES:
-                        limited = True
-                        break
-                    if len(row["content"]) > CIPHER_CHARS:
-                        limited = True
-                        continue
-                    try:
+                async for batch in stream.partitions():
+                    eligible = []
+                    for row in batch:
+                        scanned += 1
+                        consumed += len(row.content)
+                        if scanned > SEARCH_ROWS or consumed > SEARCH_BYTES:
+                            limited = True
+                            break
+                        if len(row.content) > CIPHER_CHARS:
+                            limited = True
+                            continue
+                        eligible.append(row)
+                    # Check the live audience before loading provenance or decrypting
+                    # any message. Never reuse a decision across stream partitions.
+                    allowed = set()
+                    for session_id in dict.fromkeys(row.session_id for row in eligible):
                         try:
-                            await self.runtime.database.allowed_session(db, row["session_id"], reader.user)
+                            await self.runtime.database.allowed_session(db, session_id, reader.user, metadata_only=True)
+                        except MachineOutputDenied:
+                            continue
                         except HTTPException as error:
                             if error.status_code != 404:
                                 raise
                             continue
-                        from .message_sources import public_message
-                        content, _ = await public_message(self.runtime.database, db, Message(**dict(row)))
-                    except (InvalidToken, UnicodeError, ValueError):
-                        limited = True
-                        continue
-                    if query.casefold() in content.casefold():
-                        matches.setdefault(row["session_id"], {
-                            "message_id": row["id"], "snippet": content[:320],
-                        })
+                        except InvalidToken, ValueError:
+                            limited = True
+                            continue
+                        allowed.add(session_id)
+                    admitted = [row for row in eligible if row.session_id in allowed]
+                    sources = await MessageSources.load(db, admitted)
+                    for row in admitted:
+                        try:
+                            content, _ = sources.project(self.runtime.database, row)
+                        except InvalidToken, ValueError:
+                            limited = True
+                            continue
+                        if needle in content.casefold():
+                            matches.setdefault(row.session_id, {"message_id": row.id, "snippet": content[:320]})
+                    if scanned > SEARCH_ROWS or consumed > SEARCH_BYTES:
+                        break
             finally:
                 await stream.close()
             if matches:
@@ -793,25 +821,33 @@ class ProductReadService:
             result = await self.history.messages(reader.principal, run_id, limit=limit, offset=offset)
         else:
             async with self.runtime.database.sessions() as db:
-                rows = list(await db.scalars(select(Message).where(
+                rows = (await db.scalars(select(Message).options(HISTORY_CONTENT).where(
                     Message.session_id == run_id, Message.role.in_(("user", "assistant")),
-                ).order_by(Message.id).offset(offset).limit(limit + 1)))
-                from .message_sources import public_message, source_view
+                ).order_by(Message.id).offset(offset).limit(limit + 1))).all()
+                page = rows[:limit]
+                readable = [row for row in page if len(row.content) <= CIPHER_CHARS]
+                sources = await MessageSources.load(db, readable)
+                author_ids = {row.author_id for row in readable if row.author_id}
+                authors = dict((await db.execute(
+                    select(User.id, User.display_name).where(User.id.in_(author_ids))
+                )).all()) if author_ids else {}
+                identities: dict[str | None, bool] = {}
                 messages = []
                 origins = {}
-                for row in rows[:limit]:
+                for row in page:
                     item = {key: getattr(row, key) for key in ("id", "turn_id", "role", "author_id", "created_at")}
                     try:
                         if len(row.content) > CIPHER_CHARS:
                             raise ValueError("Message exceeds display budget")
-                        decoded, origin = await public_message(self.runtime.database, db, row)
+                        decoded, origin = sources.project(self.runtime.database, row)
                         origins[row.id] = origin
-                        author = await db.get(User, row.author_id) if row.author_id else None
+                        if row.author_id not in identities:
+                            identities[row.author_id] = await self.runtime.database.same_person(db, reader.user, row.author_id)
                         item.update(content=decoded[:MAX_MESSAGE_CHARS], content_truncated=len(decoded) > MAX_MESSAGE_CHARS,
-                                    author_name=author.display_name if author else None,
-                                    is_self=await self.runtime.database.same_person(db, reader.user, row.author_id),
+                                    author_name=authors.get(row.author_id) if row.author_id else None,
+                                    is_self=identities[row.author_id],
                                     **source_view(origin, session_id=run_id, message_id=row.id))
-                    except (InvalidToken, ValueError, UnicodeError):
+                    except InvalidToken, ValueError:
                         item.update(content="", content_unavailable=True)
                     messages.append(item)
                 result = {"messages": messages, "has_more": len(rows) > limit,
@@ -819,6 +855,44 @@ class ProductReadService:
             if self.runtime.database.slack_mentions is not None:
                 await self.runtime.database.slack_mentions(messages, origins)
         await self.detail(reader, run_id, source)
+        return result
+
+    async def children(
+        self, reader: Reader, run_id: str, source: Source, *, limit: int = 50, offset: int = 0,
+    ) -> dict[str, Any]:
+        await self.current(reader)
+        if source != "legacy":
+            raise HTTPException(422, "Child conversations are only available for earlier-product history.")
+        if self.history is None or reader.principal is None:
+            raise HTTPException(503, "Existing product history is not configured.")
+        result = await self.history.children(reader.principal, run_id, limit=limit, offset=offset)
+        result["sessions"] = [sourced(row, "legacy") for row in result["sessions"]]
+        await self.current(reader)
+        return result
+
+    async def message_part(
+        self, reader: Reader, run_id: str, source: Source, message_id: int, *,
+        revision: str, part: int,
+    ) -> HistoryMessagePart:
+        await self.current(reader)
+        if source != "legacy":
+            raise HTTPException(422, "Message parts are only available for earlier-product history.")
+        if self.history is None or reader.principal is None:
+            raise HTTPException(503, "Existing product history is not configured.")
+        result = await self.history.message_part(
+            reader.principal, run_id, message_id, revision=revision, part=part,
+        )
+        await self.current(reader)
+        return result
+
+    async def mark_read(self, reader: Reader, run_id: str, source: Source) -> dict[str, Any]:
+        await self.current(reader)
+        if source != "legacy":
+            raise HTTPException(422, "History read markers are only available for earlier-product history.")
+        if self.history is None or reader.principal is None:
+            raise HTTPException(503, "Existing product history is not configured.")
+        result = await self.history.mark_read(reader.principal, run_id)
+        await self.current(reader)
         return result
 
 
@@ -872,8 +946,38 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     ):
         return await service.messages(current, run_id, source, limit=limit, offset=offset)
 
-    if service.history is not None:
-        router.include_router(legacy_routes(service.history))
+    @router.get(
+        "/api/history/sessions/{run_id}/messages/{message_id}",
+        operation_id="getHistoryMessagePart", response_model=HistoryMessagePart,
+    )
+    async def message_part(
+        run_id: str, source: Source, message_id: int = Path(gt=0, le=9_007_199_254_740_991),
+        revision: str = Query(pattern=r"^[a-f0-9]{64}$"),
+        part: int = Query(ge=1, le=MAX_MESSAGE_PARTS), current: Reader = Depends(reader),
+    ):
+        return await service.message_part(
+            current, run_id, source, message_id, revision=revision, part=part,
+        )
+
+    @router.get(
+        "/api/history/sessions/{run_id}/children",
+        operation_id="listHistorySessionChildren", response_model=HistoryChildrenPage,
+    )
+    async def children(
+        run_id: str, source: Source, limit: int = Query(50, ge=1, le=MAX_PAGE),
+        offset: int = Query(0, ge=0, le=MAX_OFFSET), current: Reader = Depends(reader),
+    ):
+        return await service.children(current, run_id, source, limit=limit, offset=offset)
+
+    @router.post(
+        "/api/history/sessions/{run_id}/read",
+        operation_id="markHistorySessionRead", response_model=HistoryReadState,
+    )
+    async def mark_read(
+        run_id: str, source: Source, current: Reader = Depends(reader),
+    ):
+        return await service.mark_read(current, run_id, source)
+
     if service.continuations is not None:
         from .product_continuation_routes import continuation_routes
         router.include_router(continuation_routes(runtime, reader))

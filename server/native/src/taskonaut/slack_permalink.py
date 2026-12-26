@@ -1,13 +1,11 @@
 """Resolve a verified message's permalink without exposing bot credentials."""
 
-from __future__ import annotations
-
 import asyncio
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
-from .message_sources import public_message
+from .message_sources import MessageSources
 from .models import Message
 from .product_slack_installation import SlackInstallationUnavailable
 from .product_slack_models import ProductSlackBinding, SlackTurnSource
@@ -22,7 +20,8 @@ async def permalink(runtime, actor, session_id: str, message_id: int) -> str:
         message = await db.get(Message, message_id)
         if message is None or message.session_id != session_id:
             raise HTTPException(404, "Message not found.")
-        _, source = await public_message(runtime.database, db, message)
+        sources = await MessageSources.load(db, [message])
+        _, source = sources.project(runtime.database, message)
         if not source or source.get("kind") != "slack":
             raise HTTPException(404, "Slack source unavailable.")
         binding = await db.get(ProductSlackBinding, session_id)

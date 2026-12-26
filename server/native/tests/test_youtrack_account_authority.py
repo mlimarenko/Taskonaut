@@ -12,7 +12,7 @@ from uuid import uuid4
 import httpx
 from app.connector_errors import ConnectorError
 from app.db import Store, now
-from app.youtrack_tools import YouTrack
+from app.integrations.youtrack import YouTrack
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from pydantic import ValidationError
@@ -334,7 +334,7 @@ class YouTrackAccountAdapterTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError("Unexpected synthetic YouTrack path")
 
         transport = httpx.MockTransport(respond)
-        patcher = patch("app.youtrack_tools.httpx.AsyncClient",
+        patcher = patch("app.integrations.youtrack.httpx.AsyncClient",
                         side_effect=lambda **kw: original(transport=transport, **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -404,6 +404,46 @@ class YouTrackAccountAdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result["next_arguments"]["project"], "0-2")
                         self.assertEqual(result["next_arguments"]["skip"], 1)
 
+    async def test_alternative_literals_share_one_scan_and_resume_at_the_next_match(self):
+        adapter, _ = self.adapter(project_ids=["0-2"])
+        texts = [("Регион", "Флаг"), ("none", "aXb"), ("none", "флаг"), ("a.b", "none")]
+
+        def rows(skip, top, project):
+            return [{"id": f"1-{n}", "idReadable": f"ABC-{n}", "project": {"id": project},
+                     "summary": summary, "description": body, "updated": 10}
+                    for n, (summary, body) in enumerate(texts[skip:skip + top], skip + 1)]
+
+        self.search_rows = rows
+        args = {"project": "0-2", "query": ["ФЛАГ", "регион", "a.b"], "page_size": 2}
+        first = await adapter_call(adapter, "youtrack_issue_search", args)
+        self.assertEqual([x["id"] for x in first["items"]], ["1-1", "1-3"])
+        self.assertEqual(first["items"][1], {"id": "1-3", "idReadable": "ABC-3", "project": {"id": "0-2"},
+                                             "summary": "none", "updated": 10})
+        self.assertEqual(first["scanned"], 3)
+        self.assertEqual(first["next_arguments"], {**args, "project_index": 0, "skip": 3})
+        self.assertEqual([params["$skip"] for _, params in self.calls], ["0", "2"])
+        last = await adapter_call(adapter, "youtrack_issue_search", first["next_arguments"])
+        self.assertEqual([x["id"] for x in last["items"]], ["1-4"])
+        self.assertTrue(last["complete"])
+        self.assertEqual([params["$skip"] for _, params in self.calls], ["0", "2", "3", "4"])
+
+    async def test_alternative_literals_require_one_authorized_project_and_bounded_terms(self):
+        adapter, _ = self.adapter(project_ids=["0-2"])
+        for operation in ("youtrack_issue_search", "youtrack_article_search"):
+            for query in ([], ["one"], ["a", " "], ["a", "A"], list("abcdefg"), ["a", "b" * 2000]):
+                with self.assertRaises(ValidationError):
+                    await adapter_call(adapter, operation, {"project": "0-2", "query": query})
+            with self.assertRaises(ValidationError):
+                await adapter_call(adapter, operation, {"query": ["a", "b"]})
+            with self.assertRaises(ConnectorError) as caught:
+                await adapter_call(adapter, operation, {"project": "0-1", "query": ["a", "b"]})
+            self.assertEqual(caught.exception.code, "project_out_of_scope")
+        self.assertEqual(self.calls, [])
+        result = await adapter_call(adapter, "youtrack_article_search", {"project": "0-2", "query": ["other", "Hit"]})
+        self.assertEqual(len(result["items"]), 1)
+        self.assertNotIn("content", result["items"][0])
+        self.assertEqual(result["next_arguments"]["query"], ["other", "Hit"])
+
     async def test_scoped_issue_search_crosses_short_pages_to_real_end(self):
         adapter, _ = self.adapter(project_ids=["0-1", "0-2"])
         def rows(skip, top, project):
@@ -467,7 +507,7 @@ class YouTrackAccountAdapterTests(unittest.IsolatedAsyncioTestCase):
                      "project": {"id": project}, "summary": "Hit", "description": "x" * 400,
                      "updated": 10}] if skip < 3 else []
         self.search_rows = rows
-        with patch("app.youtrack_tools.MAX_RESPONSE_BYTES", 1400):
+        with patch("app.integrations.youtrack.MAX_RESPONSE_BYTES", 1400):
             result = await adapter_call(adapter, "youtrack_issue_search",
                                         {"query": "Hit", "project": "0-2", "page_size": 5})
             self.assertEqual([item["id"] for item in result["items"]], ["1-1", "1-2"])
@@ -480,10 +520,9 @@ class YouTrackAccountAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(following["complete"])
         self.assertIsNone(following["next_arguments"])
         self.assertEqual([params["$skip"] for _, params in self.calls], ["0", "1", "2", "2", "3"])
-        with patch("app.youtrack_tools.MAX_RESPONSE_BYTES", 600):
-            with self.assertRaises(ConnectorError) as caught:
-                await adapter_call(adapter, "youtrack_issue_search",
-                                   {"query": "Hit", "project": "0-2", "page_size": 5})
+        with patch("app.integrations.youtrack.MAX_RESPONSE_BYTES", 600), self.assertRaises(ConnectorError) as caught:
+            await adapter_call(adapter, "youtrack_issue_search",
+                               {"query": "Hit", "project": "0-2", "page_size": 5})
         self.assertEqual(caught.exception.code, "response_too_large")
 
     async def test_scoped_issue_search_budget_continuation_and_empty_end(self):

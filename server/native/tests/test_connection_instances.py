@@ -531,6 +531,50 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual(Grant(**old_format), grant)
 
+    async def test_standalone_grant_lookup_uses_one_checkout_and_observes_revocation(self):
+        for instance in (GITLAB_FIRST, GITLAB_SECOND, GITLAB_SOLO):
+            self.seed_gitlab(instance, instance, "fixture", marker=instance)
+        grant = dict(self.pairs())[GITLAB_FIRST]
+        with patch.object(self.store, "connect", wraps=self.store.connect) as checkout:
+            self.assertEqual(await self.service.instance_id_for_grant(grant), GITLAB_FIRST)
+            checkout.assert_called_once()
+        self.store.execute("UPDATE connections SET encrypted=NULL WHERE instance_id=?", (GITLAB_FIRST,))
+        with self.assertRaises(PermissionError):
+            await self.service.instance_id_for_grant(grant)
+        with self.assertRaises(HTTPException) as denied:
+            await self.service.resolve_grants("actor", [grant.id])
+        self.assertEqual(denied.exception.status_code, 403)
+
+    async def test_linked_slack_actor_resolves_with_the_current_snapshot_policy(self):
+        self.seed_user("owner", "owner@example.test")
+        self.seed_personal(PERSONAL_A, "owner", "Personal", "fixture")
+        self.store.execute(
+            "INSERT INTO users(id,kind,email,name,profile_eligible,profile_checked_at,created_at,updated_at) "
+            "VALUES(?,?,?,?,1,?,?,?)",
+            ("sender", "slack", "owner@example.test", "Sender", now(), now(), now()),
+        )
+        self.seed_gitlab(GITLAB_FIRST, "GitLab", "fixture", marker=GITLAB_FIRST)
+        pairs = dict(self.pairs("owner", shared_session=False, surface="web"))
+        grant, personal = pairs[GITLAB_FIRST], pairs[PERSONAL_A]
+        engine = create_async_engine(f"sqlite+aiosqlite:///{self.store.path}")
+        self.addAsyncCleanup(engine.dispose)
+        for allowed in (True, False):
+            if not allowed:
+                self.store.execute("UPDATE authentication_policy SET login_policy='local',revision=2 WHERE id=1")
+            async with async_sessionmaker(engine)() as db, db.begin():
+                for session in (None, db):
+                    with patch.object(self.store, "connect", wraps=self.store.connect) as checkout:
+                        if allowed:
+                            self.assertEqual(await self.service.resolve_grants("sender", [grant.id], db=session), [grant])
+                        else:
+                            with self.assertRaisesRegex(ConnectorError, "Sign in again"):
+                                await self.service.resolve_grants("sender", [grant.id], db=session)
+                        self.assertEqual(checkout.call_count, int(session is None))
+                    if allowed:
+                        with self.assertRaises(HTTPException) as denied:
+                            await self.service.resolve_grants("sender", [personal.id], db=session)
+                        self.assertEqual(denied.exception.status_code, 403)
+
     async def test_instance_lookup_is_async_current_and_never_borrows_another_slot(self):
         self.seed_gitlab(
             GITLAB_FIRST, "GitLab First", "synthetic-gitlab-token-first",
@@ -605,6 +649,40 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(PermissionError):
             await self.service.instance_id_for_grant(forged)
+
+    async def test_captured_binding_is_exact_short_lived_and_provides_the_credential_row(self):
+        from taskonaut.product_connections import instance_binding_for_grant, reuse_grant_binding
+
+        self.seed_gitlab(
+            GITLAB_FIRST, "GitLab First", "synthetic-token", marker="synthetic-authority-first",
+        )
+        grant = dict(self.pairs())[GITLAB_FIRST]
+        instance_id, binding = await instance_binding_for_grant(self.service, grant)
+        self.assertEqual(instance_id, GITLAB_FIRST)
+        self.assertIsNotNone(binding)
+        with reuse_grant_binding(binding), \
+                patch.object(self.store, "connect", wraps=self.store.connect) as checkout:
+            credentials = await self.service.credentials_for_grant(grant, authorize=AsyncMock())
+        self.assertEqual(credentials["token"], "synthetic-token")
+        self.assertEqual(checkout.call_count, 0)
+
+        tampered = replace(grant, policy={**grant.policy, "require_approval": True})
+        with reuse_grant_binding(binding), self.assertRaises(PermissionError):
+            await self.service.credentials_for_grant(tampered, authorize=AsyncMock())
+
+        with patch.object(self.store, "connect", wraps=self.store.connect) as checkout:
+            self.assertEqual(
+                (await self.service.credentials_for_grant(grant, authorize=AsyncMock()))["token"],
+                "synthetic-token",
+            )
+        self.assertEqual(checkout.call_count, 1)
+
+        self.store.execute(
+            "UPDATE connections SET encrypted=NULL,generation=generation+1 WHERE instance_id=?",
+            (GITLAB_FIRST,),
+        )
+        with self.assertRaises(PermissionError):
+            await self.service.credentials_for_grant(grant, authorize=AsyncMock())
 
     async def test_slack_installation_returns_one_exact_team_and_authority(self):
         bot = {

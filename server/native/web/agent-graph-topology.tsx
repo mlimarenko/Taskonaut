@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle, ArrowRightFromLine, ArrowRightToLine, Bot, Clock, Eye, EyeOff, FolderCode, GitBranch, GitPullRequest, Layers, List, Map as MapIcon,
-  MoveUpRight, Play, RotateCcw, Shapes, ShieldCheck, Split, Square, Terminal, Trash2, Waypoints, X, type LucideIcon,
+  Maximize, Minus, MoveUpRight, Play, Plus, RotateCcw, Shapes, ShieldCheck, Split, Square, Terminal, Trash2, Waypoints, X, type LucideIcon,
 } from "lucide-react"
 import { Button } from "@/components/ui"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -9,7 +9,7 @@ import { useI18n, formatNumber } from "./i18n"
 import { nodeKindLabelKeys } from "./agent-graph-fields-model"
 import { toolLabel } from "./tool-labels"
 import type { AgentGraphDefinitionOutput } from "./generated/api"
-import { planGraphTopology, captionTouchTarget, type TopologyRoute } from "./agent-graph-topology-layout"
+import { planGraphTopology, captionTouchTarget, overviewFitScale, type TopologyRoute } from "./agent-graph-topology-layout"
 import { useGraphConnection } from "./agent-graph-connection"
 import "./agent-graph-topology.css"
 
@@ -23,6 +23,8 @@ export type TopologyNode = {
   modelLabel: string
   kind?: TopologyKind
   step?: AgentGraphDefinitionOutput["nodes"][number]
+  inputCount?: number
+  outputCount?: number
   childSteps?: number
   /** The gate starts this process after approval; the graph itself stays read-only. */
   delivery?: string
@@ -91,8 +93,11 @@ function stepAction(node: TopologyNode, t: ReturnType<typeof useI18n>["t"]) {
   const { step, kind } = node
   if (!kind) return null
   if (step?.kind === "deterministic" && step.operation) return toolLabel(step.operation)
-  const action = step?.kind === "wait" ? step.wait.kind : kind
-  return t(`graphs.action.${action}`)
+  if (step?.kind === "wait") return t(`graphs.action.${step.wait.kind}`)
+  if ((kind === "agent" || kind === "decision") && node.modelLabel && node.modelLabel !== t(nodeKindLabelKeys[kind])) {
+    return node.modelLabel
+  }
+  return null
 }
 
 function ArrowMarker({ id, tone }: { id: string; tone?: string }) {
@@ -135,9 +140,29 @@ function routeTone(route: TopologyRoute) {
 
 type CanvasPan = { pointerId: number; x: number; y: number; left: number; top: number; moved: boolean }
 
+type ScrollViewport = { scrollLeft: number; scrollTop: number; scrollTo(options: ScrollToOptions): void }
+
+/**
+ * Overview scroll protocol. The capture must run before the shrunken plane
+ * clamps the viewport scroll; entering jumps to the top-left corner and
+ * leaving restores the saved position exactly once.
+ */
+export function captureOverviewScroll(viewport: ScrollViewport | null, saved: { current: ScrollToOptions | null }) {
+  if (viewport && !saved.current) saved.current = { left: viewport.scrollLeft, top: viewport.scrollTop }
+}
+
+export function applyOverviewScroll(viewport: ScrollViewport | null, active: boolean, saved: { current: ScrollToOptions | null }) {
+  if (!viewport) return
+  if (active) viewport.scrollTo({ left: 0, top: 0 })
+  else if (saved.current) {
+    viewport.scrollTo(saved.current)
+    saved.current = null
+  }
+}
+
 export function AgentGraphTopology({
   nodes, edges, entry, selected, active, visits, workbench = false, selectionDisabled = false,
-  mode = "transitions", view, showViewToggle = true, onSelect, onTraverse, actions, historyControls,
+  mode = "transitions", view, showViewToggle = true, onSelect, onTraverse, actions, historyControls, toolbarStart, toolbarEnd,
 }: {
   nodes: readonly TopologyNode[]
   edges: readonly TopologyEdge[]
@@ -160,6 +185,8 @@ export function AgentGraphTopology({
   onTraverse?: (transition: TopologyTransition) => void
   actions?: CanvasActions
   historyControls?: React.ReactNode
+  toolbarStart?: React.ReactNode
+  toolbarEnd?: React.ReactNode
 }) {
   const { t } = useI18n()
   const marker = `graph-arrow-${useId().replace(/:/g, "")}`
@@ -171,12 +198,16 @@ export function AgentGraphTopology({
   const diagramScroll = useRef<ScrollToOptions | null>(null)
   const drag = useRef<CanvasPan | null>(null)
   const [available, setAvailable] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(0)
   const [panning, setPanning] = useState(false)
   const [legendOpen, setLegendOpen] = useState(false)
-  const [emphasizeAction, setEmphasizeAction] = useState(false)
+  const [overview, setOverview] = useState(false)
+  const [zoom, setZoom] = useState(1)
+  const zoomCenter = useRef<{ x: number; y: number } | null>(null)
   const [viewChoice, setViewChoice] = useState<"diagram" | "list" | null>(null)
   const [highlightedRouteKey, setHighlightedRouteKey] = useState<string | null>(null)
   const [rovingTarget, setRovingTarget] = useState<string | null>(null)
+  const overviewScroll = useRef<ScrollToOptions | null>(null)
 
   useLayoutEffect(() => {
     const element = region.current
@@ -184,6 +215,8 @@ export function AgentGraphTopology({
     const measure = () => {
       const available = element.clientWidth
       if (available > 0) setAvailable(available)
+      const height = element.clientHeight
+      if (height > 0) setViewportHeight(height)
     }
     measure()
     const observer = new ResizeObserver(measure)
@@ -193,6 +226,9 @@ export function AgentGraphTopology({
 
   const isNarrow = available > 0 && available <= narrowBreakpoint
   const viewMode = view ?? viewChoice ?? (isNarrow ? "list" : "diagram")
+  // Derived, so a view switch drops the overview attribute and scale in the
+  // same render instead of waiting for the cleanup effect.
+  const overviewActive = overview && viewMode === "diagram"
   const editing = viewMode === "diagram" && mode === "transitions" ? actions : undefined
   const connection = useGraphConnection(canvas, region, selectionDisabled ? undefined : editing?.connect)
   const { link } = connection
@@ -203,15 +239,26 @@ export function AgentGraphTopology({
   const legendAction = legendOpen ? t("graphs.hideLegend") : t("graphs.showLegend")
 
   useLayoutEffect(() => {
-    if (viewMode !== "diagram" || !available || !canvas.current) return
+    if (viewMode !== "diagram" || overviewActive || !available || !canvas.current) return
     const { offsetLeft: left, offsetTop: top } = canvas.current
     diagramScroll.current ??= { left, top }
     region.current?.scrollTo(diagramScroll.current)
-  }, [available, viewMode])
+  }, [available, viewMode, overviewActive])
 
   useEffect(() => {
-    if (viewMode !== "diagram") setHighlightedRouteKey(null)
+    if (viewMode !== "diagram") {
+      setHighlightedRouteKey(null)
+      setOverview(false)
+      overviewScroll.current = null
+    }
   }, [viewMode])
+
+  // The overview starts at the top-left corner; leaving it returns to the
+  // position captured when the command was pressed.
+  useLayoutEffect(() => {
+    if (viewMode !== "diagram") return
+    applyOverviewScroll(region.current, overviewActive, overviewScroll)
+  }, [overviewActive, viewMode])
 
   const startPan = (event: React.PointerEvent<HTMLDivElement>) => {
     if (viewMode !== "diagram" || event.pointerType !== "mouse" || event.button !== 0 ||
@@ -253,6 +300,30 @@ export function AgentGraphTopology({
     nodes, edges, entry, available, selected, endLabel, touchTarget: captionTouchTarget,
     overrides: { nodeWidth: 248, nodeHeight: 96 },
   }), [nodes, edges, entry, available, selected, endLabel])
+  const fit = overviewFitScale(layout.width, layout.height, available, viewportHeight)
+  const scale = overviewActive ? fit : zoom
+  const minZoom = Math.min(fit, 0.25)
+  const overviewAction = t(overviewActive ? "graphs.restoreView" : "graphs.showWholeGraph")
+  const changeZoom = (next: number) => {
+    const viewport = region.current
+    if (!viewport || !canvas.current || (!overviewActive && next === zoom)) return
+    const frame = viewport.getBoundingClientRect(), box = canvas.current.getBoundingClientRect()
+    zoomCenter.current = {
+      x: (frame.left + viewport.clientWidth / 2 - box.left) / scale,
+      y: (frame.top + viewport.clientHeight / 2 - box.top) / scale,
+    }
+    overviewScroll.current = null
+    setOverview(false)
+    setZoom(next)
+  }
+  useLayoutEffect(() => {
+    const viewport = region.current, center = zoomCenter.current
+    if (!viewport || !center || !canvas.current) return
+    const frame = viewport.getBoundingClientRect(), box = canvas.current.getBoundingClientRect()
+    viewport.scrollBy(box.left - frame.left + center.x * scale - viewport.clientWidth / 2,
+      box.top - frame.top + center.y * scale - viewport.clientHeight / 2)
+    zoomCenter.current = null
+  }, [scale, overviewActive])
   // Only a selection change should reveal the rail. Background refreshes recreate actions and layout.
   useLayoutEffect(() => {
     if (!editable || !selected) return
@@ -440,33 +511,60 @@ export function AgentGraphTopology({
   const paintOrder = (route: TopologyRoute) => route === highlightedRoute ? 2 : route.direction ? 1 : 0
   const orderedSvgRoutes = [...routes].sort((a, b) => paintOrder(a) - paintOrder(b))
 
+  // Diagram-only tools (overview, legend) hide while a link is being drawn.
+  const showDiagramTools = viewMode === "diagram" && !link
   return <div ref={surface} className={`agent-graph-topology${workbench ? " agent-graph-topology-workbench" : ""}`}
     role="region" aria-label={t("graphs.topology")} data-connecting={link ? "true" : undefined}
-    data-emphasize-action={emphasizeAction || undefined} onKeyDown={event => {
+    onKeyDown={event => {
       if (event.key !== "Escape" || !legendOpen || event.defaultPrevented) return
       event.preventDefault()
       legendToggle.current?.focus({ preventScroll: true })
       setLegendOpen(false)
     }}>
-    <div className="agent-graph-topology-controls">
-      {showViewToggle && <div className="agent-graph-topology-view-toggle" role="group" aria-label={t("graphs.topology")}>
-        <Button type="button" size="sm" variant="ghost" aria-pressed={viewMode === "diagram"}
-          onClick={() => setViewChoice("diagram")}><MapIcon size={14} aria-hidden="true" /><span>{t("graphs.viewDiagram")}</span></Button>
-        <Button type="button" size="sm" variant="ghost" aria-pressed={viewMode === "list"}
-          onClick={() => setViewChoice("list")}><List size={14} aria-hidden="true" /><span>{t("graphs.viewList")}</span></Button>
-      </div>}
+    {(showViewToggle || toolbarStart || toolbarEnd || historyControls || showDiagramTools) && <div className="agent-graph-topology-controls">
+      <div className="agent-graph-topology-primary">
+        {toolbarStart}
+        {showViewToggle && <div className="agent-graph-topology-view-toggle" role="group" aria-label={t("graphs.topology")}>
+          <Button type="button" size="sm" variant="ghost" aria-pressed={viewMode === "diagram"}
+            onClick={() => setViewChoice("diagram")}><MapIcon size={14} aria-hidden="true" /><span>{t("graphs.viewDiagram")}</span></Button>
+          <Button type="button" size="sm" variant="ghost" aria-pressed={viewMode === "list"}
+            onClick={() => { setOverview(false); overviewScroll.current = null; setViewChoice("list") }}>
+            <List size={14} aria-hidden="true" /><span>{t("graphs.viewList")}</span></Button>
+        </div>}
+      </div>
       <div className="agent-graph-topology-options">
-        <Button type="button" size="sm" variant="ghost" aria-pressed={emphasizeAction}
-          onClick={() => setEmphasizeAction(value => !value)}>{t("graphs.emphasizeAction")}</Button>
-        {viewMode === "diagram" && !link && <Button ref={legendToggle} type="button" size="sm" variant="ghost"
+        {toolbarEnd}
+        {historyControls}
+        {showDiagramTools && <div className="agent-graph-zoom">
+          <Button type="button" size="sm" variant="ghost" aria-label={t("graphs.zoomOut")} title={t("graphs.zoomOut")}
+            disabled={scale <= minZoom} onClick={() => changeZoom(Math.max(minZoom, (Math.ceil(scale * 4) - 1) / 4))}>
+            <Minus aria-hidden="true" />
+          </Button>
+          <Button type="button" size="sm" variant="ghost" aria-label={t("graphs.resetZoom")} title={t("graphs.resetZoom")}
+            onClick={() => changeZoom(1)}>{formatNumber(scale, { style: "percent", maximumFractionDigits: 0 })}</Button>
+          <Button type="button" size="sm" variant="ghost" aria-label={t("graphs.zoomIn")} title={t("graphs.zoomIn")}
+            disabled={scale >= 2} onClick={() => changeZoom((Math.floor(scale * 4) + 1) / 4)}>
+            <Plus aria-hidden="true" />
+          </Button>
+        </div>}
+        {showDiagramTools && <Button type="button" size="sm" variant="ghost"
+          className="agent-graph-overview-toggle" aria-pressed={overviewActive} aria-label={overviewAction} title={overviewAction}
+          onClick={() => {
+            // Capture the reader's scroll before the shrunken plane clamps it.
+            captureOverviewScroll(region.current, overviewScroll)
+            setOverview(!overviewActive)
+          }}>
+          {overviewActive ? <RotateCcw size={14} aria-hidden="true" /> : <Maximize size={14} aria-hidden="true" />}
+          <span>{overviewAction}</span>
+        </Button>}
+        {showDiagramTools && <Button ref={legendToggle} type="button" size="sm" variant="ghost"
           className="agent-graph-legend-toggle" aria-label={legendAction} title={legendAction}
           aria-expanded={legendOpen} aria-controls={legendId} onClick={() => setLegendOpen(!legendOpen)}>
           {legendOpen ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
-          {t("graphs.legend")}
+          <span>{t("graphs.legend")}</span>
         </Button>}
-        {historyControls}
       </div>
-    </div>
+    </div>}
 
     {link && <div className="agent-graph-link-prompt" data-invalid={Boolean(linkError)}>
       <span role="status">{linkError ?? (link.target
@@ -510,12 +608,16 @@ export function AgentGraphTopology({
     </div>}
 
     <div ref={region} className="agent-graph-topology-viewport" data-view={viewMode} data-panning={panning || undefined}
+      data-overview={overviewActive ? "true" : undefined}
+      data-scaled={overviewActive || scale !== 1 ? "true" : undefined}
       role={viewMode === "diagram" ? "group" : undefined} aria-label={viewMode === "diagram" ? t("graphs.canvas") : undefined}
       tabIndex={viewMode === "diagram" ? 0 : undefined}
       onPointerDown={startPan} onPointerMove={movePan}
       onPointerUp={stopPan} onPointerCancel={stopPan} onLostPointerCapture={stopPan}
       onScroll={event => {
-        if (viewMode === "diagram") diagramScroll.current = { left: event.currentTarget.scrollLeft, top: event.currentTarget.scrollTop }
+        // The overview owns the scroll while active; do not let its clamped
+        // position overwrite the normal diagram memory.
+        if (viewMode === "diagram" && !overviewActive) diagramScroll.current = { left: event.currentTarget.scrollLeft, top: event.currentTarget.scrollTop }
       }}>{viewMode === "list"
       ? <ol className="agent-graph-topology-list">
         {layout.order.map(id => {
@@ -561,8 +663,10 @@ export function AgentGraphTopology({
           </li>
         })}
       </ol>
-      : <div className="agent-graph-pan-plane"><div ref={canvas} className="agent-graph-topology-canvas"
-        style={{ width: layout.width, height: layout.height }}>
+      : <div className="agent-graph-pan-plane"
+        style={scale === 1 && !overviewActive ? undefined : { width: layout.width * scale, height: layout.height * scale }}>
+        <div ref={canvas} className="agent-graph-topology-canvas"
+          style={{ width: layout.width, height: layout.height, transform: scale === 1 ? undefined : `scale(${scale})` }}>
         <svg width={layout.width} height={layout.height} aria-hidden="true" focusable="false">
           <defs>
             {routeTones.map(tone => <ArrowMarker key={tone} id={`${marker}-${tone}`} tone={tone} />)}
@@ -603,7 +707,10 @@ export function AgentGraphTopology({
             summary.mixed ? t("graphs.role.mixed") : null,
           ].filter(Boolean).join(" · ")
           const action = stepAction(node, t)
-          const detail = [roleText, kindText && kindText !== node.modelLabel ? kindText : null, node.modelLabel,
+          const detail = [roleText,
+            node.inputCount ? t("task.inputsCount", { count: node.inputCount }) : null,
+            node.outputCount ? t("task.outputsCount", { count: node.outputCount }) : null,
+            kindText && kindText !== node.modelLabel ? kindText : null, node.modelLabel,
             action !== node.label ? action : null, node.childSteps !== undefined ? t("graphs.inside", { count: node.childSteps }) : null,
             node.delivery ? t("graphs.deliveryBadge") : null,
             summary.unconfiguredCount > 0 ? t("graphs.role.unconfiguredCount", { count: summary.unconfiguredCount }) : null,

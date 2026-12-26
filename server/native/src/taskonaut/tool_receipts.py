@@ -6,8 +6,6 @@ a per-call value; a context variable carries it across those copies without
 adding a second run store or widening authority.
 """
 
-from __future__ import annotations
-
 from contextvars import ContextVar
 from typing import Any
 

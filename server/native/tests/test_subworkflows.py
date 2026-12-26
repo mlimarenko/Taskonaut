@@ -16,7 +16,7 @@ from cryptography.fernet import Fernet
 from fastapi import HTTPException
 from pydantic import ValidationError
 from pydantic_ai import Conversation, ConversationTypeAdapter
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from temporalio.exceptions import ApplicationError, ChildWorkflowError, WorkflowAlreadyStartedError
 
 from taskonaut.agent_graph_contracts import (
@@ -48,6 +48,7 @@ from taskonaut.agent_graph_models import (
     AgentGraphClosure,
     AgentGraphDraft,
     AgentGraphInvocation,
+    AgentGraphReservation,
     AgentGraphRun,
     AgentGraphVisit,
 )
@@ -281,6 +282,90 @@ class SubworkflowFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class SubworkflowCoreTests(SubworkflowFixture):
+    def test_projection_requires_a_single_item_and_every_success_mapping(self):
+        raw = subworkflow_node("child-graph").model_dump()
+        raw["outputs"] = ["results", "draft"]
+        for invalid in (
+            {"outputs": ["draft"]},
+            {"outputs": ["results", "draft", "other"]},
+            {"fan_out": subworkflow_node("child-graph", items=["one"]).fan_out},
+            {"terminal_maps": {"stop": raw["terminal_maps"]["stop"]}},
+            {"terminal_maps": {**raw["terminal_maps"], "other": {"outcome": "success"}}},
+        ):
+            with self.subTest(fields=invalid.keys()), self.assertRaises(ValidationError):
+                SubworkflowNode.model_validate({**raw, **invalid})
+
+    async def test_projected_outputs_bind_parent_inputs_and_replay_from_the_same_receipt(self):
+        fields = ("draft", "pending", "count", "note")
+        await self.publish(agent_graph("child-graph", require_item=False, outputs=fields))
+        caller = SubworkflowNode.model_validate({
+            **subworkflow_node("child-graph", terminal_maps={
+                "finish": SubworkflowTerminalMap(outcome="success", outputs=fields),
+                "stop": SubworkflowTerminalMap(outcome="failure"),
+            }).model_dump(),
+            "outputs": ("results", *fields),
+        })
+        check = ConditionNode(
+            id="check", label="Check projected values",
+            inputs={key: ReferenceBinding(node_id=caller.id, field=key) for key in fields},
+            predicate="draft == 'confirmed' and pending is False and count == 0 and note is None",
+            outcomes=("true", "false", "missing", "error"),
+            limits=NodeLimits(visits=1, inference_requests=0),
+        )
+        edges = (
+            AgentEdge(id="next", source_node_id=caller.id, on_outcome="done", target_node_id=check.id),
+            *(AgentEdge(id=f"check-{outcome}", source_node_id=check.id, on_outcome=outcome, target_node_id=None)
+              for outcome in check.outcomes),
+        )
+        scope, _ = await self.new_turn("root", root_graph("root", caller, (check,), edges))
+        await self.plan(scope)
+        item, = await self.invocations()
+        data = {"draft": "confirmed", "pending": False, "count": 0, "note": None}
+        await self.settle(item, NodeResult(outcome="done", summary="Confirmed", data=data))
+        joined = await self.join(scope)
+        self.assertEqual(joined.result.data["results"][0]["mapped_data"], data)
+        self.assertEqual(joined.result, (await self.join(scope)).result)
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id=scope.conversation_id)).decode()
+        await self.graphs.complete(scope, joined.result, conversation, SimpleNamespace(put=AsyncMock(return_value="ref")))
+        async with self.database.sessions() as db:
+            binding, _ = await self.graphs.binding(db, "root")
+        result = await self.graphs.execute_condition(replace(scope, graph=binding), "root")
+        self.assertEqual(result.outcome, "true")
+
+    async def test_authoring_rejects_reexporting_the_whole_child_result_as_a_scalar(self):
+        caller = subworkflow_node("child-graph")
+        for binding in (ReferenceBinding(node_id=caller.id, field="results"), LiteralBinding(value=["draft"])):
+            gate = ConditionNode(
+                id="gate", label="Check", inputs={"review": binding}, outputs=("review",),
+                predicate="len(review) == 1", outcomes=("true", "false", "missing", "error"),
+                limits=NodeLimits(visits=1, inference_requests=0),
+            )
+            edges = (
+                AgentEdge(id="next", source_node_id=caller.id, on_outcome="done", target_node_id=gate.id),
+                *(AgentEdge(id=f"gate-{outcome}", source_node_id=gate.id, on_outcome=outcome, target_node_id=None)
+                  for outcome in gate.outcomes),
+            )
+            definition = root_graph("root", caller, (gate,), edges)
+            with self.subTest(binding=binding.kind), self.assertRaises(HTTPException) as rejection:
+                await self.publish(definition)
+            self.assertEqual(rejection.exception.status_code, 422)
+            self.assertIn("cannot export non-scalar input 'review'", rejection.exception.detail)
+
+    async def test_failed_child_keeps_diagnostics_but_never_projects_a_success_value(self):
+        await self.publish(agent_graph("child-graph", require_item=False))
+        raw = subworkflow_node("child-graph").model_dump()
+        raw["outputs"] = ("results", "draft")
+        raw["terminal_maps"]["stop"]["outputs"] = ("draft",)
+        caller = SubworkflowNode.model_validate(raw)
+        scope, _ = await self.new_turn("root", root_graph("root", caller))
+        await self.plan(scope)
+        item, = await self.invocations()
+        await self.settle(item, NodeResult(outcome="failed", summary="Refused", data={"draft": "partial"}), "stop")
+        joined = await self.join(scope)
+        self.assertEqual(joined.result.outcome, "failed")
+        self.assertIsNone(joined.result.data["draft"])
+        self.assertEqual(joined.result.data["results"][0]["mapped_data"]["draft"], "partial")
+
     async def test_authoring_and_admission_share_cached_pinned_dependencies(self):
         await self.publish(agent_graph("cached-child", require_item=False))
         first = subworkflow_node("cached-child")
@@ -405,6 +490,20 @@ class SubworkflowCoreTests(SubworkflowFixture):
             invocation = await db.get(AgentGraphInvocation, plan.items[0].invocation_id)
             binding, _ = await self.graphs.binding(db, "root", invocation_id=invocation.id)
             child_scope = replace(scope, graph=binding, authority_id=invocation.authority_id)
+            with (patch.object(self.graphs, "_authorize_visit", wraps=self.graphs._authorize_visit) as visit,
+                  patch.object(self.graphs, "consumption", wraps=self.graphs.consumption) as consumption):
+                _, child_node, child_policy = await self.database._authorize_scope(child_scope, db=db)
+                self.assertEqual(child_node.id, binding.node_id)
+                self.assertIsNotNone(child_policy)
+                self.assertEqual(visit.await_count, 1)
+                self.assertEqual(consumption.await_count, 2)
+            with patch.object(self.graphs, "consumption", wraps=self.graphs.consumption) as consumption:
+                await self.graphs.authorize_authority(db, scope)
+                self.assertEqual(consumption.await_count, 1)
+            for counts, reason in (([(1, 0), (100000, 0)], "retained authority"), ([(100000, 0)], "finite graph visit")):
+                with (patch.object(self.graphs, "consumption", side_effect=counts),
+                      self.assertRaisesRegex(GraphBudgetExceeded, reason)):
+                    await self.database._authorize_scope(child_scope, db=db)
             for kind in ("tool", "model"):
                 async def reserve(target, identity, kind=kind):
                     result = await self.graphs.reserve(db, target, kind, identity, fingerprint=identity)
@@ -421,6 +520,82 @@ class SubworkflowCoreTests(SubworkflowFixture):
                     self.assertTrue(await reserve(scope, f"{kind}-parent-{index}"))
                 with self.assertRaisesRegex(GraphBudgetExceeded, "retained graph authority"):
                     await reserve(child_scope, f"{kind}-root-over")
+
+    async def test_child_authorization_checks_the_live_binding_without_loading_root_payloads(self):
+        await self.publish(agent_graph("child-graph"))
+        fan = subworkflow_node("child-graph", items=["a", "b"], max_concurrency=2)
+        scope, _ = await self.new_turn("root", root_graph("root", fan))
+        first, sibling = (await self.plan(scope)).items
+        prepared = await self.database.prepare("root", invocation_id=first.invocation_id)
+        child = prepared.scope
+        statements = []
+
+        def capture(_conn, _cursor, statement, _parameters, _context, _many):
+            if "taskonaut_agent_graph_admissions" in statement:
+                statements.append(statement)
+
+        engine = self.database.engine.sync_engine
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            await self.database.authorize_scope(child)
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+        self.assertEqual(len(statements), 1)
+        self.assertIn("taskonaut_agent_graph_admissions.manifest_digest", statements[0])
+        self.assertNotRegex(statements[0], r"taskonaut_agent_graph_admissions\.(manifest|routes)\b")
+        self.assertNotRegex(statements[0], r"taskonaut_agent_graph_invocations\.(inputs|result)\b")
+
+        for invalid in (
+            replace(child, authority_id=None),
+            replace(child, graph=None),
+            replace(child, authority_id=sibling.authority_id),
+            replace(child, graph=child.graph.model_copy(update={"run_id": "foreign"})),
+            replace(child, graph=child.graph.model_copy(update={"invocation_id": sibling.invocation_id})),
+        ):
+            with self.assertRaises(PermissionError):
+                await self.database.authorize_scope(invalid)
+
+        async with self.database.sessions.begin() as db:
+            invocation = await db.get(AgentGraphInvocation, first.invocation_id)
+            invocation.cursor = (await db.get(AgentGraphInvocation, sibling.invocation_id)).cursor
+        with self.assertRaisesRegex(PermissionError, "cursor is unavailable"):
+            await self.database.authorize_scope(child)
+
+    async def test_sibling_requests_compete_for_one_root_hold_and_rollback_the_loser(self):
+        await self.publish(agent_graph("child-graph"))
+        fan = subworkflow_node("child-graph", items=["a", "b"], max_concurrency=2)
+        scope, _ = await self.new_turn("root", root_graph("root", fan))
+        await self.plan(scope)
+        children = await self.invocations()
+        graphs = self.graphs
+        async with self.database.sessions() as db:
+            scopes = [
+                replace(scope, authority_id=child.authority_id,
+                        graph=(await graphs.binding(db, "root", invocation_id=child.id))[0])
+                for child in children
+            ]
+            allowance = (await graphs.authorize_authority(db, scope)).output_bytes
+
+        async def admit(child):
+            async with self.database.sessions.begin() as db:
+                return await graphs.admit_inference(
+                    db, child, {"model": MODEL}, {"request_key": child.authority_id}, product=False,
+                    logical_identity=child.authority_id, fingerprint=child.authority_id,
+                )
+
+        with self.assertRaisesRegex(PermissionError, "child invocation authority"):
+            await admit(replace(scopes[0], authority_id=scopes[1].authority_id))
+        with (patch.object(graphs, "lock_run", wraps=graphs.lock_run) as lock,
+              patch.object(graphs, "_authorize_visit", wraps=graphs._authorize_visit) as visit):
+            results = await asyncio.gather(*(admit(child) for child in scopes), return_exceptions=True)
+            self.assertEqual((lock.await_count, visit.await_count), (2, 3))
+        self.assertCountEqual([type(result) for result in results], [tuple, GraphBudgetExceeded])
+        winner = next(child for child, result in zip(scopes, results, strict=True) if isinstance(result, tuple))
+        async with self.database.sessions() as db:
+            rows = (await db.scalars(select(AgentGraphReservation))).all()
+            self.assertCountEqual([(row.kind, row.reserved_units, row.authority_id) for row in rows], [
+                ("model", 1, winner.authority_id), ("output", allowance, winner.authority_id),
+            ])
 
     async def test_child_output_cap_narrows_but_does_not_partition_the_root(self):
         child = agent_graph("child-graph")
@@ -549,6 +724,105 @@ class SubworkflowCoreTests(SubworkflowFixture):
         plan = await self.plan(scope)
         self.assertEqual(plan.graph, GraphReference(id="parent-graph", revision=1))
 
+    async def test_child_binding_skips_sibling_json_and_rejects_changed_pins(self):
+        await self.publish(agent_graph("child-graph"))
+        await self.publish(root_graph("parent-graph", subworkflow_node("child-graph", items=["a"])))
+        nested = subworkflow_node(
+            "parent-graph", items=["a"],
+            terminal_maps={
+                "finish": SubworkflowTerminalMap(outcome="success", outputs=("results",)),
+                "stop": SubworkflowTerminalMap(outcome="failure"),
+            },
+        )
+        scope, _ = await self.new_turn("root", root_graph("root", nested))
+        await self.plan(scope)
+        invocation, = await self.invocations()
+        closure_statements = []
+        payload_statements = []
+
+        def record(_conn, _cursor, statement, parameters, _context, _many):
+            normalized = " ".join(statement.split())
+            if "taskonaut_agent_graph_closures" not in normalized:
+                return
+            closure_statements.append((normalized, parameters))
+            if normalized.startswith(
+                "SELECT taskonaut_agent_graph_closures.definition, "
+                "taskonaut_agent_graph_closures.routes FROM taskonaut_agent_graph_closures ",
+            ):
+                payload_statements.append((normalized, parameters))
+
+        engine = self.database.engine.sync_engine
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            for _ in range(2):
+                async with self.database.sessions() as db:
+                    binding, node = await self.graphs.binding(db, "root", invocation_id=invocation.id)
+                    self.assertEqual(node.id, "fan")
+                    self.assertEqual(binding.graph, GraphReference(id="parent-graph", revision=1))
+            self.assertEqual(len(closure_statements), 4)
+            self.assertEqual(len(payload_statements), 2)
+            for _, parameters in payload_statements:
+                self.assertIn("parent-graph", parameters)
+                self.assertNotIn("child-graph", parameters)
+            closure_statements.clear()
+            payload_statements.clear()
+            async with self.database.sessions() as db:
+                admission = await db.get(AgentGraphAdmission, "root")
+                row = await db.get(AgentGraphInvocation, invocation.id)
+                pinned = await self.graphs._pinned_invocation_binding(
+                    db, admission, row, node, binding.visit,
+                )
+                self.assertEqual(pinned, binding)
+            self.assertEqual(len(closure_statements), 2)
+            self.assertEqual(len(payload_statements), 1)
+            self.assertNotIn("child-graph", payload_statements[0][1])
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        async with self.database.sessions() as db:
+            rows = {row.graph_id: row for row in (await db.scalars(select(AgentGraphClosure))).all()}
+            admission = await db.get(AgentGraphAdmission, "root")
+        target = rows["parent-graph"]
+        raw_definition = json.loads(target.definition)
+        raw_node = next(item for item in raw_definition["nodes"] if item["id"] == node.id)
+        self.assertEqual(binding.policy_digest, persisted_content_digest(json.dumps(raw_node)))
+        self.assertEqual(binding.revision_digest, target.revision_digest)
+        self.assertEqual(binding.manifest_digest, admission.manifest_digest)
+
+        def changed_definition(raw):
+            value = json.loads(raw)
+            value["name"] = value["name"] + "-changed"
+            return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+        tamper_cases = (
+            ("target depth", "parent-graph", "depth", lambda value: value + 1,
+             "The retained subworkflow closure changed."),
+            ("sibling depth", "child-graph", "depth", lambda value: value + 1,
+             "The retained subworkflow closure changed."),
+            ("target revision digest", "parent-graph", "revision_digest", lambda _: "0" * 64,
+             "The retained subworkflow closure changed."),
+            ("target definition digest", "parent-graph", "definition_digest", lambda _: "0" * 64,
+             "The retained subworkflow closure changed."),
+            ("target definition", "parent-graph", "definition", changed_definition,
+             "The pinned dependency content does not match its digest."),
+            ("target routes", "parent-graph", "routes", lambda _: "{",
+             "Persisted graph content is invalid."),
+        )
+        # The fixture's SQL triggers refuse updates to retained closures; drop
+        # that guard to simulate a tampered row and prove the reader refuses it.
+        async with self.database.engine.begin() as connection:
+            await connection.exec_driver_sql(
+                "DROP TRIGGER IF EXISTS taskonaut_agent_graph_closures_update_immutable",
+            )
+        for label, graph_id, field, mutate, message in tamper_cases:
+            with self.subTest(case=label):
+                async with self.database.sessions() as db:
+                    row = await db.get(AgentGraphClosure, ("root", graph_id, 1))
+                    setattr(row, field, mutate(getattr(row, field)))
+                    await db.flush()
+                    with self.assertRaises(PermissionError) as rejected:
+                        await self.graphs.binding(db, "root", invocation_id=invocation.id)
+                    self.assertEqual(str(rejected.exception), message)
+
     async def test_plan_is_idempotent_and_orders_frozen_inputs(self):
         await self.publish(agent_graph("child-graph"))
         scope, _ = await self.new_turn(
@@ -671,7 +945,8 @@ class SubworkflowCoreTests(SubworkflowFixture):
         for item, expected in zip(await self.invocations(), ("accepted", None), strict=True):
             async with self.database.sessions() as db:
                 binding, _ = await self.graphs.binding(db, "root", invocation_id=item.id)
-            result = await self.graphs.execute_condition(replace(scope, graph=binding), "root")
+            child_scope = replace(scope, graph=binding, authority_id=item.authority_id)
+            result = await self.graphs.execute_condition(child_scope, "root")
             self.assertEqual(result.data["head"], expected)
             await self.settle(item, result, f"check-{result.outcome}")
         joined = await self.join(scope)
@@ -2092,6 +2367,7 @@ class SubworkflowCoreTests(SubworkflowFixture):
             previous.output_digest = persisted_content_digest(payload)
             db.add(AgentGraphVisit(
                 turn_id="root", ordinal=99, node_id="draft", invocation_id=invocation.id,
+                authority_id=invocation.authority_id,
             ))
             row = await db.get(AgentGraphInvocation, invocation.id)
             row.cursor = 99
@@ -2451,6 +2727,83 @@ class SubworkflowWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls.count("taskonaut_join_subworkflow_v1"), 2)
         self.assertEqual(calls.count("taskonaut_save_answer_v1"), 1)
 
+    async def test_twenty_children_start_before_the_twenty_first_claims_a_released_slot(self):
+        plan = self.plan(count=21, max_concurrency=20)
+        invocation_ids = [item.invocation_id for item in plan.items]
+        ordered = NodeResult(
+            outcome="done", summary="joined in item order",
+            data={"results": [{"ordinal": index, "invocation_id": invocation_id}
+                              for index, invocation_id in enumerate(invocation_ids)]},
+        )
+        joins = [
+            SubworkflowJoin(complete=False, pending=tuple(invocation_ids)),
+            SubworkflowJoin(complete=False, pending=tuple(invocation_ids[1:])),
+            SubworkflowJoin(complete=True, result=ordered),
+        ]
+        started: list[str] = []
+        handle_ids: dict[FakeChild, str] = {}
+        wait_snapshots: list[list[str]] = []
+        started_twenty = asyncio.Event()
+        started_twenty_one = asyncio.Event()
+        release_first = asyncio.Event()
+        release_remaining = asyncio.Event()
+        slot_released = False
+
+        async def execute(name, *positional, **kwargs):
+            self.assertEqual(name, "taskonaut_join_subworkflow_v1")
+            return joins.pop(0)
+
+        async def start(*args, **kwargs):
+            invocation_id = kwargs["args"][2]
+            if len(started) == 20:
+                self.assertTrue(slot_released, "The 21st child started before a slot opened.")
+            started.append(invocation_id)
+            handle = FakeChild(result={"status": "invocation_complete"})
+            handle_ids[handle] = invocation_id
+            if len(started) == 20:
+                started_twenty.set()
+            elif len(started) == 21:
+                started_twenty_one.set()
+            return handle
+
+        async def wait(tasks, *, return_when):
+            nonlocal slot_released
+            self.assertEqual(return_when, asyncio.FIRST_COMPLETED)
+            snapshot = [handle_ids[task] for task in tasks]
+            wait_snapshots.append(snapshot)
+            if len(wait_snapshots) == 1:
+                self.assertEqual(snapshot, invocation_ids[:20])
+                self.assertEqual(started, invocation_ids[:20])
+                await release_first.wait()
+                slot_released = True
+                return [tasks[0]], tasks[1:]
+            self.assertEqual(snapshot, invocation_ids[1:])
+            await release_remaining.wait()
+            return list(tasks), set()
+
+        with (
+            patch("taskonaut.workflow.workflow.execute_activity", side_effect=execute),
+            patch("taskonaut.workflow.workflow.start_child_workflow", side_effect=start),
+            patch("taskonaut.workflow.workflow.wait", side_effect=wait),
+            patch("taskonaut.workflow.workflow.info",
+                  return_value=SimpleNamespace(task_queue="queue")),
+        ):
+            dispatch = asyncio.create_task(
+                self.workflow("a" * 64).dispatch_subworkflow_children(self.scope(), plan),
+            )
+            await asyncio.wait_for(started_twenty.wait(), timeout=5)
+            self.assertEqual(started, invocation_ids[:20])
+            self.assertFalse(started_twenty_one.is_set())
+            release_first.set()
+            await asyncio.wait_for(started_twenty_one.wait(), timeout=5)
+            self.assertEqual(started, invocation_ids)
+            self.assertEqual(len(wait_snapshots), 2)
+            release_remaining.set()
+            join = await asyncio.wait_for(dispatch, timeout=5)
+        self.assertEqual(join, SubworkflowJoin(complete=True, result=ordered))
+        self.assertEqual(join.result.data, ordered.data)
+        self.assertEqual(joins, [])
+
     async def test_later_join_dispatches_durable_rework_identity(self):
         retry_id = f"{99:064x}"
         plan = self.plan(count=1, max_concurrency=1)
@@ -2591,6 +2944,123 @@ class SubworkflowWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("taskonaut_fail_graph_invocation_v1", calls)
         self.assertNotIn("taskonaut_fail_turn_v1", calls)
         self.assertNotIn("taskonaut_stopped_turn_v1", calls)
+
+    def test_subtree_footprint_carries_agent_connector_and_capability_grants_across_nested_subworkflows(self):
+        from taskonaut.agent_graph_contracts import (
+            ConnectorToolRef,
+            GraphAuthorityPolicy,
+            GraphCapabilityAdmission,
+            GraphCapabilityState,
+            GraphLimits,
+            PinnedGraphClosure,
+            PinnedGraphDependency,
+            persisted_content_digest,
+        )
+        from taskonaut.agent_graph_service import AgentGraphs, _closure_digest
+
+        def pin_dep(defn: AgentGraphDefinition, *, depth: int) -> PinnedGraphDependency:
+            raw = defn.model_dump(mode="json")
+            digest = persisted_content_digest(json.dumps(raw, sort_keys=True, separators=(",", ":")))
+            return PinnedGraphDependency(
+                graph=GraphReference(id=defn.id, revision=1),
+                revision_digest="a" * 64,
+                definition_digest=digest,
+                depth=depth,
+                definition=raw,
+                routes={},
+            )
+
+        leaf = AgentGraphDefinition(
+            id="leaf-specialist",
+            name="Leaf specialist",
+            entry_node_id="worker",
+            nodes=(
+                AgentNode(
+                    id="worker",
+                    label="Worker",
+                    selection={"model": "flash"},
+                    tools=(
+                        ConnectorToolRef(operation="gitlab_repository_file", grant_id="grant-gitlab", required=True),
+                        ConnectorToolRef(operation="gitlab_job_logs", grant_id="grant-optional-missing", required=False),
+                    ),
+                    outcomes=("done",),
+                    limits={"visits": 1, "inference_requests": 4, "deadline_seconds": 120},
+                ),
+            ),
+            edges=(AgentEdge(id="finish", source_node_id="worker", on_outcome="done", target_node_id=None),),
+        )
+        mid = AgentGraphDefinition(
+            id="mid-orchestrator",
+            name="Mid orchestrator",
+            entry_node_id="fan",
+            nodes=(
+                subworkflow_node(
+                    "leaf-specialist",
+                    1,
+                    items=["a", "b"],
+                    max_concurrency=2,
+                    terminal_maps={"finish": SubworkflowTerminalMap(outcome="success")},
+                ),
+            ),
+            edges=(
+                AgentEdge(id="ok", source_node_id="fan", on_outcome="done", target_node_id=None),
+                AgentEdge(id="err", source_node_id="fan", on_outcome="failed", target_node_id=None),
+            ),
+        )
+        dep_mid = pin_dep(mid, depth=1)
+        dep_leaf = pin_dep(leaf, depth=2)
+        closure = PinnedGraphClosure(
+            digest=_closure_digest((dep_mid, dep_leaf)),
+            dependencies=(dep_mid, dep_leaf),
+        )
+        capability = GraphCapabilityAdmission(
+            capabilities=(
+                GraphCapabilityState(
+                    graph_id="leaf-specialist", revision=1, node_id="worker", kind="connector",
+                    operation="gitlab_repository_file", required=True, admissible=True, grant_id="grant-gitlab",
+                ),
+                GraphCapabilityState(
+                    graph_id="leaf-specialist", revision=1, node_id="worker", kind="connector",
+                    operation="gitlab_repository_tree", required=False, admissible=True, grant_id="grant-default-read",
+                ),
+                GraphCapabilityState(
+                    graph_id="leaf-specialist", revision=1, node_id="worker", kind="connector",
+                    operation="gitlab_job_logs", required=False, admissible=False, grant_id="grant-optional-missing",
+                ),
+            ),
+            blocked_operations=("gitlab_job_logs",),
+        )
+        graphs = AgentGraphs(SimpleNamespace())
+        models, tools, grants = graphs._subtree_footprint(closure, dep_mid, capability=capability)
+        self.assertEqual(models, {"flash"})
+        self.assertEqual(tools, {"gitlab_repository_file", "gitlab_repository_tree"})
+        self.assertEqual(grants, {"grant-gitlab", "grant-default-read"})
+        self.assertNotIn("grant-optional-missing", grants)
+
+        parent_policy = GraphAuthorityPolicy(
+            models=("flash",),
+            tools=("gitlab_repository_file", "gitlab_repository_tree", "youtrack_issue_claim"),
+            capability_pins=(),
+            grants=("grant-gitlab", "grant-default-read", "grant-unrelated-youtrack"),
+            deadline=datetime(2026, 12, 20, tzinfo=UTC),
+            visits=32, transitions=32, model_steps=64, inference_requests=64, tool_calls=128,
+            output_bytes=1024 * 1024,
+        )
+        narrowed = graphs._narrowed_policy(
+            parent_policy, (models, tools, grants), datetime(2026, 12, 20, tzinfo=UTC), GraphLimits(),
+        )
+        self.assertEqual(narrowed.grants, ("grant-default-read", "grant-gitlab"))
+        self.assertNotIn("grant-unrelated-youtrack", narrowed.grants)
+        repair = parent_policy.model_copy(update={"tools": ("gitlab_repository_file",)})
+        footprint = graphs._subtree_footprint(closure, dep_mid, capability, parent=repair)
+        self.assertEqual(footprint[1:], ({"gitlab_repository_file"}, {"grant-gitlab"}))
+        denied = repair.model_copy(update={"tools": ()})
+        with self.assertRaises(HTTPException) as refusal:
+            graphs._narrowed_policy(
+                denied, graphs._subtree_footprint(closure, dep_mid, capability, parent=denied),
+                denied.deadline, GraphLimits(),
+            )
+        self.assertEqual(refusal.exception.status_code, 403)
 
 
 if __name__ == "__main__":

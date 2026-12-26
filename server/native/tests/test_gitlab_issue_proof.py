@@ -8,12 +8,17 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
+from unittest.mock import patch
 
+from app.connector_errors import ConnectorError
 from app.connectors import SCOPED_ADAPTERS
-from app.gitlab import GitLab
-from app.youtrack_tools import CLAIM_OPERATION
+from app.integrations.gitlab import REFRESH_OPERATION, GitLab
+from app.integrations.youtrack import CLAIM_OPERATION, STOP_OPERATION
 from cryptography.fernet import Fernet
+from sqlalchemy import event
 
+from taskonaut.agent_graph_contracts import GraphBinding, GraphReference
 from taskonaut.connections import scoped_operation_name
 from taskonaut.connector_effects import (
     ConnectorBinding,
@@ -23,12 +28,22 @@ from taskonaut.connector_effects import (
 )
 from taskonaut.contracts import ExecutionContext, Grant, RunScope
 from taskonaut.database import Database
-from taskonaut.gitlab_issue_proof import claimed_issue_key, published_issue_key
+from taskonaut.delegation_models import DelegatedSession
+from taskonaut.integrations.gitlab_issue_proof import (
+    claimed_issue_key,
+    published_issue_key,
+    require_refresh_authority,
+    require_refresh_origin,
+)
+from taskonaut.goal_contracts import GoalContractSnapshot
 from taskonaut.models import Base, Connection, Effect, Session, Turn, User
 from taskonaut.product_connections import ProductConnections
 from taskonaut.product_connector_execution import CanonicalConnectorExecution
 from taskonaut.security import Security
 from taskonaut.settings import Settings
+from taskonaut.target_claim_models import TargetClaim
+from taskonaut.integrations.targets import connector_claim_target
+from taskonaut.integrations.youtrack_claim import claim_fence
 
 PROJECT = "9876"
 IID = 7
@@ -139,7 +154,10 @@ class FakeConnections(ProductConnections):
         return {"base_url": "https://gitlab.example", "account_scope": "full", "token": "token"}
 
 
-class ProofFixture(unittest.IsolatedAsyncioTestCase):
+class ProofFixtureBase(unittest.IsolatedAsyncioTestCase):
+    gitlab_policy: ClassVar[dict] = GITLAB_POLICY
+    youtrack_policy: ClassVar[dict] = YOUTRACK_POLICY
+
     async def asyncSetUp(self):
         directory = tempfile.TemporaryDirectory(prefix="gitlab-issue-proof-")
         self.addCleanup(directory.cleanup)
@@ -152,22 +170,22 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
         )
         self.gitlab_grant = Grant(
             id="git-grant", kind="gitlab", revision=1, credential="git-sealed",
-            read_only=False, policy=GITLAB_POLICY,
+            read_only=False, policy=self.gitlab_policy,
         )
         self.youtrack_grant = Grant(
             id="yt-grant", kind="youtrack", revision=1, credential="yt-sealed",
-            read_only=False, policy=YOUTRACK_POLICY,
+            read_only=False, policy=self.youtrack_policy,
         )
         self.original_grants = sorted([
             self.gitlab_grant,
             self.youtrack_grant,
             Grant(id="orig-extra", kind="gitlab", revision=1, credential="orig-sealed",
-                  read_only=True, policy=GITLAB_POLICY),
+                  read_only=True, policy=self.gitlab_policy),
         ], key=lambda grant: grant.id)
         self.extra_grants = [
             Grant(id=f"extra-{index}", kind=("gitlab" if index % 2 else "youtrack"),
                   revision=1 + index, credential=f"extra-sealed-{index}", read_only=True,
-                  policy=GITLAB_POLICY if index % 2 else YOUTRACK_POLICY)
+                  policy=self.gitlab_policy if index % 2 else self.youtrack_policy)
             for index in range(1, 7)
         ]
         self.live_grants = sorted(
@@ -237,7 +255,7 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
             db.add(Turn(
                 id="reader", session_id="session", actor_id="actor", model="test",
                 status="running", request_key="reader", request_fingerprint="reader",
-                prompt="reader", workflow_id="reader",
+                prompt=self.security.seal("reader"), workflow_id="reader",
                 connections=json.dumps([g.id for g in self.live_grants]),
             ))
 
@@ -264,7 +282,7 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
                             arguments=None, fingerprint=None):
         binding = evidence.binding
         tool_name = scoped_operation_name(
-            "youtrack" if binding.grant_id == self.youtrack_grant.id else "gitlab",
+            next(g.kind for g in self.live_grants if g.id == binding.grant_id),
             binding.grant_id, binding.operation,
         )
         async with self.database.sessions.begin() as db:
@@ -299,13 +317,14 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
         )
 
     async def seed_claim(self, *, scope=None, call_id=None, key=ISSUE_KEY,
-                         issue=ISSUE, project=PROJECT_TRACKER, grant=None, with_host=True):
+                         issue=ISSUE, project=PROJECT_TRACKER, grant=None, with_host=True,
+                         comment_id="7-10"):
         scope = scope or self.root_scope
         grant = grant or self.youtrack_grant
         value = {
             "issue_id": issue, "id_readable": key, "project": {"id": project},
             "state": "In Progress", "session_id": scope.session_id,
-            "comment_id": "7-10", "claim_turn_id": scope.turn_id,
+            "comment_id": comment_id, "claim_turn_id": scope.turn_id,
         }
         binding = self.binding(
             CLAIM_OPERATION, grant.id, scope=scope,
@@ -318,7 +337,7 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
                 "payload": {"text": "claim"},
                 "before": {"State": "Open"}, "desired": {"State": "In Progress"},
             },
-            acknowledgement={"comment_id": "7-10"}, readback=value,
+            acknowledgement={"comment_id": comment_id}, readback=value,
             host_value=value if with_host else None,
         )
         await self.seed_evidence(evidence=evidence)
@@ -422,12 +441,175 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
         await self.seed_commit(call_id="call-initial-commit", with_host=initial_host)
         await self.seed_merge_request(with_host=mr_host)
 
+    async def seed_stop(self):
+        binding = self.binding(STOP_OPERATION, self.youtrack_grant.id, call_id="stop-root")
+        args = {"issue_id": ISSUE, "project": PROJECT_TRACKER}
+        payload = {"query": "State: Open", "issues": [{"id": ISSUE}]}
+        value = {"issue_id": ISSUE, "id_readable": ISSUE_KEY, "project": {"id": PROJECT_TRACKER},
+                 "state": "Open", "session_id": "session", "comment_id": "7-11"}
+        evidence = self.evidence(
+            binding, dispatch={"method": "POST", "path": "/api/commands", "payload": payload,
+                               "before": {"issue_id": ISSUE, "project_id": PROJECT_TRACKER},
+                               "desired": {"Agent": "taskonaut", "Agent Session": "session",
+                                           "Agent Host": "host", "State": "Open"}},
+            acknowledgement={"comment_id": "7-11"}, readback=value, host_value=value,
+        )
+        evidence.dispatch.claim_targets = (connector_claim_target(
+            STOP_OPERATION, args, grant_id=self.youtrack_grant.id, provider="youtrack"),)
+        target, digest = claim_fence(self.youtrack_grant.id, ISSUE, "7-10")
+        await self.database.target_claims.reserve_once(
+            self.root_scope, target=target, effect="write", intent=STOP_OPERATION, digest=digest,
+        )
+        await self.seed_evidence(evidence=evidence, arguments=json.dumps(args))
+        return binding, evidence
+
     async def prove(self, merge_request=None):
         return await published_issue_key(
             self.database, self.scope, self.gitlab_grant,
             {"project_id": PROJECT, "iid": IID, "require_repair_branch": True},
             merge_request or self.merge_request(),
         )
+
+
+    async def stop_after_publication(self):
+        async with self.database.sessions.begin() as db:
+            root = await db.get(Turn, "root")
+            root.status, root.result_accepted = "stopped", None
+        binding, evidence = await self.seed_stop()
+        async with self.database.sessions.begin() as db:
+            for operation, grant_id, call_id, second in (
+                (CLAIM_OPERATION, self.youtrack_grant.id, "claim-root", "00"),
+                ("gitlab_create_commit", self.gitlab_grant.id, "call-initial-commit", "01"),
+                ("gitlab_create_merge_request", self.gitlab_grant.id, "call-merge-request", "02"),
+                (STOP_OPERATION, self.youtrack_grant.id, "stop-root", "03"),
+            ):
+                effect = await db.get(Effect, self.binding(operation, grant_id, call_id=call_id).effect_id())
+                effect.created_at = effect.settled_at = f"2026-12-16T00:00:{second}+00:00"
+        return binding, evidence
+
+
+class ProofFixture(ProofFixtureBase):
+    async def test_stopped_publication_requires_exact_ordered_release_and_no_uncertainty(self):
+        await self.seed_proof()
+        binding, evidence = await self.stop_after_publication()
+        await self.seed_claim(scope=self.scope, comment_id="7-20")
+        args = {"project_id": PROJECT, "iid": IID, "mr_id": MR_ID, "source_branch": self.branch,
+                "target_branch": "main", "source_sha": INITIAL, "target_sha": REPAIRED}
+        await require_refresh_origin(self.database, self.scope, self.gitlab_grant, args, self.merge_request())
+        self.assertEqual(await self.prove(), ISSUE_KEY)
+        async with self.database.sessions.begin() as db:
+            original = await db.get(Session, "session")
+            original.visibility, original.active_turn = "shared", None
+            db.add(Session(id="private-reader", owner_id="actor", model="test",
+                           visibility="private", surface="web", status="running", active_turn="reader"))
+            await db.flush()
+            (await db.get(Turn, "reader")).session_id = "private-reader"
+        # A fresh private turn retains its own claim; the old session may be shared.
+        original_scope = self.scope
+        self.scope = replace(self.scope, session_id="private-reader")
+        await self.seed_claim(scope=self.scope, call_id="private-claim", comment_id="7-21")
+        await require_refresh_origin(self.database, self.scope, self.gitlab_grant, args, self.merge_request())
+        async with self.database.sessions.begin() as db:
+            (await db.get(Session, "session")).visibility = "private"
+            (await db.get(Session, "session")).active_turn = "reader"
+            (await db.get(Turn, "reader")).session_id = "session"
+        self.scope = original_scope
+        async with self.database.sessions.begin() as db:
+            (await db.get(Effect, binding.effect_id())).resolution = None
+        with self.assertRaises(ConnectorError) as refused:
+            await require_refresh_origin(self.database, self.scope, self.gitlab_grant, args, self.merge_request())
+        self.assertEqual(refused.exception.code, "unverified_origin")
+        self.assertIs(refused.exception.dispatched, False)
+        for change in (
+            {"acknowledgement": None},
+            {"acknowledgement": {"comment_id": "7-12"}},
+            {"host_result": None},
+            {"readbacks": [{**evidence.readbacks[0], "issue_id": "9-10"}]},
+            {"manual": [{"decision": "confirmed"}]},
+            {"binding": evidence.binding.model_copy(update={"operation": CLAIM_OPERATION})},
+            {"binding": evidence.binding.model_copy(update={
+                "scope": replace(self.root_scope, execution_context=ExecutionContext("shared", "web"))})},
+            {"observations": [ConnectorObservation(outcome="unknown", basis="current_state",
+                                                    observed_at="2026-12-16T00:00:00Z")]},
+        ):
+            async with self.database.sessions.begin() as db:
+                row = await db.get(Effect, binding.effect_id())
+                row.resolution = self.security.seal(evidence.model_copy(update=change).model_dump_json())
+            with self.assertRaises(ConnectorError):
+                await require_refresh_origin(self.database, self.scope, self.gitlab_grant, args, self.merge_request())
+        async with self.database.sessions.begin() as db:
+            row = await db.get(Effect, binding.effect_id())
+            row.resolution = self.security.seal(evidence.model_dump_json())
+        target, _ = claim_fence(self.youtrack_grant.id, ISSUE, "7-10")
+        for field, altered in (
+            ("target", target + "-substituted"),
+            ("state", "settled"),
+            ("intent", CLAIM_OPERATION),
+            ("effect", "publish"),
+            ("digests", json.dumps([{"effect": "write", "digest": "0" * 64}])),
+            ("turn_id", "reader"),
+            ("session_id", "private-reader"),
+            ("actor_id", "other"),
+        ):
+            async with self.database.sessions.begin() as db:
+                fence = await db.get(TargetClaim, target)
+                original = getattr(fence, field)
+                setattr(fence, field, altered)
+            with self.subTest(field=field):
+                self.assertIsNone(await self.prove())
+            async with self.database.sessions.begin() as db:
+                fence = await db.get(TargetClaim, altered if field == "target" else target)
+                setattr(fence, field, original)
+        other_target, other_digest = claim_fence(self.youtrack_grant.id, ISSUE, "7-99")
+        async with self.database.sessions.begin() as db:
+            fence = await db.get(TargetClaim, target)
+            original_digests = fence.digests
+            fence.target = other_target
+            fence.digests = json.dumps([{"effect": "write", "digest": other_digest}])
+        self.assertIsNone(await self.prove())
+        async with self.database.sessions.begin() as db:
+            fence = await db.get(TargetClaim, other_target)
+            fence.target, fence.digests = target, original_digests
+        async with self.database.sessions.begin() as db:
+            row = await db.get(Effect, binding.effect_id())
+            row.resolution = self.security.seal(evidence.model_dump_json())
+            row.created_at = "2026-12-15T00:00:00+00:00"
+        self.assertIsNone(await self.prove())
+        async with self.database.sessions.begin() as db:
+            row = await db.get(Effect, binding.effect_id())
+            row.created_at = "2026-12-16T00:00:03+00:00"
+            row.state = "failed"
+        self.assertIsNone(await self.prove())
+        async with self.database.sessions.begin() as db:
+            row = await db.get(Effect, binding.effect_id())
+            row.state = "confirmed"
+            db.add(Turn(id="child", session_id="session", actor_id="actor", model="test",
+                        status="running", parent_turn="root", request_key="child",
+                        request_fingerprint="child", prompt="child", workflow_id="child"))
+        self.assertIsNone(await self.prove())
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, "child")).status = "stopped"
+            db.add(Session(id="delegated", owner_id="actor", model="test", visibility="private", surface="web"))
+            await db.flush()
+            (await db.get(Turn, "child")).session_id = "delegated"
+            db.add(DelegatedSession(
+                session_id="delegated", parent_session_id="session", parent_turn_id="root",
+                initial_turn_id="child", actor_id="actor", tool_call_id="delegate", fingerprint="a" * 64,
+                grants="[]", depth=1, name="child", avatar=0,
+            ))
+        self.assertEqual(await self.prove(), ISSUE_KEY)
+        async with self.database.sessions.begin() as db:
+            db.add(Effect(
+                id="child-write", session_id="delegated", turn_id="child", actor_id="actor",
+                tool_name="write", arguments=self.security.seal("{}"), fingerprint="f" * 64, state="failed",
+            ))
+        self.assertIsNone(await self.prove())
+        async with self.database.sessions.begin() as db:
+            (await db.get(Effect, "child-write")).state = "not_dispatched"
+        self.assertEqual(await self.prove(), ISSUE_KEY)
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, "root")).result_accepted = True
+        self.assertIsNone(await self.prove())
 
     async def test_generated_branch_only_uses_its_own_turn_claim(self):
         await self.seed_claim()
@@ -437,6 +619,104 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await claimed_issue_key(self.database, changed))
         await self.seed_claim(call_id="other-claim", key="ABC-10")
         self.assertIsNone(await claimed_issue_key(self.database, self.root_scope))
+
+    async def test_refresh_requires_exact_active_claim_and_original_commit(self):
+        await self.seed_proof()
+        mr = self.merge_request()
+        args = {
+            "project_id": PROJECT, "iid": IID, "mr_id": MR_ID, "source_branch": self.branch,
+            "target_branch": "main", "source_sha": INITIAL, "target_sha": REPAIRED,
+        }
+
+        async def verify(**changes):
+            await require_refresh_origin(self.database, self.scope, self.gitlab_grant, args, {**mr, **changes})
+
+        with self.assertRaises(ConnectorError) as refused:
+            await verify()
+        self.assertEqual(refused.exception.code, "unverified_origin")
+        self.assertIs(refused.exception.dispatched, False)
+        await self.seed_claim(scope=self.scope)
+        await verify()
+        for changes in ({"description": ""}, {"id": MR_ID + 1}, {"sha": REPAIRED},
+                        {"source_branch": "taskonaut/ABC-9-impostor"}, {"target_branch": "other"}):
+            with self.subTest(changes=changes), self.assertRaises(ConnectorError):
+                await verify(**changes)
+        target, digest = claim_fence(self.youtrack_grant.id, ISSUE, "7-10")
+        await self.database.target_claims.reserve_once(
+            self.scope, target=target, intent="youtrack_issue_stop", effect="write", digest=digest,
+        )
+        with self.assertRaises(ConnectorError):
+            await verify()
+
+    def refresh_scope(self):
+        grant = self.gitlab_grant
+        goal = GoalContractSnapshot.model_validate({
+            "session_id": self.scope.session_id, "generation": 1, "objective": "Finish the change.",
+            "terms": {
+                "version": 1, "allowed_targets": [f"grant:{grant.id}"], "allowed_effects": ["read", "write", "publish"],
+                "deadline": None, "acceptance_phase": "source",
+                "acceptance_policy": {"kind": "delivery", "grant_id": grant.id,
+                                      "project_id": PROJECT, "target_branch": "main"},
+            },
+        })
+        graph = GraphBinding(
+            run_id=self.scope.turn_id, graph=GraphReference(id="delivery", revision=1),
+            revision_digest="1" * 64, manifest_digest="2" * 64, policy_digest="3" * 64, node_id="refresh", visit=4,
+        )
+        return replace(self.scope, graph=graph, goal_contract=goal, goal_generation=1,
+                       authority_id=self.database.graphs.root_authority_identity(self.scope.turn_id))
+
+    async def test_refresh_only_in_reviewed_private_root_and_same_branch_fence(self):
+        scope, grant = self.refresh_scope(), self.gitlab_grant
+        args = {"project_id": PROJECT, "source_branch": self.branch, "target_branch": "main", "target_sha": REPAIRED}
+        require_refresh_authority(scope, grant, args)
+        with self.assertRaisesRegex(PermissionError, "deterministic host"):
+            await self.service.execution.tool(scope, grant, REFRESH_OPERATION, args, ctx=object())
+        for changed in (replace(scope, visibility="shared"), replace(scope, surface="slack"),
+                        replace(scope, goal_contract=None), replace(scope, goal_generation=2),
+                        replace(scope, authority_id="4" * 64), replace(scope, acceptance_review_id="review"),
+                        replace(scope, graph=scope.graph.model_copy(update={"invocation_id": "5" * 64}))):
+            with self.assertRaises(PermissionError):
+                require_refresh_authority(changed, grant, args)
+        for overrides in ({"target_branch": "other"}, {"project_id": "123"}):
+            with self.assertRaises(PermissionError):
+                require_refresh_authority(scope, grant, {**args, **overrides})
+        self.assertEqual(
+            connector_claim_target(REFRESH_OPERATION, args, grant_id=grant.id, provider="gitlab"),
+            connector_claim_target("gitlab_create_commit", {"project_id": PROJECT, "branch": self.branch},
+                                   grant_id=grant.id, provider="gitlab"),
+        )
+
+    async def test_refresh_continues_history_only_with_ordered_parents_and_own_ack(self):
+        scope, grant = self.refresh_scope(), self.gitlab_grant
+        await self.seed_proof()
+        await self.seed_claim(scope=scope)
+        binding = self.binding(REFRESH_OPERATION, grant.id, scope=scope,
+                               run_id=scope.root_run_id, call_id=f"visit_{scope.graph.visit}")
+        args = {
+            "project_id": PROJECT, "iid": IID, "mr_id": MR_ID, "source_branch": self.branch,
+            "target_branch": "main", "source_sha": INITIAL, "target_sha": "d" * 40,
+        }
+        name = scoped_operation_name("gitlab", grant.id, REFRESH_OPERATION)
+        fingerprint = hashlib.sha256(f"{name}:{json.dumps(args, sort_keys=True)}".encode()).hexdigest()
+        desired = {**args, "sha": REPAIRED, "tree_sha": "e" * 40}
+        result = {**desired, "target_current": True, "project_path": "group/project",
+                  "parent_ids": [INITIAL, args["target_sha"]]}
+        evidence = self.evidence(
+            binding, dispatch={"method": "POST", "path": "/group/project.git/git-receive-pack",
+                               "before": args, "payload": desired, "desired": desired},
+            acknowledgement=desired, readback=result, host_value=result,
+        )
+        await self.seed_evidence(evidence=evidence, arguments=json.dumps(args), fingerprint=fingerprint)
+        mr = self.merge_request(sha=REPAIRED)
+        self.assertEqual(await self.prove(mr), ISSUE_KEY)
+        reversed_parents = {**result, "parent_ids": list(reversed(result["parent_ids"]))}
+        for change in ({"acknowledgement": None}, {"host_result": None},
+                       {"readbacks": [reversed_parents], "host_result": {"value": reversed_parents}}):
+            async with self.database.sessions.begin() as db:
+                row = await db.get(Effect, binding.effect_id())
+                row.resolution = self.security.seal(evidence.model_copy(update=change).model_dump_json())
+            self.assertIsNone(await self.prove(mr))
 
     async def test_proves_original_issue_with_different_current_grant_set(self):
         await self.seed_proof()
@@ -614,7 +894,35 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.prove(self.merge_request(sha=REPAIRED)),
                                  ISSUE_KEY if accepted else None)
 
-    async def test_refuses_foreign_same_session_repair(self):
+    async def test_grouped_model_repair_understands_verified_range_edits(self):
+        before = "one\ntwo\n"
+        selected = "one\n"
+        range_action = {
+            "action": "update", "file_path": "probe.txt",
+            "replace_exact": {
+                "start_line": 1, "end_line": 1,
+                "range_sha256": hashlib.sha256(selected.encode()).hexdigest(),
+                "file_sha256": hashlib.sha256(before.encode()).hexdigest(),
+                "replacement": "ONE\n",
+            },
+        }
+        sent = {"action": "update", "file_path": "probe.txt", "last_commit_id": BASE, "content": "ONE\ntwo\n"}
+        for supplied, accepted in ((range_action, True),
+                                   ({**range_action, "last_commit_id": INITIAL}, False),
+                                   ({**range_action, "last_commit_id": BASE}, True)):
+            with self.subTest(supplied=supplied):
+                await self.configure()
+                await self.seed_proof()
+                await self.seed_claim(scope=self.current_scope, call_id="claim-reader")
+                await self.seed_commit(
+                    scope=self.current_scope, commit_id=REPAIRED, parent=INITIAL,
+                    creates_branch=False, with_host=False, sealed_request=True,
+                    requested=[supplied], sent=[sent], expected_content=sent["content"],
+                )
+                self.assertEqual(await self.prove(self.merge_request(sha=REPAIRED)),
+                                 ISSUE_KEY if accepted else None)
+
+    async def test_proves_prior_same_session_repair(self):
         await self.seed_proof()
         async with self.database.sessions.begin() as db:
             db.add(Turn(
@@ -629,6 +937,171 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
             scope=sibling_scope, call_id="repair-sibling",
             commit_id=REPAIRED, parent=INITIAL, creates_branch=False,
         )
+        self.assertEqual(await self.prove(self.merge_request(sha=REPAIRED)), ISSUE_KEY)
+
+    async def test_prior_repairs_in_private_sessions_and_refusals(self):
+        async def historical(name, parent, commit, *, issue=ISSUE, branch=None,
+                             status="completed", with_claim=True, with_host=False):
+            scope = replace(self.root_scope, session_id=f"session-{name}", turn_id=name)
+            async with self.database.sessions.begin() as db:
+                db.add(Session(id=scope.session_id, owner_id="actor", model="test",
+                               visibility="private", surface="web", status="idle"))
+                await db.flush()
+                db.add(Turn(id=name, session_id=scope.session_id, actor_id="actor",
+                            model="test", status=status, parent_turn=None,
+                            request_key=name, request_fingerprint=name, prompt=name,
+                            workflow_id=name))
+            if with_claim:
+                await self.seed_claim(scope=scope, issue=issue)
+            await self.seed_commit(scope=scope, commit_id=commit, parent=parent,
+                                   branch=branch, creates_branch=False,
+                                   with_host=with_host, sealed_request=not with_host)
+
+        await self.seed_proof()
+        await historical("first", INITIAL, REPAIRED)
+        await historical("second", REPAIRED, "d" * 40, status="blocked")
+        await self.seed_claim(scope=self.current_scope)
+        await self.seed_commit(scope=self.current_scope, commit_id="e" * 40,
+                               parent="d" * 40, creates_branch=False)
+        self.assertEqual(await self.prove(self.merge_request(sha="e" * 40)), ISSUE_KEY)
+        self.transport.merge_request = self.merge_request(sha="e" * 40)
+        result = await self.service.execution.tool(
+            self.scope, self.gitlab_grant, "gitlab_merge_request",
+            {"project_id": PROJECT, "iid": IID, "require_repair_branch": True},
+            ctx=SimpleNamespace(deps=self.scope, run_id="run", tool_call_id="call",
+                                metadata={"taskonaut_input_id": "reader"}),
+        )
+        self.assertEqual(result["published_issue_key"], ISSUE_KEY)
+        with patch("taskonaut.integrations.gitlab_issue_proof._HISTORY_LIMIT", 1):
+            self.assertIsNone(await self.prove(self.merge_request(sha="e" * 40)))
+        with patch("taskonaut.integrations.gitlab_issue_proof._COMMIT_LIMIT", 1):
+            self.assertIsNone(await self.prove(self.merge_request(sha="e" * 40)))
+        await historical("unrelated", INITIAL, "f" * 40, issue="9-10")
+        self.assertEqual(await self.prove(self.merge_request(sha="e" * 40)), ISSUE_KEY)
+        await historical("sibling", INITIAL, "1" * 40)
+        self.assertIsNone(await self.prove(self.merge_request(sha="e" * 40)))
+
+        await self.configure()
+        await self.seed_proof()
+        await historical("missing-claim", INITIAL, REPAIRED, with_claim=False)
+        self.assertIsNone(await self.prove(self.merge_request(sha=REPAIRED)))
+
+        await self.configure()
+        await self.seed_proof()
+        await historical("wrong-issue", INITIAL, REPAIRED, issue="9-10")
+        self.assertIsNone(await self.prove(self.merge_request(sha=REPAIRED)))
+
+        await self.configure()
+        await self.seed_proof()
+        await historical("gap", "f" * 40, REPAIRED)
+        self.assertIsNone(await self.prove(self.merge_request(sha=REPAIRED)))
+
+    async def test_terminal_repairs_with_claim_before_mr_settlement(self):
+        for status in ("completed", "blocked", "resumed", "stopped", "failed", "running"):
+            with self.subTest(status=status):
+                await self.configure()
+                await self.seed_proof()
+                scope = replace(self.root_scope, turn_id="prior")
+                async with self.database.sessions.begin() as db:
+                    db.add(Turn(id="prior", session_id="session", actor_id="actor", model="test",
+                                status=status, request_key="prior", request_fingerprint="prior",
+                                prompt="prior", workflow_id="prior"))
+                await self.seed_claim(scope=scope)
+                await self.seed_commit(scope=scope, commit_id=REPAIRED, parent=INITIAL,
+                                       creates_branch=False)
+                claim_id = self.binding(CLAIM_OPERATION, self.youtrack_grant.id, scope=scope,
+                                        call_id="claim-prior").effect_id()
+                commit_id = self.binding(
+                    "gitlab_create_commit", self.gitlab_grant.id, scope=scope,
+                    call_id=f"commit-prior-{REPAIRED[:4]}",
+                ).effect_id()
+                async with self.database.sessions.begin() as db:
+                    claim = await db.get(Effect, claim_id)
+                    claim.created_at = claim.settled_at = "2026-12-15T23:59:58+00:00"
+                    commit = await db.get(Effect, commit_id)
+                    commit.created_at = commit.settled_at = "2026-12-16T00:00:01+00:00"
+                self.assertEqual(await self.prove(self.merge_request(sha=REPAIRED)),
+                                 None if status == "running" else ISSUE_KEY)
+                async with self.database.sessions.begin() as db:
+                    (await db.get(Effect, commit_id)).settled_at = "2026-12-15T23:59:59+00:00"
+                self.assertIsNone(await self.prove(self.merge_request(sha=REPAIRED)))
+
+    async def test_history_claim_queries_are_bounded_and_ignore_unrelated_invalid_claims(self):
+        await self.seed_proof()
+
+        async def add_turn(name, *, issue=ISSUE, with_host=True, parent=None, commit=None,
+                           branch=None):
+            scope = replace(self.root_scope, turn_id=name)
+            async with self.database.sessions.begin() as db:
+                db.add(Turn(id=name, session_id="session", actor_id="actor", model="test",
+                            status="completed", request_key=name, request_fingerprint=name,
+                            prompt="not read by history lookup", workflow_id=name))
+            await self.seed_claim(scope=scope, issue=issue, with_host=with_host)
+            if commit:
+                await self.seed_commit(scope=scope, parent=parent, commit_id=commit,
+                                       branch=branch, creates_branch=False)
+            return scope
+
+        async def measured(head):
+            statements = []
+            def record(conn, cursor, statement, parameters, context, executemany):
+                if statement.lstrip().upper().startswith("SELECT"):
+                    statements.append(statement)
+            event.listen(self.database.engine.sync_engine, "before_cursor_execute", record)
+            try:
+                result = await self.prove(self.merge_request(sha=head))
+            finally:
+                event.remove(self.database.engine.sync_engine, "before_cursor_execute", record)
+            history = [s for s in statements if "JOIN taskonaut_turns" in s
+                       and "JOIN taskonaut_sessions" in s]
+            self.assertEqual(len(history), 1)
+            self.assertNotIn("taskonaut_turns.prompt", history[0])
+            self.assertNotIn("taskonaut_turns.conversation", history[0])
+            self.assertNotIn("taskonaut_effects.arguments", history[0])
+            self.assertNotIn("taskonaut_messages", "\n".join(statements))
+            return result, len(statements)
+
+        await add_turn("prior-1", parent=INITIAL, commit=REPAIRED)
+        result, count = await measured(REPAIRED)
+        self.assertEqual(result, ISSUE_KEY)
+        await add_turn("prior-2", parent=REPAIRED, commit="d" * 40)
+        await add_turn("prior-3", parent="d" * 40, commit="e" * 40)
+        for index in range(5):
+            await add_turn(f"unrelated-{index}", issue=f"9-{20 + index}", with_host=False,
+                           parent=INITIAL, commit="f" * 40, branch="taskonaut/unrelated")
+        unrelated = replace(self.root_scope, turn_id="unrelated-0")
+        unrelated_id = self.binding(CLAIM_OPERATION, self.youtrack_grant.id, scope=unrelated,
+                                    call_id="claim-unrelated-0").effect_id()
+        async with self.database.sessions.begin() as db:
+            row = await db.get(Effect, unrelated_id)
+            raw = json.loads(self.security.unseal(row.resolution))
+            raw["phase"] = "invalid"
+            row.resolution = self.security.seal(json.dumps(raw))
+        result, expanded_count = await measured("e" * 40)
+        self.assertEqual((result, expanded_count), (ISSUE_KEY, count))
+
+        await add_turn("invalid-matching", with_host=False, parent=INITIAL, commit="f" * 40,
+                       branch="taskonaut/unrelated")
+        self.assertIsNone(await self.prove(self.merge_request(sha="e" * 40)))
+
+        await self.configure()
+        await self.seed_proof()
+        conflicting = await add_turn("conflicting", with_host=False, parent=INITIAL,
+                                     commit="f" * 40, branch="taskonaut/unrelated")
+        conflicting_id = self.binding(CLAIM_OPERATION, self.youtrack_grant.id, scope=conflicting,
+                                      call_id="claim-conflicting").effect_id()
+        async with self.database.sessions.begin() as db:
+            row = await db.get(Effect, conflicting_id)
+            raw = json.loads(self.security.unseal(row.resolution))
+            raw["readbacks"][-1]["issue_id"] = "9-20"
+            row.resolution = self.security.seal(json.dumps(raw))
+        self.assertIsNone(await self.prove())
+
+        await self.configure()
+        await self.seed_proof()
+        scope = await add_turn("ambiguous", parent=INITIAL, commit=REPAIRED)
+        other_tracker = next(g for g in self.extra_grants if g.kind == "youtrack")
+        await self.seed_claim(scope=scope, grant=other_tracker, call_id="alternate-claim")
         self.assertIsNone(await self.prove(self.merge_request(sha=REPAIRED)))
 
     async def test_refuses_missing_or_ambiguous_evidence(self):

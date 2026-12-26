@@ -15,9 +15,7 @@ export interface BrandPreset {
 export const BRAND_PRESET_IDS = ["teal", "amber", "blue", "violet", "emerald", "rose", "cyan"] as const
 export type BrandPresetId = (typeof BRAND_PRESET_IDS)[number]
 
-/** Legacy preset kept for existing deployments; new UI presents the 7 curated presets + custom hex. */
-export const LEGACY_BRAND_ACCENTS = ["plum"] as const
-export type BrandAccent = BrandPresetId | (typeof LEGACY_BRAND_ACCENTS)[number] | `#${string}`
+export type BrandAccent = BrandPresetId | `#${string}`
 
 export const BRAND_ACCENTS = BRAND_PRESET_IDS
 
@@ -31,10 +29,16 @@ export const BRAND_PRESETS: readonly BrandPreset[] = [
   { id: "cyan", hex: "#0885a6", labelKey: "shell.brandAccentCyan" },
 ] as const
 
-const PRESET_HEX: Record<string, string> = {
-  ...Object.fromEntries(BRAND_PRESETS.map(preset => [preset.id, preset.hex])),
+const RETIRED_ACCENT_HEX: Record<string, `#${string}`> = {
   plum: "#794079",
 }
+
+function canonicalAccent(value: string): string {
+  const trimmed = value.trim()
+  return RETIRED_ACCENT_HEX[trimmed] ?? trimmed
+}
+
+const PRESET_HEX: Record<string, string> = Object.fromEntries(BRAND_PRESETS.map(preset => [preset.id, preset.hex]))
 
 export const BRAND_PREVIEW_STORAGE_KEY = "taskonaut-brand-preview"
 export const BRAND_STYLE_ELEMENT_ID = "taskonaut-brand-overrides"
@@ -93,7 +97,7 @@ export function isBrandAccent(value: unknown): value is BrandAccent {
 }
 
 export function accentToHex(accent: string): `#${string}` {
-  const trimmed = accent.trim()
+  const trimmed = canonicalAccent(accent)
   if (trimmed in PRESET_HEX) return PRESET_HEX[trimmed] as `#${string}`
   return normalizeHexAccent(trimmed) ?? "#315bcb"
 }
@@ -123,7 +127,7 @@ export function sanitizeBrandPreview(raw: unknown): BrandPreviewValue | null {
   const name = Array.from(String(source.name ?? "").trim()).slice(0, BRAND_NAME_LIMIT).join("")
   const monogram = boundedMonogram(String(source.monogram ?? ""))
   if (!name || !monogram) return null
-  const rawAccent = typeof source.accent === "string" ? source.accent.trim() : ""
+  const rawAccent = typeof source.accent === "string" ? canonicalAccent(source.accent) : ""
   const accent = rawAccent in PRESET_HEX
     ? rawAccent
     : (normalizeHexAccent(rawAccent) ?? "blue")
@@ -138,7 +142,7 @@ export function sanitizeBrandPreview(raw: unknown): BrandPreviewValue | null {
 /** The installation identity is always a valid starting preview. */
 export function brandPreviewFromIdentity(name: string, accent: string): BrandPreviewValue {
   const clean = Array.from(name.trim()).slice(0, BRAND_NAME_LIMIT).join("") || "Taskonaut"
-  const trimmed = accent.trim()
+  const trimmed = canonicalAccent(accent)
   const resolved = trimmed in PRESET_HEX ? trimmed : (normalizeHexAccent(trimmed) ?? "blue")
   return { name: clean, monogram: brandMonogram(clean), accent: resolved }
 }

@@ -7,40 +7,24 @@ Each descriptor binds:
 - backwards compatibility: behaves as a 4-tuple (provider, write, schema, description)
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-GoalEffect = Literal["read", "write", "publish", "deploy", "delete"]
+from .connector_errors import ArgumentIssue
+from .connector_outcomes import GoalEffect
+from .integrations.effects import OPERATION_EFFECTS
+
 RiskLevel = Literal["low", "medium", "high", "critical"]
 ApprovalRequirement = Literal["always", "never", "connection"]
 
 # Specific effect classifications for mutations. Reads always have effect="read".
 KNOWN_EFFECTS: dict[str, GoalEffect] = {
-    "gitlab_create_commit": "write",
-    "gitlab_remediation_commit": "write",
-    "gitlab_api_write": "write",
-    "gitlab_create_merge_request": "publish",
-    "gitlab_remediation_merge_request": "publish",
-    "gitlab_update_merge_request": "write",
-    "gitlab_comment_merge_request": "publish",
-    "gitlab_merge_merge_request": "publish",
-    "gitlab_create_release": "publish",
-    "youtrack_article_create": "write",
-    "youtrack_article_update": "write",
-    "youtrack_issue_create": "write",
-    "youtrack_issue_update": "write",
-    "youtrack_issue_comment": "publish",
-    "youtrack_issue_find_or_create": "write",
-    "youtrack_issue_claim": "write",
-    "youtrack_issue_stop": "write",
-    "youtrack_issue_settle": "write",
-    "youtrack_issue_close_duplicate": "write",
+    **{name: rule.effect for name, rule in OPERATION_EFFECTS.items()},
     "slack_send": "publish",
     "slack_reply": "publish",
     "slack_edit_message": "write",
@@ -62,40 +46,25 @@ KNOWN_EFFECTS: dict[str, GoalEffect] = {
     "api_write": "write",
 }
 
-RECONCILIATION_OPERATIONS = frozenset({
-    "gitlab_play_review_job",
-    "gitlab_create_commit",
-    "gitlab_remediation_commit",
-    "gitlab_create_merge_request",
-    "gitlab_remediation_merge_request",
-    "gitlab_update_merge_request",
-    "gitlab_comment_merge_request",
-    "gitlab_merge_merge_request",
-    "gitlab_create_release",
-    "gitlab_api_write",
-    "youtrack_article_create",
-    "youtrack_article_update",
-    "youtrack_issue_create",
-    "youtrack_issue_update",
-    "youtrack_issue_comment",
-    "youtrack_issue_find_or_create",
+RECONCILIATION_OPERATIONS = frozenset(
+    name for name, rule in OPERATION_EFFECTS.items() if rule.reconciliation
+) | {
     "ssh_file_write",
     "ssh_service_restart",
     "kubernetes_patch",
     "api_write",
-})
+}
 
-HIGH_RISK_OPERATIONS = frozenset({
-    "gitlab_merge_merge_request",
-    "gitlab_create_release",
+HIGH_RISK_OPERATIONS = frozenset(
+    name for name, rule in OPERATION_EFFECTS.items() if rule.high_risk
+) | {
     "github_update_ruleset_reviewers",
-    "gitlab_api_write",
     "slack_delete_message",
     "ssh_file_write",
     "ssh_service_restart",
     "kubernetes_patch",
     "api_write",
-})
+}
 
 PROHIBITED_OPERATIONS = frozenset({
     "merge_pull_request",
@@ -203,6 +172,11 @@ class CapabilityDescriptor(tuple):
                  "schema": self.schema.model_json_schema()}
         return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                          ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+
+    @property
+    def explain_invalid_arguments(self) -> Callable[[dict[str, Any], ValidationError], ArgumentIssue | None] | None:
+        """Only the connector may explain which invalid fields are safe to identify."""
+        return getattr(self.schema, "explain_invalid_arguments", None)
 
 
 def build_descriptor(name: str, spec: tuple) -> CapabilityDescriptor:

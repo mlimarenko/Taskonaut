@@ -1,7 +1,7 @@
 # Verification
 
-Run these commands from the repository root with Python 3.13, uv, Node.js and
-npm. `--prefix server` selects the frontend project.
+Run these commands from the repository root with Python 3.15, uv, Node.js 26
+and npm 12. `--prefix server` selects the frontend project.
 
 ```sh
 uv sync --frozen --group server-dev
@@ -16,11 +16,10 @@ beside the components in `server/native/web`.
 ```sh
 uv run --no-sync --directory server/native ruff check src
 uv run --no-sync --directory server/native pyright
-uv run --no-sync ruff check --isolated --target-version py313 --select F821 server/app
+uv run --no-sync ruff check --isolated --target-version py315 --select F,E9,UP server/app server/native/tests
 npm --prefix server run api:check
 ```
 
-The isolated app check selects Python 3.13 builtin names explicitly.
 `api:check` regenerates OpenAPI and the TypeScript client, then fails if the
 generated files differ from the committed versions.
 

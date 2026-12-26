@@ -6,7 +6,7 @@ import json
 import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from pydantic_ai import Conversation, ConversationTypeAdapter
 from sqlalchemy import select
@@ -38,6 +38,7 @@ from taskonaut.agent_graph_models import (
     AgentGraphVisit,
 )
 from taskonaut.agent_graph_service import AgentGraphs
+from taskonaut.browser import browser_capability
 from taskonaut.goal_contracts import EngineeringGoalTerms
 from taskonaut.goal_models import Goal
 from taskonaut.models import Artifact, Base, Event, Turn, User
@@ -164,7 +165,8 @@ class ResultContractHarness:
                 db.add(artifact)
             if goal is not None:
                 db.add(goal)
-        binding, _node = await self.graphs.binding(self.sessions(), turn_id)
+        async with self.sessions() as db:
+            binding, _node = await self.graphs.binding(db, turn_id)
         return SimpleNamespace(
             turn_id=turn_id, session_id=session_id, actor_id=actor_id, model="test",
             graph=binding, acceptance_review_id=None, authority_id=None,
@@ -470,15 +472,18 @@ class AcceptanceEvidenceTests(ResultContractHarness, unittest.IsolatedAsyncioTes
 class BrowserAssertionVerdictTests(ResultContractHarness, unittest.IsolatedAsyncioTestCase):
     """A sealed browser policy needs the host-recorded verdict, not the model's summary."""
 
-    def browser_goal(self, session_id="session", *, artifacts=None):
+    def browser_goal(self, session_id="session", *, artifacts=None, assertions=None,
+                     viewports=None, target_binding=None):
         policy = BrowserAcceptancePolicy(
             target_url="https://example.com/app",
             allowed_origins=("https://example.com",),
             scenario="Open the app and confirm the dashboard.",
-            assertions=(
+            assertions=assertions or (
                 BrowserAssertion(kind="url", expected="https://example.com/app"),
                 BrowserAssertion(kind="text", expected="Dashboard"),
             ),
+            viewports=viewports,
+            target_binding=target_binding,
         )
         if artifacts is not None:
             policy = policy.model_copy(update={"artifacts": artifacts})
@@ -495,21 +500,28 @@ class BrowserAssertionVerdictTests(ResultContractHarness, unittest.IsolatedAsync
 
     async def record_verdict(self, session_id="session", *, assertions=None, passed=True,
                              truncated=False, refusal=None, turn_id="turn",
-                             origin="https|example.com|443"):
+                             origin="https|example.com|443", width=1280, height=720,
+                             url="https://example.com/app", viewport_key=None, target_binding=None):
+        from taskonaut.browser_policy import assertion_event_identity
+
         if assertions is None:
             assertions = [
                 {"kind": "url", "expected": "https://example.com/app"},
                 {"kind": "text", "expected": "Dashboard"},
             ]
-        content = json.dumps({
+        payload = {
             "version": 1, "turn_id": turn_id, "run_id": "turn", "assertions": assertions,
-            "passed": passed, "truncated": truncated, "url": "https://example.com/app",
+            "passed": passed, "truncated": truncated, "url": url,
             "origin": origin, "refusal": refusal,
-        }, sort_keys=True)
+            "viewport": {"width": width, "height": height},
+        }
+        if target_binding is not None:
+            payload["target_binding"] = target_binding
+        content = json.dumps(payload, sort_keys=True)
         async with self.sessions.begin() as db:
             db.add(Event(
                 session_id=session_id, turn_id=turn_id, kind="browser_assertion",
-                identity="browser-assertion:" + hashlib.sha256(session_id.encode()).hexdigest(),
+                identity=assertion_event_identity(session_id, viewport_key),
                 content=self.security.seal(content),
             ))
 
@@ -549,6 +561,57 @@ class BrowserAssertionVerdictTests(ResultContractHarness, unittest.IsolatedAsync
         ))
         receipt = await self.receipt()
         self.assertEqual(receipt.state, "satisfied", receipt.reasons)
+
+    async def test_same_origin_wrong_page_cannot_prove_focus(self):
+        target = BrowserAssertion(kind="focused", role="button", expected="Retry")
+        await self.record_verdict(assertions=[target.model_dump()], url="https://example.com/other")
+        scope = await self.seed(
+            graph(contract(outputs=[], evidence=[{"kind": "revision"}])),
+            goal=self.browser_goal(assertions=(target,)), artifacts=self.artifacts("screenshot.png"),
+        )
+        await self.complete(scope, NodeResult(
+            outcome="done", summary="Verified", artifacts=self.artifact_ids("screenshot.png"),
+        ))
+        receipt = await self.receipt()
+        self.assertIn("assertion_target", {item.code for item in receipt.reasons})
+        self.assertEqual(receipt.state, "unsatisfied")
+
+    async def test_host_records_focus_and_overflow_at_declared_destination(self):
+        goal = self.browser_goal(assertions=(
+            BrowserAssertion(kind="url", expected="https://example.com/report"),
+            BrowserAssertion(kind="focused", role="button", expected="Retry"),
+            BrowserAssertion(kind="horizontal_overflow", expected="0"),
+        ))
+        scope = await self.seed(
+            graph(contract(outputs=[], evidence=[{"kind": "revision"}])),
+            goal=goal, artifacts=self.artifacts("screenshot.png"),
+        )
+        terms = EngineeringGoalTerms.model_validate_json(self.security.unseal(goal.contract_terms))
+        scope.goal_contract = SimpleNamespace(terms=terms)
+        scope.root_run_id = scope.turn_id
+        tool = next(t for t in browser_capability(self.database).tools if t.name == "browser_assert")
+        observed = {"url": "https://example.com/report", "url_truncated": False, "viewport": {"width": 1280, "height": 720},
+                    "focused": True, "horizontal_overflow": 0}
+        with patch("taskonaut.browser.agent_request", new=AsyncMock(return_value=observed)):
+            await tool.function(SimpleNamespace(deps=scope, workspace=None), tab_id="tab")
+        await self.complete(scope, NodeResult(
+            outcome="done", summary="Verified", artifacts=self.artifact_ids("screenshot.png"),
+        ))
+        receipt = await self.receipt()
+        self.assertEqual(receipt.state, "satisfied", receipt.reasons)
+
+    async def test_different_observed_width_cannot_satisfy_owner_viewport(self):
+        await self.record_verdict(width=320)
+        scope = await self.seed(
+            graph(contract(outputs=[], evidence=[{"kind": "revision"}])),
+            goal=self.browser_goal(), artifacts=self.artifacts("screenshot.png"),
+        )
+        await self.complete(scope, NodeResult(
+            outcome="done", summary="Verified", artifacts=self.artifact_ids("screenshot.png"),
+        ))
+        receipt = await self.receipt()
+        self.assertIn("assertion_viewport", {item.code for item in receipt.reasons})
+        self.assertEqual(receipt.state, "unsatisfied")
 
     async def test_a_verdict_from_another_turn_is_stale(self):
         await self.record_verdict(turn_id="earlier-turn")
@@ -665,4 +728,115 @@ class BrowserAssertionVerdictTests(ResultContractHarness, unittest.IsolatedAsync
         ))
         receipt = await self.receipt()
         self.assertIn("assertion_mismatch", {item.code for item in receipt.reasons})
+        self.assertEqual(receipt.state, "failed")
+
+    async def test_multi_viewport_requires_passing_verdict_for_every_viewport_and_target_binding(self):
+        from taskonaut.acceptance_contracts import BrowserTargetBinding, BrowserViewport
+
+        desktop = BrowserViewport(width=1280, height=720)
+        narrow = BrowserViewport(width=320, height=800)
+        binding = BrowserTargetBinding(
+            source_sha="a" * 40, deployment_target="staging-web", deployment_generation=3,
+        )
+        goal = self.browser_goal(viewports=(desktop, narrow), target_binding=binding)
+        scope = await self.seed(
+            graph(contract(outputs=[], evidence=[{"kind": "revision"}])),
+            goal=goal, artifacts=self.artifacts("screenshot.png"),
+        )
+        terms = EngineeringGoalTerms.model_validate_json(self.security.unseal(goal.contract_terms))
+        scope.goal_contract = SimpleNamespace(terms=terms)
+        scope.root_run_id = scope.turn_id
+        tool = next(t for t in browser_capability(self.database).tools if t.name == "browser_assert")
+        observed_desktop = {
+            "url": "https://example.com/app", "url_truncated": False,
+            "snapshot": "Dashboard", "snapshot_truncated": False,
+            "viewport": desktop.model_dump(),
+        }
+        observed_narrow = {**observed_desktop, "viewport": narrow.model_dump()}
+        with patch("taskonaut.browser.agent_request", new=AsyncMock(return_value=observed_desktop)) as inspect:
+            await tool.function(SimpleNamespace(deps=scope, workspace=None), tab_id="tab")
+            inspect.return_value = observed_narrow
+            await tool.function(SimpleNamespace(deps=scope, workspace=None), tab_id="tab")
+        await self.complete(scope, NodeResult(
+            outcome="done", summary="Verified both viewports", artifacts=self.artifact_ids("screenshot.png"),
+        ))
+        receipt = await self.receipt()
+        self.assertEqual(receipt.state, "satisfied", receipt.reasons)
+
+    async def test_multi_viewport_missing_one_viewport_is_unsatisfied(self):
+        from taskonaut.acceptance_contracts import BrowserViewport
+
+        desktop = BrowserViewport(width=1280, height=720)
+        narrow = BrowserViewport(width=320, height=800)
+        await self.record_verdict(width=1280, height=720, viewport_key="1280x720")
+        scope = await self.seed(
+            graph(contract(outputs=[], evidence=[{"kind": "revision"}])),
+            goal=self.browser_goal(viewports=(desktop, narrow)),
+            artifacts=self.artifacts("screenshot.png"),
+        )
+        await self.complete(scope, NodeResult(
+            outcome="done", summary="Verified desktop only", artifacts=self.artifact_ids("screenshot.png"),
+        ))
+        receipt = await self.receipt()
+        self.assertIn("assertion_viewport", {item.code for item in receipt.reasons})
+        self.assertIn("320x800", str(receipt.reasons))
+        self.assertEqual(receipt.state, "unsatisfied")
+
+    async def test_multi_viewport_stale_second_viewport_is_unsatisfied(self):
+        from taskonaut.acceptance_contracts import BrowserViewport
+
+        desktop = BrowserViewport(width=1280, height=720)
+        narrow = BrowserViewport(width=320, height=800)
+        await self.record_verdict(width=1280, height=720, viewport_key="1280x720", turn_id="turn")
+        await self.record_verdict(width=320, height=800, viewport_key="320x800", turn_id="earlier-turn")
+        scope = await self.seed(
+            graph(contract(outputs=[], evidence=[{"kind": "revision"}])),
+            goal=self.browser_goal(viewports=(desktop, narrow)),
+            artifacts=self.artifacts("screenshot.png"),
+        )
+        await self.complete(scope, NodeResult(
+            outcome="done", summary="Verified", artifacts=self.artifact_ids("screenshot.png"),
+        ))
+        receipt = await self.receipt()
+        self.assertIn("assertion_stale", {item.code for item in receipt.reasons})
+        self.assertEqual(receipt.state, "unsatisfied")
+
+    async def test_multi_viewport_one_failing_viewport_is_failed(self):
+        from taskonaut.acceptance_contracts import BrowserViewport
+
+        desktop = BrowserViewport(width=1280, height=720)
+        narrow = BrowserViewport(width=320, height=800)
+        await self.record_verdict(width=1280, height=720, viewport_key="1280x720", passed=True)
+        await self.record_verdict(width=320, height=800, viewport_key="320x800", passed=False)
+        scope = await self.seed(
+            graph(contract(outputs=[], evidence=[{"kind": "revision"}])),
+            goal=self.browser_goal(viewports=(desktop, narrow)),
+            artifacts=self.artifacts("screenshot.png"),
+        )
+        await self.complete(scope, NodeResult(
+            outcome="done", summary="Verified", artifacts=self.artifact_ids("screenshot.png"),
+        ))
+        receipt = await self.receipt()
+        self.assertIn("assertion_failed", {item.code for item in receipt.reasons})
+        self.assertEqual(receipt.state, "failed")
+
+    async def test_target_binding_mismatch_or_absence_fails_result(self):
+        from taskonaut.acceptance_contracts import BrowserTargetBinding
+
+        binding = BrowserTargetBinding(
+            source_sha="a" * 40, deployment_target="staging-web", deployment_generation=3,
+        )
+        await self.record_verdict(target_binding={
+            "source_sha": "b" * 40, "deployment_target": "staging-web", "deployment_generation": 3,
+        })
+        scope = await self.seed(
+            graph(contract(outputs=[], evidence=[{"kind": "revision"}])),
+            goal=self.browser_goal(target_binding=binding),
+            artifacts=self.artifacts("screenshot.png"),
+        )
+        await self.complete(scope, NodeResult(
+            outcome="done", summary="Verified", artifacts=self.artifact_ids("screenshot.png"),
+        ))
+        receipt = await self.receipt()
+        self.assertIn("assertion_target_binding", {item.code for item in receipt.reasons})
         self.assertEqual(receipt.state, "failed")

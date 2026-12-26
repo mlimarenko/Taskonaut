@@ -6,7 +6,7 @@ holding a credential command open while the person approves it on another device
 import json
 import time
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from typing import Literal
 from uuid import uuid4
 
@@ -87,7 +87,7 @@ def oidc(region):
 
 
 def iso(epoch):
-    return datetime.fromtimestamp(epoch, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return datetime.fromtimestamp(epoch, UTC).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def current_in(vault, conn, run):

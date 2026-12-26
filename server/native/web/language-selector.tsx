@@ -8,7 +8,6 @@ import { publicStorage } from "./browser-preferences"
 import { setLocale, useI18n } from "./i18n"
 import { isLocale, preferredLanguages, readPublicLocale, resolveLocale, writePublicLocale, type Locale } from "./locale-preference"
 import { PreferenceRetry } from "./preference-retry"
-import "./language-selector.css"
 
 type Account = { scope: string; preferences: GeneralPreferences; onPreferences: (preferences: Partial<GeneralPreferences>) => void }
 type LanguageChoice = { locale: Locale | null; labelled: boolean }
@@ -91,24 +90,35 @@ export function useAccountLocale(me: Me | null, onPreferences: (preferences: Par
   }, [bind, me?.user.id, me?.csrf, me?.preferences])
 }
 
-export function LanguageSelector({ showLabel = false }: { showLabel?: boolean } = {}) {
+export function useLanguageControl(labelled = false) {
   const context = useContext(LanguageContext)
+  const { t, locale } = useI18n()
+  if (!context) throw new Error("useLanguageControl requires LanguageProvider")
+  const { choose, automatic, busy, dismiss } = context
+  const error = context.error?.labelled === labelled ? context.error : null
+  const current = automatic ? "auto" : locale
+  const optionLabel = (value: Locale | null) => value === null ? t("common.languageAutomatic") : value === "ru" ? "Русский" : "English"
+  const select = (value: string) => {
+    if (value !== "auto" && !isLocale(value)) return false
+    choose({ locale: value === "auto" ? null : value, labelled })
+    return true
+  }
+  return { current, automatic, busy, error, choose, select, dismiss, optionLabel }
+}
+
+export function LanguageSelector({ showLabel = false }: { showLabel?: boolean } = {}) {
   const { t, locale } = useI18n()
   const trigger = useRef<HTMLButtonElement>(null)
   const restoreFocus = useRef(false)
   const errorId = useId()
   const [menuActive, setMenuActive] = useState(false)
-  if (!context) throw new Error("LanguageSelector requires LanguageProvider")
-  const { choose, automatic, busy } = context
-  const error = context.error?.labelled === showLabel ? context.error : null
+  const { current, automatic, busy, error, choose, select, dismiss, optionLabel } = useLanguageControl(showLabel)
   useLayoutEffect(() => {
     if (busy || !restoreFocus.current) return
     restoreFocus.current = false
     // A disabled trigger loses focus; do not steal it from another control.
     if (document.activeElement === document.body) trigger.current?.focus()
   }, [busy])
-  const current = automatic ? "auto" : locale
-  const optionLabel = (value: Locale | null) => value === null ? t("common.languageAutomatic") : value === "ru" ? "Русский" : "English"
   const currentLabel = optionLabel(automatic ? null : locale)
   const label = `${t("common.language")}: ${currentLabel}`
   return <div className="language-selector">
@@ -129,9 +139,8 @@ export function LanguageSelector({ showLabel = false }: { showLabel?: boolean } 
       <DropdownMenuContent align="end" className="language-menu" aria-label={t("common.language")}
         onCloseAutoFocus={() => setMenuActive(false)}>
         <DropdownMenuRadioGroup value={current} onValueChange={value => {
-          if (value !== "auto" && !isLocale(value)) return
           restoreFocus.current = true
-          choose({ locale: value === "auto" ? null : value, labelled: showLabel })
+          select(value)
         }}>
           <DropdownMenuRadioItem value="auto">{optionLabel(null)}</DropdownMenuRadioItem>
           <DropdownMenuRadioItem value="ru"><span lang="ru">{optionLabel("ru")}</span></DropdownMenuRadioItem>
@@ -140,7 +149,7 @@ export function LanguageSelector({ showLabel = false }: { showLabel?: boolean } 
       </DropdownMenuContent>
     </DropdownMenu>
     {busy && <span role="status" className="visually-hidden">{t("common.languageSaving")}</span>}
-    {error && (showLabel || !menuActive) && <PreferenceRetry trigger={trigger} messageId={errorId} busy={busy} onDismiss={showLabel ? undefined : context.dismiss}
+    {error && (showLabel || !menuActive) && <PreferenceRetry trigger={trigger} messageId={errorId} busy={busy} onDismiss={showLabel ? undefined : dismiss}
       message={error.local ? t("common.languageNotSaved") : t("common.languageSaveFailed", { choice: optionLabel(error.locale) })}
       retry={() => { restoreFocus.current = true; choose(error) }} />}
   </div>

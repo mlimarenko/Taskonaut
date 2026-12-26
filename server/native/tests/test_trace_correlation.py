@@ -7,6 +7,8 @@ import logging
 import os
 import socket
 import unittest
+import uuid
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -23,6 +25,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from starlette.requests import ClientDisconnect, Request
+from temporalio.client import SignalWorkflowInput
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
@@ -36,7 +39,14 @@ from taskonaut.product_routes import ProductReadService, Reader
 from taskonaut.runtime import Runtime
 from taskonaut.settings import Settings
 from taskonaut.structured_logging import configure_logging
-from taskonaut.telemetry import DB_ATTRIBUTES, RequestTracing, SafeTracer, database_phase, history_phase
+from taskonaut.telemetry import (
+    DB_ATTRIBUTES,
+    CorrelationTracing,
+    RequestTracing,
+    SafeTracer,
+    database_phase,
+    history_phase,
+)
 
 INBOUND = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 INBOUND_TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -49,7 +59,7 @@ REPORT_METADATA = {"release": "a" * 40, "environment": "dev", "service": "taskon
 def span_context(trace_id=INBOUND_TRACE, span_id=INBOUND_SPAN):
     return trace.SpanContext(
         trace_id=int(trace_id, 16), span_id=int(span_id, 16),
-        is_remote=False, trace_flags=trace.TraceFlags.SAMPLED,
+        is_remote=False, trace_flags=trace.TraceFlags(trace.TraceFlags.SAMPLED),
     )
 
 
@@ -635,7 +645,7 @@ class WorkflowDispatchTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("private-temporal-detail", capture.getvalue())
 
 
-class SanitizingSpanTests(unittest.TestCase):
+class SanitizingSpanTests(unittest.IsolatedAsyncioTestCase):
     def test_dynamic_names_attributes_and_exception_text_are_dropped(self):
         tracer, exporter = recording_tracer()
         with (
@@ -652,10 +662,75 @@ class SanitizingSpanTests(unittest.TestCase):
             raise RuntimeError("private")
         recorded = exporter.get_finished_spans()[0]
         self.assertEqual(recorded.name, "temporal.operation")
-        self.assertEqual(dict(recorded.attributes), {"http.request.method": "POST"})
+        self.assertEqual(dict(recorded.attributes), {
+            "http.request.method": "POST", "taskonaut.error.reason": "other",
+        })
         self.assertEqual(recorded.events, ())
         self.assertEqual(recorded.status.status_code, trace.StatusCode.ERROR)
         self.assertIsNone(recorded.status.description)
+
+    async def test_sdk_error_span_retains_only_bounded_rpc_category(self):
+        tracer, exporter = recording_tracer()
+        error = RPCError(
+            "private endpoint https://fixture.example/secret", RPCStatusCode.UNAVAILABLE, b"",
+        )
+
+        outbound = SimpleNamespace(signal_workflow=AsyncMock(side_effect=error))
+        client = CorrelationTracing(tracer).intercept_client(outbound)
+        with self.assertRaises(RPCError):
+            await client.signal_workflow(SignalWorkflowInput(
+                id="fixture-workflow", run_id=None, signal="__temporal_workflow_stream_publish",
+                args=(), headers={}, rpc_metadata={}, rpc_timeout=None,
+            ))
+        outbound.signal_workflow.assert_awaited_once()
+        recorded = exporter.get_finished_spans()[0]
+        self.assertEqual(recorded.name, "temporal.SignalWorkflow")
+        self.assertEqual(recorded.status.status_code, trace.StatusCode.ERROR)
+        self.assertIsNone(recorded.status.description)
+        self.assertEqual(recorded.events, ())
+        self.assertEqual(dict(recorded.attributes), {
+            "temporalWorkflowID": "fixture-workflow", "taskonaut.error.reason": "rpc_unavailable",
+        })
+        self.assertNotIn("private", repr(recorded.attributes))
+
+    def test_error_span_reason_categories_are_bounded(self):
+        for error, reason in (
+            (RPCError("private", RPCStatusCode.NOT_FOUND, b""), "rpc_not_found"),
+            (TimeoutError("private"), "timeout"),
+            (asyncio.CancelledError(), "cancelled"),
+            (RuntimeError("private"), "other"),
+        ):
+            with self.subTest(reason=reason):
+                tracer, exporter = recording_tracer()
+                with self.assertRaises(type(error)), tracer.start_as_current_span("temporal.operation"):
+                    raise error
+                [recorded] = exporter.get_finished_spans()
+                self.assertEqual(dict(recorded.attributes), {"taskonaut.error.reason": reason})
+
+    def test_connector_status_stays_on_provider_span_and_omits_error_content(self):
+        from app.connector_errors import ConnectorError
+
+        for status in (404, 503, None, "private", 600):
+            tracer, exporter = recording_tracer()
+            with (self.subTest(status=status), self.assertRaises(ConnectorError),
+                  tracer.start_as_current_span("taskonaut.tool.attempt"),
+                  tracer.start_as_current_span("taskonaut.connector.request")):
+                raise ConnectorError("private", status_code=status)
+            provider, tool = exporter.get_finished_spans()
+            expected = {"taskonaut.error.reason": "connector_error"}
+            self.assertEqual(dict(tool.attributes), expected)
+            if status in (404, 503):
+                expected["http.response.status_code"] = status
+            self.assertEqual(dict(provider.attributes), expected)
+            self.assertIsNone(provider.status.description)
+            self.assertFalse(provider.events)
+
+    def test_free_form_error_reason_attribute_is_dropped(self):
+        tracer, exporter = recording_tracer()
+        with tracer.start_as_current_span("temporal.operation") as span:
+            span.set_attribute("taskonaut.error.reason", "private free-form reason")
+        recorded = exporter.get_finished_spans()[0]
+        self.assertNotIn("taskonaut.error.reason", recorded.attributes)
 
 
 class ExportTargetTests(unittest.TestCase):
@@ -902,3 +977,95 @@ class DatabaseTimingPostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(native.attributes["taskonaut.history.db.statement_us"], 30_000)
         self.assertEqual(authority.attributes["taskonaut.history.db.acquire_count"], 0)
         self.assertEqual(authority.attributes["taskonaut.history.db.statement_count"], 1)
+
+class TemporalInterceptorOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    """One connection registers correlation tracing once for client and worker."""
+
+    def runtime_stub(self, tracer):
+        return SimpleNamespace(
+            client=None,
+            settings=SimpleNamespace(
+                temporal_address="127.0.0.1:7233", temporal_namespace="default",
+                temporal_tls=False, temporal_api_key=SimpleNamespace(get_secret_value=lambda: ""),
+                data_dir=Path("."),
+            ),
+            security=None, objects=None,
+            database=SimpleNamespace(tracer=tracer),
+        )
+
+    def _worker_interceptors(self):
+        from taskonaut.worker import worker_interceptors
+
+        return worker_interceptors(SimpleNamespace(database=Mock()))
+
+    async def _assert_single_correlation_spans(self, interceptors, exporter):
+        from temporalio.worker import Worker
+        from test_connector_sandbox import _start_time_skipping
+        from tracing_fixture import TracingFixtureWorkflow, tracing_fixture_activity
+
+        queue = f"trace-fixture-{uuid.uuid4()}"
+        async with (
+            await _start_time_skipping(
+                interceptors=interceptors,
+            ) as env,
+            Worker(
+                env.client, task_queue=queue, workflows=[TracingFixtureWorkflow],
+                interceptors=self._worker_interceptors(),
+            ),
+            Worker(
+                env.client, task_queue=f"{queue}-control", activities=[tracing_fixture_activity],
+                interceptors=self._worker_interceptors(),
+            ),
+        ):
+            with trace.use_span(trace.NonRecordingSpan(span_context()), end_on_exit=False):
+                result = await env.client.execute_workflow(
+                    TracingFixtureWorkflow.run, id=queue, task_queue=queue,
+                    execution_timeout=timedelta(seconds=20),
+                )
+        self.assertEqual(result, "fixture-result")
+        spans = exporter.get_finished_spans()
+        names = [span.name for span in spans]
+        self.assertEqual(names.count("temporal.StartActivity"), 1, names)
+        self.assertEqual(names.count("temporal.RunActivity"), 1, names)
+        for name in ("temporal.StartActivity", "temporal.RunActivity"):
+            [span] = [item for item in spans if item.name == name]
+            self.assertEqual(span.context.trace_id, int(INBOUND_TRACE, 16))
+
+    async def test_connection_owns_the_single_correlation_interceptor(self):
+        tracer, exporter = recording_tracer()
+        runtime = self.runtime_stub(tracer)
+        with (
+            patch("taskonaut.runtime.encrypted_converter", return_value=object()),
+            patch("taskonaut.runtime.Client.connect", new=AsyncMock(return_value=object())) as connect,
+        ):
+            await Runtime.connect(runtime)
+        client = connect.await_args.kwargs["interceptors"]
+        self.assertEqual(sum(isinstance(item, CorrelationTracing) for item in client), 1)
+        # temporalio prepends client interceptors to the worker list, so the
+        # worker must not register a second correlation interceptor.
+        self.assertFalse(any(isinstance(item, CorrelationTracing) for item in self._worker_interceptors()))
+        await self._assert_single_correlation_spans(client, exporter)
+
+    async def test_local_dev_environment_owns_the_single_correlation_interceptor(self):
+        from taskonaut.cli import _local_environment
+
+        tracer, exporter = recording_tracer()
+        runtime = self.runtime_stub(tracer)
+        with (
+            patch("taskonaut.storage.encrypted_converter", return_value=object()),
+            patch("temporalio.testing.WorkflowEnvironment.start_local",
+                  new=AsyncMock(return_value=object())) as start_local,
+        ):
+            await _local_environment(runtime.settings, runtime)
+        interceptors = start_local.await_args.kwargs["interceptors"]
+        self.assertEqual(sum(isinstance(item, CorrelationTracing) for item in interceptors), 1)
+        await self._assert_single_correlation_spans(interceptors, exporter)
+
+    async def test_worker_interceptors_keep_authority_and_capacity(self):
+        from taskonaut.execution import ExecutionAuthority
+        from taskonaut.worker_capacity import ActivityCapacity
+
+        interceptors = self._worker_interceptors()
+        self.assertFalse(any(isinstance(item, CorrelationTracing) for item in interceptors))
+        self.assertTrue(any(isinstance(item, ExecutionAuthority) for item in interceptors))
+        self.assertTrue(any(isinstance(item, ActivityCapacity) for item in interceptors))

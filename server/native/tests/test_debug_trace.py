@@ -18,6 +18,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot
+from sqlalchemy import event as sql_event
 
 from taskonaut.database import Database
 from taskonaut.debug_trace import debug_trace
@@ -107,6 +108,35 @@ class DebugTraceTests(unittest.IsolatedAsyncioTestCase):
         runtime = SimpleNamespace(database=self.database, security=self.security,
                                   stores=SimpleNamespace(steps=steps))
         return runtime, steps
+
+    async def test_source_lookup_is_batched_for_trace_and_pull_request_discovery(self):
+        from taskonaut.pull_requests import PullRequestService
+
+        runtime, _ = await self.add_history([], {}, [])
+        async with self.database.sessions.begin() as db:
+            for index in range(99):
+                db.add(Message(
+                    session_id="session", turn_id="turn-1", author_id="owner", role="user",
+                    identity=f"mention:{index}", created_at=T0.isoformat(),
+                    content=self.security.seal(f"https://github.com/example/project/pull/{1 + index % 20}"),
+                ))
+        reads = []
+
+        def capture(_conn, _cursor, statement, _params, _context, _many):
+            if "taskonaut_message_sources" in statement:
+                reads.append(statement)
+
+        engine = self.database.engine.sync_engine
+        sql_event.listen(engine, "before_cursor_execute", capture)
+        self.addCleanup(sql_event.remove, engine, "before_cursor_execute", capture)
+        discovered = await PullRequestService(runtime).discover(["session"])
+        self.assertEqual({row["url"] for row in discovered["session"]}, {
+            f"https://github.com/example/project/pull/{index}" for index in range(1, 21)
+        })
+        self.assertEqual(len(reads), 1)
+        reads.clear()
+        await debug_trace(runtime, self.owner, "session")
+        self.assertEqual(len(reads), 1)
 
     async def test_combines_graph_nodes_and_segments_without_duplicates_or_private_payloads(self):
         visit1 = "turn-1:visit:1"

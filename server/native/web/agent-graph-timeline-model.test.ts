@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { GraphStep, TurnWorkProgress } from "./generated/api"
+import type { ConnectorAttempt, GraphStep, TurnWorkProgress } from "./generated/api"
 import {
-  buildRunTimeline, graphRunWindow, timelinePoint, timelinePosition, visitTiming,
+  buildRunTimeline, connectorTiming, graphRunWindow, timelinePoint, timelinePosition, visitTiming,
 } from "./agent-graph-timeline-model.ts"
 
 const window = {
@@ -213,4 +213,119 @@ test("invalid timestamps stay unknown instead of inventing bounds", () => {
   assert.equal(timeline.domainEnd, null)
   assert.equal(timeline.visits[0].start, null)
   assert.equal(timeline.durationMs, null)
+})
+
+
+function connectorAttempt(overrides: Partial<ConnectorAttempt> & Pick<ConnectorAttempt, "attempt" | "started_at" | "finished_at">): ConnectorAttempt {
+  return { outcome: "success", reason: null, status_code: null, retry_at: null, ...overrides }
+}
+
+test("connector calls, actual inter-call waits and planned retries stay separate", () => {
+  const attempts = [
+    connectorAttempt({
+      attempt: 1, started_at: "2026-12-10T10:01:00.000Z", finished_at: "2026-12-10T10:01:20.000Z",
+      outcome: "retry", reason: "rate_limit", status_code: 429, retry_at: "2026-12-10T10:01:25.000Z",
+    }),
+    connectorAttempt({
+      attempt: 2, started_at: "2026-12-10T10:01:30.000Z", finished_at: "2026-12-10T10:01:40.000Z",
+      outcome: "success", status_code: 200,
+    }),
+  ]
+  const timing = connectorTiming(attempts)!
+  assert.equal(timing.attempts, 2)
+  assert.equal(timing.callsMs, 30_000)
+  assert.equal(timing.waitMs, 10_000)
+  assert.equal(timing.callsComplete, true)
+  assert.equal(timing.waitComplete, true)
+  assert.equal(timing.nextRetryAt, null)
+  assert.equal(timing.latestOutcome, "success")
+  assert.equal(timing.rows[0].retryAt, Date.parse("2026-12-10T10:01:25.000Z"))
+  assert.equal(timing.rows[1].waitBeforeMs, 10_000)
+  assert.equal(timing.rows[1].waitStart, Date.parse("2026-12-10T10:01:20.000Z"))
+  assert.equal(timing.rows[1].waitEnd, Date.parse("2026-12-10T10:01:30.000Z"))
+})
+
+test("a trailing retry reports its planned retry without inventing an elapsed wait", () => {
+  const timing = connectorTiming([
+    connectorAttempt({
+      attempt: 1, started_at: "2026-12-10T10:01:00.000Z", finished_at: "2026-12-10T10:01:20.000Z",
+      outcome: "retry", reason: "timeout", retry_at: "2026-12-10T10:02:00.000Z",
+    }),
+  ])!
+  assert.equal(timing.callsMs, 20_000)
+  assert.equal(timing.waitMs, 0)
+  assert.equal(timing.nextRetryAt, Date.parse("2026-12-10T10:02:00.000Z"))
+  assert.equal(timing.latestOutcome, "retry")
+})
+
+test("historical missing connector evidence stays absent instead of zero or inferred", () => {
+  assert.equal(connectorTiming(undefined), null)
+  assert.equal(connectorTiming([]), null)
+  const timing = connectorTiming([
+    connectorAttempt({
+      attempt: 1, started_at: "2026-12-10T10:01:00.000Z", finished_at: "not-a-date",
+      outcome: "retry", retry_at: "not-a-date",
+    }),
+    connectorAttempt({
+      attempt: 2, started_at: "not-a-date", finished_at: "2026-12-10T10:01:40.000Z",
+      outcome: "exhausted",
+    }),
+  ])!
+  assert.equal(timing.attempts, 2)
+  assert.equal(timing.callsMs, null)
+  assert.equal(timing.callsComplete, false)
+  assert.equal(timing.waitMs, null)
+  assert.equal(timing.waitComplete, false)
+  assert.equal(timing.rows[1].waitBeforeMs, null)
+  assert.equal(timing.rows[0].retryAt, null)
+  assert.equal(timing.latestOutcome, "exhausted")
+  assert.equal(timing.nextRetryAt, null)
+})
+
+test("inverted connector bounds are never counted as measured time", () => {
+  const timing = connectorTiming([
+    connectorAttempt({
+      attempt: 1, started_at: "2026-12-10T10:02:00.000Z", finished_at: "2026-12-10T10:01:00.000Z",
+      outcome: "failed", reason: "server_error", status_code: 503,
+    }),
+  ])!
+  assert.equal(timing.rows[0].inconsistent, true)
+  assert.equal(timing.rows[0].callMs, null)
+  assert.equal(timing.callsMs, null)
+})
+
+test("parallel connector calls are unioned into wall time instead of summed", () => {
+  const connectorSteps = [
+    step({
+      ordinal: 1, node_id: "fetch", started_at: "2026-12-10T10:01:00.000Z",
+      connector_attempts: [
+        connectorAttempt({
+          attempt: 1, started_at: "2026-12-10T10:01:00.000Z", finished_at: "2026-12-10T10:01:20.000Z",
+          outcome: "retry", retry_at: "2026-12-10T10:01:25.000Z",
+        }),
+        connectorAttempt({
+          attempt: 2, started_at: "2026-12-10T10:01:30.000Z", finished_at: "2026-12-10T10:01:40.000Z",
+        }),
+      ],
+    }),
+    step({
+      ordinal: 2, node_id: "fetch", started_at: "2026-12-10T10:01:10.000Z",
+      connector_attempts: [
+        connectorAttempt({ attempt: 1, started_at: "2026-12-10T10:01:10.000Z", finished_at: "2026-12-10T10:01:30.000Z" }),
+      ],
+    }),
+  ]
+  const timeline = buildRunTimeline({ steps: connectorSteps, turnId: "turn-1", window, open: false })
+  assert.equal(timeline.connectorTime?.attempts, 3)
+  // Calls: [10:01:00,10:01:20], [10:01:30,10:01:40], [10:01:10,10:01:30] cover 40s, not 50s.
+  assert.equal(timeline.connectorTime?.callsMs, 40_000)
+  assert.equal(timeline.connectorTime?.waitMs, 10_000)
+  assert.equal(timeline.visits[0].connectorAttempts.length, 2)
+  assert.equal(timeline.visits[0].connectorAttempts[1].waitBeforeMs, 10_000)
+})
+
+test("visits without connector attempts keep connector timing absent", () => {
+  const timeline = buildRunTimeline({ steps, work, turnId: "turn-1", window, open: false })
+  assert.equal(timeline.connectorTime, null)
+  assert.ok(timeline.visits.every(visit => visit.connectorAttempts.length === 0))
 })

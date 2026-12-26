@@ -48,7 +48,7 @@ class ComputerPreparationTests(unittest.IsolatedAsyncioTestCase):
         self.database.settings.runner_identity_token_file = token
         async with self.database.engine.begin() as connection:
             await connection.run_sync(InferenceUsage.metadata.create_all)
-        from pydantic_ai_harness.filesystem._toolset import FileSystemToolset
+        from pydantic_ai_harness.file_system import FileSystemToolset
 
         self.tools = FileSystemToolset(id="builtin-files", allowed_patterns=[], denied_patterns=[],
             max_read_lines=200, max_read_chars=10000, max_list_results=100, max_search_results=100,
@@ -359,8 +359,8 @@ class ComputerPreparationTests(unittest.IsolatedAsyncioTestCase):
                 await interceptor.execute_activity(activity_input)
         self.assertEqual(seen, [])
 
-        workspace = DurableWorkspace(Workspace(SimpleNamespace(ref=None)),
-                                     durability=SimpleNamespace(_call_workspace=dispatch), ctx=ctx)
+        durability = SimpleNamespace(_call_workspace=dispatch, _replay_stable_token=AsyncMock(return_value="ensure"))
+        workspace = DurableWorkspace(Workspace(SimpleNamespace(ref=None)), durability=durability, ctx=ctx)
         with patch("taskonaut.execution.activity.info", return_value=self.info):
             await workspace._ensure()
         self.assertEqual(workspace.ref, reference)

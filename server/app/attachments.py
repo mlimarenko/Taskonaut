@@ -2,7 +2,7 @@
 from .private_sinks import require_owner
 import asyncio
 import base64
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 import hashlib
 from io import BytesIO
 import json
@@ -163,7 +163,7 @@ class Attachments:
                                   inspected[3] if len(inspected) > 3 else '')
         media_type, preview, preview_text = inspected
         checksum = hashlib.sha256(raw).hexdigest()
-        stamp = datetime.now(timezone.utc)
+        stamp = datetime.now(UTC)
         cutoff = (stamp - timedelta(days=1)).isoformat()
         with self.store.connect() as conn:
             prior = self.existing(conn, attachment_id, owner_id, name, checksum)

@@ -1,7 +1,5 @@
 """Taskonaut's authenticated product API around native conversations and workflows."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import hmac
@@ -9,6 +7,7 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import quote, urlsplit
@@ -18,10 +17,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, TypeAdapter, field_validator
-from pydantic_ai import ConversationTypeAdapter, DeferredToolResults
+from pydantic_ai import ConversationTypeAdapter
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.run import AgentRunResultEvent
-from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, ask_user_result
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import load_only
 from starlette.routing import Route
@@ -76,12 +74,22 @@ from .branding import (
 from .computer import routes as computer_routes
 from .connection_policy import ConnectionPolicy
 from .connector_effects import EffectReconcileResult, reconcile_effect, retired_piping_launch_unknown
+from .context.repo_knowledge import (
+    RepoKnowledgeProfile,
+    RepoKnowledgeSource,
+    RepoKnowledgeStore,
+    _default_tenant_scope,
+    make_repo_access_resolver,
+)
 from .contracts import (
+    DEFERRED_RESULTS,
+    TOOL_PAYLOAD,
     ApprovalReply,
     EffectResolution,
     NewMessage,
     NewSession,
     QueuedEdit,
+    RunScope,
     SessionEdit,
     SessionVisibilityChange,
 )
@@ -94,7 +102,14 @@ from .general_preferences import GeneralPreferences, general_preferences
 from .history_handoff import is_turn_run
 from .images import routes as image_routes
 from .live_events import PUBLIC_TOPIC
-from .live_stream import authorized_events
+from .live_stream import WorkflowEventHub, authorized_events
+from .mcp_write_helpers import (
+    AnswerQuestionsInput,
+    StartSessionRunInput,
+    StartSessionRunReceipt,
+    answer_session_questions,
+    start_session_run,
+)
 from .models import (
     Artifact,
     Connection,
@@ -110,12 +125,14 @@ from .models import (
     new_id,
     now,
 )
+from .operator_inbox import routes as operator_inbox_routes
 from .presentation import public_event, redact
 from .product_identity import ProductAuthorityBusy
 from .product_mcp import PersonalMcp
 from .product_requester import answer_actor, can_answer
 from .product_skill_catalog import MAX_SKILL_OFFSET, MAX_SKILL_QUERY
 from .pull_requests import routes as pull_request_routes
+from .questions import can_reply_with_text, question_answers
 from .release_monitor import ReleaseMonitor
 from .runner_probe import RUNNER_PROBE_PATH, runner_probe_routes
 from .runtime import Runtime
@@ -126,6 +143,7 @@ from .sidebar import folders_for, lock_sidebar
 from .sidebar import routes as sidebar_routes
 from .slack import dispatcher as slack_dispatcher
 from .slack import routes as slack_routes
+from .structured_logging import deployment_release
 from .telemetry import RequestTracing, history_phase, runtime_role
 from .worker import dispatcher, reconcile_workflows
 from .workflow_stop import cancel_stopped
@@ -159,10 +177,40 @@ class ConnectionInput(BaseModel):
 
 
 SESSION_MESSAGES = TypeAdapter(list[SessionMessage])
+SESSION_READ_PATH = re.compile(r"/api/sessions/(?!search\Z)[^/]+\Z")
 
 
 class EventStream(StreamingResponse):
     media_type = "text/event-stream"
+
+
+class ReadBuildHeader:
+    """Identify the serving API build on successful conversation read responses."""
+
+    def __init__(self, app: Any, build: str):
+        self.app = app
+        value = build.strip()
+        self.build = value if re.fullmatch(r"[\x21-\x7e]+", value) else ""
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if (
+            not self.build or scope.get("type") != "http" or scope.get("method") != "GET"
+            or not (path == "/api/history/sessions" or SESSION_READ_PATH.fullmatch(path))
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        async def reply(message):
+            if message.get("type") == "http.response.start" and 200 <= int(message["status"]) < 300:
+                message = {**message, "headers": [
+                    *((name, value) for name, value in message.get("headers", [])
+                      if name.lower() != b"x-taskonaut-build"),
+                    (b"x-taskonaut-build", self.build.encode("ascii")),
+                ]}
+            await send(message)
+
+        await self.app(scope, receive, reply)
 
 
 def session_view(session: Session, folder: str = "") -> dict[str, Any]:
@@ -183,6 +231,36 @@ def turn_evidence(turn: Turn) -> dict[str, Any]:
     return {"id": turn.id, "model": turn.model, "status": turn.status, "usage": json.loads(turn.usage)}
 
 
+ACTIVE_TURN_STATUSES = frozenset({
+    "starting", "running", "saving", "stopping", "waiting", "steering", "signal_sent", "accepted",
+})
+
+
+def _turn_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def turn_elapsed_seconds(turn: Turn, *, current: datetime | None = None) -> float | None:
+    """Elapsed turn time from start to finish, or to now while the turn is active."""
+    if turn.finished_at:
+        end = _turn_timestamp(turn.finished_at)
+    elif turn.status in ACTIVE_TURN_STATUSES:
+        end = current or datetime.now(UTC)
+        end = end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)
+    else:
+        return None
+    start = _turn_timestamp(turn.accepted_at) or _turn_timestamp(turn.created_at)
+    if start is None or end is None:
+        return None
+    return max(0.0, (end - start).total_seconds())
+
+
 def turn_view(turn: Turn) -> dict[str, Any]:
     return {
         **turn_evidence(turn), "session_id": turn.session_id, "actor_id": turn.actor_id, "mode": turn.mode,
@@ -190,6 +268,7 @@ def turn_view(turn: Turn) -> dict[str, Any]:
         "connections": json.loads(turn.connections),
         "accepted_at": turn.accepted_at,
         "error": turn.error, "created_at": turn.created_at, "finished_at": turn.finished_at,
+        "elapsed_seconds": turn_elapsed_seconds(turn),
     }
 
 
@@ -203,6 +282,12 @@ def connection_view(connection: Connection) -> dict[str, Any]:
     }
 
 
+class RepoKnowledgeUpsertRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=200)
+    connection_id: str = Field(min_length=1, max_length=200)
+    profile: RepoKnowledgeProfile
+
+
 def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -> FastAPI:
     owned = runtime is None
     runtime = runtime or Runtime(Settings())
@@ -214,6 +299,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         ApiErrorReporter.from_settings(config.api_error_reporting)
         if role == "api" and config is not None and config.api_error_reporting is not None else None
     )
+
+    event_hub = WorkflowEventHub()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -232,6 +319,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             async with mcp.manager.run():
                 yield
         finally:
+            await event_hub.close()
             for task in tasks:
                 task.cancel()
             if tasks:
@@ -373,10 +461,11 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     app.include_router(product_mcp_tokens.routes(runtime, actor))
     app.router.routes.append(Route(mcp.path, mcp, include_in_schema=False))
     app.include_router(agent_graph_routes(runtime, actor))
+    app.include_router(operator_inbox_routes(runtime, actor))
     from .swarm_routes import routes as swarm_routes
     app.include_router(swarm_routes(runtime, actor))
     from .rum import routes as rum_routes
-    app.include_router(rum_routes(runtime.settings.public_url))
+    app.include_router(rum_routes(runtime.settings.public_url, enabled=runtime.settings.telemetry_enabled))
 
     @app.get("/api/skills", operation_id="listInvocableSkills")
     async def invocable_skills(
@@ -470,6 +559,12 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if immutable else "no-store"
         return response
 
+    build = (
+        runtime.product.settings.taskonaut_build_sha
+        if runtime.product is not None else deployment_release()
+    ).strip()
+    app.add_middleware(ReadBuildHeader, build=build)
+
     @app.get("/health", operation_id="getHealth")
     async def health() -> HealthStatus:
         async with runtime.database.sessions() as db:
@@ -539,6 +634,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             oidc_configured=bool(product and product.settings.oidc_enabled()),
             oidc_display_name=product.settings.oidc_display_name if product else 'Organization',
             access_enabled=bool(product and product.settings.cloudflare_access_login),
+            telemetry_enabled=runtime.settings.telemetry_enabled,
         )
 
     @app.get("/api/me", operation_id="getMe")
@@ -709,9 +805,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 redaction_turns = await db.scalars(select(Turn).where(
                     Turn.id.in_([turn.id for turn in turns]),
                 ).options(load_only(Turn.id, Turn.preparation, raiseload=True)))
-                result["goal"] = redact(result["goal"], [
-                    secret for source in redaction_turns for secret in progress_secrets(runtime, source)
-                ])
+                result["goal"] = redact(result["goal"], [*progress_secrets(runtime, source) for source in redaction_turns])
             if swarm_member is not None:
                 result["session"]["swarm_id"] = swarm_member.mission_id
             from .delegation_models import DelegatedSession
@@ -763,8 +857,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             result["can_answer"] = await can_answer(runtime, user, active_turn)
             if result["can_answer"]:
                 conversation = ConversationTypeAdapter.validate_json(runtime.security.unseal(row.conversation))
-                result["pending"] = TypeAdapter(Any).dump_python(conversation.deferred_tool_requests, mode="json")
-                from .questions import can_reply_with_text
+                result["pending"] = TOOL_PAYLOAD.dump_python(conversation.deferred_tool_requests, mode="json")
                 result["can_reply_with_text"] = can_reply_with_text(conversation.deferred_tool_requests)
                 async with runtime.database.sessions() as db:
                     deadline = await db.scalar(select(Event).where(
@@ -997,12 +1090,27 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         # cancellation/terminal state is acknowledged, including lost RPCs.
         await cancel_stopped(runtime, workflow_id)
 
+    def reviewed_message(body: NewMessage) -> NewMessage:
+        from .skill_invocations import has_invocations
+
+        if (body.delivery_intent is None or body.reply_to is not None or body.engineering_contract is not None
+                or not body.prompt.strip() or has_invocations(body.prompt) or body.prompt.lstrip().startswith("/")
+                or (body.parameters or {}).get("reviewed_delivery") is not True):
+            raise HTTPException(422, "Use a plain objective for reviewed delivery.")
+        return body.model_copy(update={"prompt": f"/goal --budget none {body.prompt}"})
+
+    @app.post("/api/sessions/{session_id}/delivery-receipt", operation_id="checkDeliveryReceipt")
+    async def delivery_receipt(session_id: str, body: NewMessage, user: User = Depends(actor)) -> bool:
+        return await runtime.database.goals.confirmed_delivery(user, session_id, reviewed_message(body))
+
     @app.post("/api/sessions/{session_id}/messages", status_code=202, operation_id="createSessionMessage")
     async def send(
         session_id: str, body: NewMessage, request: Request, user: User = Depends(actor),
     ) -> GoalStartedResult | TurnView | GoalCommandResult:
         from .goals import is_goal_command
         from .skill_invocations import has_invocations
+        if body.delivery_intent is not None:
+            body = reviewed_message(body)
         if body.reply_to is None and is_goal_command(body.prompt):
             result = await runtime.database.goals.command(user, session_id, body, chat_launch=True)
             async with runtime.database.sessions() as db:
@@ -1015,9 +1123,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 from .progress import progress_secrets
                 async with runtime.database.sessions() as db:
                     sources = list(await db.scalars(select(Turn).where(Turn.session_id == session_id)))
-                result["goal"] = redact(result["goal"], [
-                    secret for source in sources for secret in progress_secrets(runtime, source)
-                ])
+                result["goal"] = redact(result["goal"], [*progress_secrets(runtime, source) for source in sources])
             return (GoalStartedResult if "id" in result else GoalCommandResult).model_validate(result)
         if body.reply_to is not None:
             async with runtime.database.sessions() as db:
@@ -1046,27 +1152,29 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             await db.refresh(turn)
             await runtime.database.swarms.editable_input(db, turn)
             prompt = await runtime.skill_invocations.normalize(body.prompt, user, session)
+            from .message_sources import MessageSources
             from .models import MessageSource
             message = await db.scalar(select(Message).where(Message.identity == f"user:{turn.id}"))
-            source = await db.get(MessageSource, message.identity) if message else None
             execution_prompt = prompt
             if message is None:
                 raise HTTPException(409, "The original input is unavailable. Send a correction instead.")
-            from .message_sources import public_message
-            original, provenance = await public_message(runtime.database, db, message)
+            sources = await MessageSources.load(db, [message])
+            source = sources.saved.get(message.identity)
+            original, provenance = sources.project(runtime.database, message)
             if provenance and provenance.get("legacy_review_required"):
                 raise HTTPException(409, "Review this older message in Slack and send a correction instead.")
             if original != body.expected_prompt:
                 raise HTTPException(409, "The message changed. Review it before saving again.")
             if source is None:
-                source = MessageSource(message_identity=message.identity, kind=(provenance or {}).get("kind", "web"),
-                                       revision=0, data=runtime.security.seal(provenance or {"kind": "web"}))
+                provenance = provenance or {"kind": "web"}
+                source = MessageSource(message_identity=message.identity, kind=provenance.get("kind", "web"), revision=0)
                 db.add(source)
             frozen = runtime.security.unseal(turn.prompt).decode()
             if not frozen.startswith(original):
                 raise HTTPException(409, "The original input is unavailable. Send a correction instead.")
             execution_prompt += frozen[len(original):]
-            provenance = json.loads(runtime.security.unseal(source.data))
+            if provenance is None:
+                raise HTTPException(409, "The original input is unavailable. Send a correction instead.")
             provenance["edited_in"] = "web"
             source.data = runtime.security.seal(provenance)
             source.revision += 1
@@ -1143,16 +1251,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                     calls[identity] = await login_result(
                         db, session_id, (pending.metadata or {}).get(identity) or {}, outcome,
                     )
-            for identity, value in body.answers.items():
-                call = questions.get(identity)
-                if call is None or call.tool_name != "ask_user_question":
-                    raise HTTPException(422, "Unknown question.")
-                try:
-                    calls[identity] = ask_user_result(
-                        AskUserRequest.from_tool_call(call), TypeAdapter(AskUserResponse).validate_python(value)
-                    )
-                except ValueError as error:
-                    raise HTTPException(422, "Provide a valid response to each question.") from error
+            calls.update(question_answers(questions, body.answers))
             try:
                 results = pending.build_results(approvals={**approvals, **body.approvals}, calls=calls)
                 if pending.remaining(results) is not None:
@@ -1161,10 +1260,84 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 raise HTTPException(422, "Complete every current question, approval, and secure access request.") from error
         resumed = await runtime.database.resume(
             resumed_actor, session_id, turn.id, body.request_key,
-            TypeAdapter(DeferredToolResults).dump_python(results, mode="json"),
+            DEFERRED_RESULTS.dump_python(results, mode="json"),
             received_at=request.state.taskonaut_received_at,
         )
         return TurnView.model_validate(turn_view(resumed))
+
+    async def _repo_knowledge_scope(
+        user: User, session_id: str, connection_id: str,
+    ) -> tuple[RunScope, RepoKnowledgeStore, RepoKnowledgeSource]:
+        if runtime.product_connections is None:
+            raise HTTPException(403, "Repository knowledge requires configured product connections.")
+        async with runtime.database.sessions() as db:
+            session = await runtime.database.allowed_session(db, session_id, user)
+            execution_context = await runtime.database.execution_context(db, session)
+            grants = await runtime.database.resolve_grants(
+                db,
+                user.id,
+                [connection_id],
+                shared_session=execution_context.visibility == "shared",
+                surface=execution_context.surface,
+            )
+        scope = RunScope(
+            session_id=session_id,
+            turn_id="repo-knowledge",
+            actor_id=user.id,
+            model=runtime.settings.default_model,
+            visibility=execution_context.visibility,
+            surface=execution_context.surface,
+            execution_context=execution_context,
+            grants=tuple(grants),
+        )
+        store = RepoKnowledgeStore(runtime.objects, database=runtime.database)
+        resolver = make_repo_access_resolver(runtime.product_connections)
+        source = RepoKnowledgeSource(store, resolver)
+        return scope, store, source
+
+    @app.post(
+        "/api/sessions/{session_id}/questions/answers",
+        status_code=202,
+        operation_id="answerSessionQuestions",
+    )
+    async def answer_questions_route(
+        session_id: str, body: AnswerQuestionsInput, request: Request, user: User = Depends(actor),
+    ) -> TurnView:
+        resumed = await answer_session_questions(
+            runtime, user, session_id, body, received_at=request.state.taskonaut_received_at,
+        )
+        return TurnView.model_validate(turn_view(resumed))
+
+    @app.post("/api/sessions/start-run", status_code=202, operation_id="startSessionRun")
+    async def start_session_run_route(
+        body: StartSessionRunInput, user: User = Depends(actor),
+    ) -> StartSessionRunReceipt:
+        return await start_session_run(runtime, user, body)
+
+    @app.get("/api/product/repo-knowledge", operation_id="getRepoKnowledge")
+    async def get_repo_knowledge(
+        session_id: str = Query(min_length=1, max_length=200),
+        connection_id: str = Query(min_length=1, max_length=200),
+        repo_key: str = Query(min_length=1, max_length=300),
+        user: User = Depends(actor),
+    ) -> RepoKnowledgeProfile | None:
+        scope, _store, source = await _repo_knowledge_scope(user, session_id, connection_id)
+        try:
+            return await source.read_for_actor(scope, repo_key)
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from error
+
+    @app.put("/api/product/repo-knowledge", operation_id="upsertRepoKnowledge")
+    async def upsert_repo_knowledge(
+        body: RepoKnowledgeUpsertRequest, user: User = Depends(actor),
+    ) -> RepoKnowledgeProfile:
+        scope, store, source = await _repo_knowledge_scope(user, body.session_id, body.connection_id)
+        authorized = await source._authorized_repos(scope)
+        if body.profile.repo_key not in authorized:
+            raise HTTPException(403, "Repository knowledge access denied: grant missing or revoked.")
+        tenant_scope = _default_tenant_scope(scope)
+        await store.save(tenant_scope, body.profile)
+        return body.profile
 
     @app.get(
         "/api/sessions/{session_id}/events", operation_id="streamSessionEvents", response_class=EventStream,
@@ -1195,30 +1368,26 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             yield "event: connected\ndata: {}\n\n"
             try:
                 handle = client.get_workflow_handle(turn.workflow_id)
-                next_offset = cursor
-                finished = False
-                while not finished and not await request.is_disconnected():
-                    previous_offset = next_offset
-                    async with runtime.durability.stream_agent_events(
-                        client, handle, from_offset=next_offset, topic=PUBLIC_TOPIC,
-                    ) as native:
-                        async for event in native:
-                            next_offset = native.offset + 1
-                            if isinstance(event, AgentRunResultEvent):
-                                finished = is_turn_run(event.result.run_id, turn.id)
-                            item = public_event(event)
-                            if item is not None:
-                                yield f"id: {native.offset}\ndata: " + json.dumps(
-                                    redact(item, secret_values), ensure_ascii=False, default=str
-                                ) + "\n\n"
-                    # Workflow Streams can end its iterator normally when its
-                    # poll is cancelled. Preserve our reader's cancellation:
-                    # reopening here would keep the old API alive during drain.
-                    reader = asyncio.current_task()
-                    if reader is not None and reader.cancelling():
-                        raise asyncio.CancelledError
-                    if next_offset == previous_offset:
+                async for entry in event_hub.subscribe(
+                    (turn.workflow_id, PUBLIC_TOPIC),
+                    cursor,
+                    lambda start: runtime.durability.stream_agent_events(
+                        client, handle, from_offset=start, topic=PUBLIC_TOPIC,
+                    ),
+                    is_finished=lambda event: (
+                        isinstance(event, AgentRunResultEvent) and is_turn_run(event.result.run_id, turn.id)
+                    ),
+                    transform=public_event,
+                ):
+                    if await request.is_disconnected():
+                        return
+                    if entry == "refresh":
+                        yield 'event: refresh\ndata: {}\n\n'
                         break
+                    event_offset, item = entry
+                    yield f"id: {event_offset}\ndata: " + json.dumps(
+                        redact(item, secret_values), ensure_ascii=False, default=str
+                    ) + "\n\n"
             except asyncio.CancelledError:
                 raise
             except Exception:

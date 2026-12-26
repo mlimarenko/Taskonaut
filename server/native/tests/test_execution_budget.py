@@ -1,7 +1,5 @@
 """One activity deadline, and a repeated read bounded by what is left of it."""
 
-from __future__ import annotations
-
 import asyncio
 import unittest
 from contextlib import asynccontextmanager
@@ -12,14 +10,13 @@ from unittest.mock import AsyncMock, patch
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import ToolDefinition
-from temporalio.worker import ExecuteActivityInput
-
 from taskonaut import execution_budget
 from taskonaut.agent_graph_contracts import GraphBinding, GraphReference
 from taskonaut.contracts import RunScope
 from taskonaut.execution import AuthorizedActivity
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.tools.tool_caller import RetryPolicy, ToolCaller
+from temporalio.worker import ExecuteActivityInput
 
 GRAPH = 12345678
 
@@ -62,8 +59,9 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
 
         database = SimpleNamespace(
             authorize_scope=AsyncMock(),
-            graphs=SimpleNamespace(authorize=AsyncMock(return_value=None),
-                                   remaining_seconds=AsyncMock(return_value=graph_remaining)),
+            _authorize_scope=AsyncMock(return_value=([], None, None)),
+            graphs=SimpleNamespace(authorize=AsyncMock(return_value=object()),
+                                   _remaining_seconds=AsyncMock(return_value=graph_remaining)),
             sessions=SessionContext(),
             tracer=SimpleNamespace(start_as_current_span=lambda *a, **k: None),
         )

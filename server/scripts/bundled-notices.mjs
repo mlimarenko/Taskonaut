@@ -1,11 +1,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 export const noticesFileName = 'THIRD-PARTY-LICENSES.json';
-export const serverRoot = fileURLToPath(new URL('../', import.meta.url));
-const materials = fileURLToPath(new URL('./bundled-notices-materials/', import.meta.url));
+export const serverRoot = path.resolve(import.meta.dirname, '..');
+const materials = path.join(import.meta.dirname, 'bundled-notices-materials');
 
 function object(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {

@@ -1,7 +1,5 @@
 """Native Toolbox SQL sources and their exact dialect contracts."""
 
-from __future__ import annotations
-
 from .toolbox_profiles import SQL, Field, Profile
 
 _MYSQL_TLS = {"disable": "false", "preferred": "preferred", "require": "true"}

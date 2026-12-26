@@ -5,8 +5,6 @@ result acceptance and failure/Stop settlement. Runner health is checked outside
 the publication transaction and never authorizes an empty storage replacement.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import logging
@@ -16,12 +14,11 @@ import httpx
 from fastapi import HTTPException
 from grpclib.const import Status
 from grpclib.exceptions import GRPCError
-from pydantic import TypeAdapter
 from pydantic_ai import ConversationTypeAdapter
 from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
 from sqlalchemy import literal, select, update
 
-from .contracts import PreparedTurn, RunScope
+from .contracts import PREPARED_TURN, WORKSPACE_REF, RunScope
 from .failed_action_attempts import settle_failed_action_attempts
 from .failure_diagnostics import FAILURE_KIND, safe_failure_metadata
 from .models import Event, Message, Session, Turn, now
@@ -63,6 +60,22 @@ class ProviderSnapshots:
     async def capture(self, reference: WorkspaceRef, *, require_live: bool) -> str:
         raise RuntimeError("Retained computers are read-only; filesystem capture is disabled")
 
+
+def answer_fingerprint(
+    scope: RunScope, *, conversation: str, output: str, workspace: dict[str, Any] | None,
+    usage: dict[str, Any], deferred: bool = False, checkpoint_workspace: bool = False,
+) -> str:
+    result_identity = {
+        "conversation": conversation, "output": output, "workspace": workspace,
+        "usage": usage, "deferred": deferred,
+    }
+    if checkpoint_workspace:
+        result_identity["checkpoint_workspace"] = True
+    if deferred and scope.background_delegation:
+        result_identity["background_agents"] = scope.background_agents
+    return hashlib.sha256(json.dumps(result_identity, sort_keys=True).encode()).hexdigest()
+
+
 class AnswerSettlement:
     def __init__(self, database: Database, *, snapshots: SnapshotCapture | None = None):
         self.database = database
@@ -72,14 +85,14 @@ class AnswerSettlement:
         if not reference:
             await self.settle(turn_id)
             return
-        ref = TypeAdapter(WorkspaceRef).validate_python(reference)
+        ref = WORKSPACE_REF.validate_python(reference)
         if ref.provider in {"modal", "lambda", "docker"}:
             async with self.database.sessions() as db:
                 turn = await db.get(Turn, turn_id)
                 if turn is None or not turn.preparation:
                     raise ValueError("The saved answer has no authorized preparation.")
                 preparation = turn.preparation
-                prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
+                prepared = PREPARED_TURN.validate_json(self.database.security.unseal(turn.preparation))
             async with self.database.sessions.begin() as db:
                 session, turn = await locked_scope(self.database, db, prepared.scope, status=("saving", "waiting"))
                 if (turn.preparation != preparation or prepared.workspace != reference
@@ -88,7 +101,7 @@ class AnswerSettlement:
                     raise PermissionError("The retained workspace authority changed before settlement.")
                 await require_settled(db, session.id)
                 if turn.status == "saving":
-                    self._settle_answer(turn, session)
+                    await self._settle_answer(db, turn, session)
             return
         if ref.provider == "runner":
             from .runner_contracts import RunnerScope
@@ -98,7 +111,7 @@ class AnswerSettlement:
                 turn = await db.get(Turn, turn_id)
                 if turn is None or not turn.preparation:
                     raise ValueError("The saved answer has no authorized preparation.")
-                prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
+                prepared = PREPARED_TURN.validate_json(self.database.security.unseal(turn.preparation))
             scope = prepared.scope
             async with self.database.sessions.begin() as db:
                 session, turn = await locked_scope(self.database, db, scope, status="saving")
@@ -120,7 +133,7 @@ class AnswerSettlement:
                         or session.revision != revision or turn.preparation != preparation):
                     raise PermissionError("The workspace changed during settlement.")
                 await require_settled(db, session.id)
-                self._settle_answer(turn, session, warning=warning)
+                await self._settle_answer(db, turn, session, warning=warning)
             return
         if ref.provider == "local":
             # Local workspaces are used only by deterministic supplementary tests.
@@ -134,15 +147,10 @@ class AnswerSettlement:
         deferred: bool = False,
         checkpoint_workspace: bool = False,
     ) -> bool:
-        result_identity = {
-            "conversation": conversation, "output": output, "workspace": workspace,
-            "usage": usage, "deferred": deferred,
-        }
-        if checkpoint_workspace:
-            result_identity["checkpoint_workspace"] = True
-        if deferred and scope.background_delegation:
-            result_identity["background_agents"] = scope.background_agents
-        fingerprint = hashlib.sha256(json.dumps(result_identity, sort_keys=True).encode()).hexdigest()
+        fingerprint = answer_fingerprint(
+            scope, conversation=conversation, output=output, workspace=workspace,
+            usage=usage, deferred=deferred, checkpoint_workspace=checkpoint_workspace,
+        )
         if workspace and workspace.get("provider") not in COMPUTER_PROVIDERS | {"local"}:
             raise ValueError("Unsupported workspace provider")
         checkpointing = False
@@ -190,7 +198,7 @@ class AnswerSettlement:
                 if not turn.preparation:
                     raise PermissionError("The retained workspace has no authorized preparation.")
                 preparation = turn.preparation
-                prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
+                prepared = PREPARED_TURN.validate_json(self.database.security.unseal(turn.preparation))
                 if (not retained or workspace != saved_workspace or prepared.workspace != saved_workspace
                         or prepared.scope.session_id != scope.session_id or prepared.scope.turn_id != scope.turn_id
                         or prepared.scope.actor_id != scope.actor_id or prepared.scope.product_grant != scope.product_grant
@@ -252,19 +260,19 @@ class AnswerSettlement:
                 from .questions import record_optional_deadline
                 record_optional_deadline(self.database, db, turn)
                 if scope.background_delegation and turn.preparation:
-                    prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
+                    prepared = PREPARED_TURN.validate_json(self.database.security.unseal(turn.preparation))
                     prepared.scope.background_delegation = True
                     prepared.scope.background_agents = [
                         child for child in scope.background_agents if child not in completed_agents
                     ]
-                    turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
+                    turn.preparation = self.database.security.seal(PREPARED_TURN.dump_json(prepared))
             if checkpointing:
                 if turn.preparation is None or workspace is None:
                     raise ValueError("A checkpoint requires the original prepared workspace.")
-                prepared = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
+                prepared = PREPARED_TURN.validate_json(self.database.security.unseal(turn.preparation))
                 prepared.checkpoint_workspace = True
                 prepared.checkpoint_waiting = deferred
-                turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
+                turn.preparation = self.database.security.seal(PREPARED_TURN.dump_json(prepared))
                 session.snapshot = pending_checkpoint(scope, workspace, conversation, fingerprint)
             await db.execute(update(Turn).where(
                 Turn.parent_turn == turn.id, Turn.status == "accepted"
@@ -296,13 +304,14 @@ class AnswerSettlement:
             session = await db.get(Session, turn.session_id)
             if session is None or session.active_turn != turn.id or turn.status != "saving":
                 return
-            self._settle_answer(turn, session, snapshot=snapshot, warning=warning)
+            await self._settle_answer(db, turn, session, snapshot=snapshot, warning=warning)
 
-    def _settle_answer(
-        self, turn: Turn, session: Session | None, *, snapshot: str | None = None, warning: str | None = None,
+    async def _settle_answer(
+        self, db: AsyncSession, turn: Turn, session: Session | None, *, snapshot: str | None = None,
+        warning: str | None = None, stopping: bool = False,
     ) -> None:
         """Later cleanup cannot downgrade a published answer to failure or Stop."""
-        prepared = TypeAdapter(PreparedTurn).validate_json(
+        prepared = PREPARED_TURN.validate_json(
             self.database.security.unseal(turn.preparation)
         ) if turn.preparation else None
         if prepared and prepared.checkpoint_waiting:
@@ -324,6 +333,10 @@ class AnswerSettlement:
             # clear a later Stop/deletion or publish a late computer image.
             session.status = "stopped" if stopped else "idle"
             session.active_turn = None
+            if not stopped and not stopping:
+                from .integrations.delivery_review_return import admit_repair
+
+                await admit_repair(self.database, db, turn)
 
     async def fail(
         self, turn_id: str, message: str, *, only_unsettled: bool = False,
@@ -353,8 +366,8 @@ class AnswerSettlement:
                                  or session.active_turn != turn.id or session.status != "waiting"):
                 return
             if turn.status == "saving" and turn.result_accepted:
-                self._settle_answer(
-                    turn, session,
+                await self._settle_answer(
+                    db, turn, session,
                     warning="The answer was saved, but computer snapshot settlement was interrupted.",
                 )
                 return
@@ -409,8 +422,8 @@ class AnswerSettlement:
             if session is None or session.active_turn != turn.id:
                 return
             if turn.status == "saving" and turn.result_accepted:
-                self._settle_answer(
-                    turn, session,
+                await self._settle_answer(
+                    db, turn, session, stopping=True,
                     warning="The answer was saved before Stop interrupted computer snapshot settlement.",
                 )
                 return
@@ -419,7 +432,7 @@ class AnswerSettlement:
                 session.last_actor_id = turn.actor_id
                 session.last_model = turn.model
                 if turn.preparation:
-                    prepared = TypeAdapter(PreparedTurn).validate_json(
+                    prepared = PREPARED_TURN.validate_json(
                         self.database.security.unseal(turn.preparation)
                     )
                     session.last_grants = prepared.scope.grants_key

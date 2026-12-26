@@ -1,7 +1,5 @@
 """Reserve metered requests at their native worst case before dispatch."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from collections.abc import Sequence
@@ -156,14 +154,15 @@ class InferenceBudget(BaseModel):
                     output_tokens -= excess
         return (Decimal(input_tokens) * input_rate + Decimal(output_tokens) * output_rate) / Decimal(1_000_000)
 
-    def validate_wire(self, alias: str, body: dict[str, Any]) -> None:
+    def validate_wire(self, alias: str, body: dict[str, Any], *, allow_images: bool = False) -> None:
         tariff = self.tariff(alias)
         if tariff is None or not tariff.output_usd_per_million or self.reservation(alias) is None:
             raise ValueError("This model route has no bounded Responses tariff.")
         native = tariff.native
         if native is not None and body.get("model") != native.model:
             raise ValueError("The provider model differs from its admitted window.")
-        validate_wire(body, output_limit=self.output_limit, native_output=native.output_tokens if native else None)
+        validate_wire(body, output_limit=self.output_limit, native_output=native.output_tokens if native else None,
+                      allow_images=native is not None and allow_images)
         if (
             type(body.get("num_retries")) is not int
             or body["num_retries"] != 0

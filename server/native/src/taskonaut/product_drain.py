@@ -1,7 +1,5 @@
 """Maintenance control around the existing SDK/Temporal execution owner."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re

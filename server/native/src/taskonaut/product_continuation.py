@@ -18,8 +18,6 @@ for verified snapshot/export/restore. Normal native turns remain a cheap no-op.
 No RunScope schema extension or replacement agent/workflow engine is required.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 from contextlib import suppress

@@ -6,8 +6,6 @@ bound to one materialized SDK request, original scope, and Temporal activity.
 It is not a user login, run token, or permission to replay a paid request.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
@@ -17,13 +15,19 @@ from typing import TYPE_CHECKING, Any
 import httpx2
 from fastapi import APIRouter, HTTPException, Request
 from itsdangerous import BadSignature, URLSafeTimedSerializer
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 from starlette.responses import Response, StreamingResponse
 
-from .contracts import RunScope
+from .contracts import RUN_SCOPE, RunScope
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
 from .models import now
-from .product_inference import InferenceAdmissionError, drain, transported_denial_basis
+from .product_inference import (
+    DENIAL_REASON_CODES,
+    InferenceAdmissionError,
+    denial_reason,
+    drain,
+    transported_denial_basis,
+)
 from .structured_logging import log_event
 from .telemetry import PROPAGATOR, attached
 
@@ -33,16 +37,21 @@ if TYPE_CHECKING:
 
 MAX_ENVELOPE_BYTES = 64 * 1024
 ROUTES = {"responses", "responses/compact", "chat/completions", "decisions"}
-SCOPE = TypeAdapter(RunScope)
 DENIED_HEADER = "x-taskonaut-inference-denied"
 BASIS_HEADER = "x-taskonaut-inference-basis"
 
 
-def _denied(error: Exception | None = None, status_code: int = 409) -> Response:
+def _denied(
+    error: Exception | None = None,
+    status_code: int = 409,
+    *,
+    reason: str | None = None,
+) -> Response:
     basis = transported_denial_basis(getattr(error, "basis", "other"))
+    resolved_reason = reason if reason in DENIAL_REASON_CODES else denial_reason(error)
     log_event(
         "inference.denied", "Model request declined before dispatch", deduplicate=False,
-        status=status_code, outcome=basis,
+        status=status_code, outcome=basis, reason=resolved_reason,
     )
     return Response(
         status_code=status_code,
@@ -70,7 +79,7 @@ def broker_request(
     # The broker never needs connector credentials to check inference authority.
     scope = replace(activity.scope, grants=[replace(grant, credential="") for grant in activity.scope.grants])
     envelope = _signer(service).dumps({
-        "v": 1, "scope": SCOPE.dump_python(scope, mode="json"), "activity": activity.identity,
+        "v": 1, "scope": RUN_SCOPE.dump_python(scope, mode="json"), "activity": activity.identity,
         "logical": activity.logical_identity, "ordinal": activity.requests,
         "foreground": activity.foreground,
         "body": hashlib.sha256(content).hexdigest(), "route": route,
@@ -117,7 +126,7 @@ def _verify(
                    for name in ("activity", "logical"))
         ):
             raise ValueError
-        scope = SCOPE.validate_python(value["scope"])
+        scope = RUN_SCOPE.validate_python(value["scope"])
         policy = service.database.settings.inference_acceptance
         if ("acceptance_policy_digest" not in value or
             value["acceptance_policy_digest"] != (policy.policy_digest if policy is not None else None)):
@@ -164,7 +173,7 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
         except InferenceAdmissionError as error:
             return _denied(error, 403)
         except (PermissionError, HTTPException):
-            return _denied(None, 403)
+            return _denied(None, 403, reason="scope_unauthorized")
         activity = InferenceActivity(
             service.database, scope, identity, requests=ordinal - 1, logical_identity=logical,
             foreground=foreground, broker_received_at=received_at,

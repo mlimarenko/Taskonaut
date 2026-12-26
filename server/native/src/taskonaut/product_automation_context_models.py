@@ -1,7 +1,5 @@
 """Immutable execution selections and event cursors; no copied definitions."""
 
-from __future__ import annotations
-
 from sqlalchemy import BigInteger, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 

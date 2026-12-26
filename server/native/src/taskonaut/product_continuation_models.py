@@ -1,7 +1,5 @@
 """Explicit product continuation records; importing this module performs no I/O."""
 
-from __future__ import annotations
-
 from sqlalchemy import BigInteger, Boolean, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 

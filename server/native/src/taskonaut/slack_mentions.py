@@ -4,8 +4,6 @@ Reuse the product's workspace-scoped name cache, without enrolling mentioned
 people as users or changing authored text, turn prompts, or personal access.
 """
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import re

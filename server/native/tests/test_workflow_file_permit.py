@@ -21,7 +21,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import FileEntry, WorkspaceRef
-from pydantic_ai_harness.filesystem._toolset import FileSystemToolset
+from pydantic_ai_harness.file_system import FileSystemToolset
 from sqlalchemy import select
 from temporalio.exceptions import ApplicationError
 from temporalio.worker import ExecuteActivityInput
@@ -299,14 +299,14 @@ class WorkflowFilePermitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["mutation"], claim.key)
 
     async def test_edit_file_writes_only_the_retained_replacement(self):
-        from pydantic_ai_harness.filesystem._toolset import _replacements
+        from pydantic_ai_harness.file_system._content import normalize_replacements
 
         self.store.files["/workspace/note.txt"] = b"hello world"
         ctx, _ = await self._prepare("edit_file",
             {"path": "note.txt", "old_text": "world", "new_text": "there"})
         backend = ctx.workspace
         scope = await self.tools._scope(backend)
-        message = await self.tools._edit_file(scope, None, "note.txt", _replacements("world", "there", None))
+        message = await self.tools._edit_file(scope, None, "note.txt", normalize_replacements("world", "there", None))
         self.assertIn("Edited note.txt", message)
         self.assertEqual(self.store.files, {"/workspace/note.txt": b"hello there"})
         writes = [call for call in backend.workspace_calls if call.method == "write_bytes"]

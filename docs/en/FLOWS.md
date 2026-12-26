@@ -17,18 +17,38 @@ edge. Required approvals, permissions, and limits stay in force.
 
 ## Blocks
 
-| Block | What it does | Main settings |
-| --- | --- | --- |
-| **Agent** | One model step with instructions, tools and limits | Model and reasoning effort, instructions, tools, connections, context, node limits, outputs |
-| **Condition** | Chooses a transition from a checked rule without a model call | Predicate; true/false/missing/error outcomes |
-| **Wait** | Holds the run for a timer, read predicate, question, approval or external event | Wait kind, timeout, satisfied/timeout/unavailable outcomes |
-| **Connector action** | Runs one connector operation without a model | Operation, grant, arguments, outcomes |
-| **Workspace command** | Runs an allowed command in the prepared workspace | Command, execution limits, outcomes |
+Open a draft in **Processes**. The block palette offers the first six types. Configure the others in an existing or imported process.
 
-The graph contract also has **Decision**, **Evidence gate** and **Subworkflow**.
-They appear in the diagram and inspector but are not ordinary palette blocks. A
-gate waits for declared producers, decides only current artifact versions and
-cannot approve its own subject.
+| Block | When to use it | What to set |
+| --- | --- | --- |
+| Agent | Produce an answer, file or data | Model, inputs, instructions, result and tools |
+| Condition | Branch on a rule without a model | Inputs, comparison and routes for true, false, missing data and errors |
+| Wait | Pause for time, data, a question, approval or an event | Wait type, reason, timeout and outcomes |
+| Connector action | Run one operation without a model | Operation, account, arguments, retries and outcomes |
+| Workspace command | Run an allowed command | Workspace, arguments, limits and outcomes |
+| Decision | Let a model pick one option | Model, instructions, criteria and destinations |
+| Evidence gate | Review one version of the materials | Materials, reviewers, decision count and rework steps |
+| Subworkflow | Call a saved process | Pinned revision, inputs, return paths and retry limits |
+
+### Pass a file to another step
+
+1. Add two agents, Diagnosis and Review. Open **Task** on Diagnosis and describe what to write, for example: “Explain the cause and how to verify the fix.”
+2. Under **Result**, click **Artifact**. Enter `diagnosis.md`, choose **File** and keep **Require this result from the agent** checked. Under **Hand to blocks**, select Review and save. The editor generates the key.
+3. In **Transitions**, open `done`, choose **Continue to blocks**, select Review and save. Passing data does not start the recipient. It also needs a route.
+4. Check **Inputs** on Review: the file from Diagnosis is listed there. The eye button **What the model sees** shows a template, not live values.
+
+For a ticket number or SHA, add a **Field** instead of an artifact. In a sequential process, click **Input** on the recipient, choose **Step result**, then the source and field. Other sources include a user request, fixed value and launch parameter.
+
+### Add a decision choice
+
+The author defines the choices. The model picks one using the instructions and criteria. A regular decision reads the original request, not earlier agent replies. To review another step’s output, use a decision bound to an evidence gate.
+
+1. Click **+ Block → Decision**. Enter “Classify the customer request by topic.” Edit the initial choices to cover `delivery` and `payment`.
+2. Open **Task → Add choice**. Use `refund` as the key. Under **When to choose**, enter “The customer wants to return a purchase or get their money back.”
+3. Under **Go to**, select a step that handles refunds or end the branch.
+4. Click **Add choice**, validate and save the draft. Select a row to edit it. Keep 2 to 32 choices.
+
+If a decision is already tied to an evidence gate, every choice leads to that gate. Click **Next: review rule** to set the action and reason. Edit existing rules under **How to handle each choice** on the gate. Ordinary decisions do not need review rules.
 
 ## Describe a flow
 
@@ -116,17 +136,7 @@ records the settlement. The chat shows `awaiting_decision` and the MR link.
 
 ## Node settings
 
-- **Outcomes** are transition labels. An edge naming an undeclared outcome is
-  refused.
-- **Inputs** are `literal`, `input` or `reference` to a declared output. A missing
-  reference does not fall back to a string.
-- **Tools** are built-ins or connector operations. The connection grant still
-  applies.
-- **Limits** bound visits, inference requests and wall-clock time. A node limit can
-  only narrow the graph limit.
-- **Outputs** are declared artifacts. A gate can bind only declared artifacts.
-- **Rework** names producer steps that may be revisited; it is bounded and does not
-  reuse an old decision for a new artifact.
+Use agent **Settings** for the name, fallback model, tools and limits. Connection permissions still apply and step limits cannot exceed process limits. A new version of reviewed materials requires a fresh decision.
 
 ## Step timing
 

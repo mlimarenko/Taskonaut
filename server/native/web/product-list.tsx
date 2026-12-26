@@ -16,8 +16,8 @@ export function RefreshButton({ loading, retry, onClick, children, ...props }: P
   </Button>
 }
 
-export type { ProductStatusTone, ProductStatusValue, ConnectionStatusInput, ConnectionStatusKey } from "./product-list-status"
-export { connectionStatus, credentialStatus, automationConditionTone, automationRunTone, automationStatusValue, settingsAutomationCondition } from "./product-list-status"
+export type { ProductStatusTone, ProductStatusValue, ConnectionAccountInput, ConnectionStatusInput, ConnectionStatusKey } from "./product-list-status"
+export { connectionAccountSegments, connectionStatus, credentialStatus, automationConditionTone, automationRunTone, automationStatusValue, settingsAutomationCondition } from "./product-list-status"
 export type { AutomationCondition } from "./product-list-status"
 
 const statusIcons: Record<ProductStatusTone, LucideIcon> = {
@@ -87,8 +87,8 @@ export function ProductListEmpty({ kind, title, description, action, level = 2 }
   </div>
 }
 
-export function useListSearch() {
-  const [value, setValue] = useState("")
+export function useListSearch(initialValue = "") {
+  const [value, setValue] = useState(initialValue)
   const input = useRef<HTMLInputElement>(null)
   function clear() {
     setValue("")
@@ -100,9 +100,12 @@ export function useListSearch() {
 type RemoteListSearchQuery = { kind: "ready"; term: string } | { kind: "pending" | "blocked" }
 export type ListSearch = ReturnType<typeof useListSearch> & { query?: RemoteListSearchQuery }
 
-export function useRemoteListSearch() {
-  const search = useListSearch()
-  const [settled, setSettled] = useState("")
+export function useRemoteListSearch(initialValue = "") {
+  const search = useListSearch(initialValue)
+  const [settled, setSettled] = useState(() => {
+    const term = initialValue.trim()
+    return remoteListSearchTooLong(term) ? "" : term
+  })
   const term = search.value.trim()
   const tooLong = remoteListSearchTooLong(term)
   useEffect(() => {

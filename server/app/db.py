@@ -5,7 +5,7 @@ import json
 import os
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,7 +13,7 @@ from .database import PostgresDatabase, sqlite_connection, connection_scope
 from .attachments import Attachments
 from .blob_storage import ArtifactStore, ObjectStorage
 from .slack_mentions import SlackMentions
-from .scheduling_diagnostics import age_ms, record, slow_database
+from .scheduling_diagnostics import age_ms, elapsed_ms, record, slow_database
 
 
 # Shared by scoped selection (before LIMIT) and the returned match excerpts.
@@ -36,7 +36,7 @@ SESSION_SEARCH_CTE = """WITH search_input(term) AS (VALUES {terms}),
 
 
 def now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 async def drain[T](task: asyncio.Task[T]) -> T:
@@ -374,9 +374,11 @@ class Store:
     @contextmanager
     def connect(self, *, write_scope=None):
         started = time.monotonic()
+        checkout_ms = None
         try:
             if self.database:
                 with self.database.connect(write_scope=write_scope) as conn:
+                    checkout_ms = elapsed_ms(started)
                     conn.commit_callbacks = []
                     yield conn
                 if conn.changed:
@@ -407,7 +409,8 @@ class Store:
         finally:
             # Include pool acquisition, lock waits, commit/rollback and close
             # for either backend, including failed connection attempts.
-            slow_database(started, backend='postgresql' if self.database else 'sqlite')
+            slow_database(started, backend='postgresql' if self.database else 'sqlite',
+                          checkout_ms=checkout_ms)
 
     def close(self):
         self.objects.close()
@@ -1014,7 +1017,7 @@ class Store:
             return
         individuals = conn.execute("SELECT id FROM users WHERE kind IN ('google','cloudflare','oidc') AND email=?", (email,)).fetchall()
         slack = conn.execute("SELECT * FROM users WHERE kind='slack' AND email=? AND profile_eligible=1", (email,)).fetchall()
-        fresh_after = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        fresh_after = (datetime.now(UTC) - timedelta(days=1)).isoformat()
         # Retain collision detection for older/deactivated Slack identities too:
         # a recycled corporate email must not move old spend to another person.
         slack_count = conn.execute("SELECT COUNT(*) FROM users WHERE kind='slack' AND email=?", (email,)).fetchone()[0]

@@ -7,6 +7,8 @@ import time
 from .connector_errors import ConnectorError
 from .slack_origin import installation_authority
 
+SLACK_MENTION_BINDING_CHANGED = 'Slack mention binding changed'
+
 MENTION = re.compile(r'<@([UW][A-Z0-9]{7,30})(?:\|[^<>\n]*)?>')
 MAX_MENTIONS = 50
 
@@ -124,15 +126,15 @@ class SlackMentions:
             try:
                 async with asyncio.timeout(8):
                     if not self.enabled(connectors, instance_id, authority, team):
-                        raise ValueError('Slack mention binding changed')
+                        raise ValueError(SLACK_MENTION_BINDING_CHANGED)
                     token = await connectors.slack_bot_token(instance_id)
                     if not self.enabled(connectors, instance_id, authority, team):
-                        raise ValueError('Slack mention binding changed')
+                        raise ValueError(SLACK_MENTION_BINDING_CHANGED)
                     result = await connectors.request('GET', 'https://slack.com/api/users.info',
                         headers={'Authorization': f'Bearer {token}'}, params={'user': row['user_id']},
                         allowed_errors=('user_not_found', 'missing_scope', 'ratelimited'))
                 if not self.enabled(connectors, instance_id, authority, team):
-                    raise ValueError('Slack mention binding changed')
+                    raise ValueError(SLACK_MENTION_BINDING_CHANGED)
                 user = result.get('user')
                 if (not result.get('ok') or not isinstance(user, dict)
                         or user.get('id') != row['user_id'] or user.get('team_id') != team):

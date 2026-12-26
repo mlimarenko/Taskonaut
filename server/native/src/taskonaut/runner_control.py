@@ -1,6 +1,4 @@
 """Transport to an explicitly bound prepared runner; writes are never retried."""
-from __future__ import annotations
-
 import asyncio
 from typing import Any
 
@@ -71,7 +69,8 @@ class RunnerControl:
                                              json=body, headers=headers)
                 response.raise_for_status()
                 value = response.json()
-            if observe and value == RunnerAssignmentUnassigned(status="unassigned", mode=mode, protocol=2).model_dump():
+            expected_mode = "unified" if slot.unified else mode
+            if observe and value == RunnerAssignmentUnassigned(status="unassigned", mode=expected_mode, protocol=2).model_dump():
                 return False
             health = RunnerHealth.model_validate(value)
             health.require_binding(binding, mode)
@@ -80,6 +79,56 @@ class RunnerControl:
             return True
         except (httpx.HTTPError, OSError, ValueError, TypeError) as exc:
             raise ObservationError("Prepared slot assignment could not be observed") from exc
+
+    async def reset(self, slot: PreparedRunnerSlot, *, mode: RunnerMode = "shell") -> RunnerAssignmentUnassigned:
+        """Reset a prepared slot back to unassigned; safe to retry because reset is idempotent."""
+        endpoint = slot.endpoint_for(mode)
+        if endpoint is None:
+            raise WorkspaceUnavailableError("The prepared slot does not support the requested mode")
+        try:
+            headers = {
+                "Authorization": f"Bearer {read_control_token(self.settings.runner_identity_token_file)}",
+                "X-Taskonaut-Runner-Identity": slot_digest(slot),
+            }
+            timeout = httpx.Timeout(15, read=60)
+            async with httpx.AsyncClient(follow_redirects=False, timeout=timeout, trust_env=False) as client:
+                response = await client.post(
+                    endpoint + "/reset", json={"slot": slot.model_dump()}, headers=headers,
+                )
+                response.raise_for_status()
+                result = RunnerAssignmentUnassigned.model_validate(response.json())
+            expected_mode = "unified" if slot.unified else mode
+            if result.status != "unassigned" or result.protocol != 2 or result.mode != expected_mode:
+                raise ValueError("Runner reset did not confirm unassigned state")
+            return result
+        except (httpx.HTTPError, OSError, ValueError, TypeError) as exc:
+            raise ObservationError("Prepared slot reset could not be confirmed") from exc
+
+    async def start_preview(
+        self, binding: RunnerBinding, command: list[str], port: int,
+        *, ttl_seconds: int = 600, mode: RunnerMode = "desktop",
+    ) -> dict[str, Any]:
+        computer = RunnerComputer(binding, mode, self.settings.runner_identity_token_file)
+        return await computer._post(
+            "/preview/start",
+            {
+                "identity": binding.identity.model_dump(),
+                "mode": mode,
+                "command": command,
+                "port": port,
+                "ttl_seconds": ttl_seconds,
+            },
+        )
+
+    async def stop_preview(
+        self, binding: RunnerBinding, preview_id: str | None = None,
+        *, mode: RunnerMode = "desktop",
+    ) -> dict[str, Any]:
+        computer = RunnerComputer(binding, mode, self.settings.runner_identity_token_file)
+        body: dict[str, Any] = {"identity": binding.identity.model_dump(), "mode": mode}
+        if preview_id is not None:
+            body["preview_id"] = preview_id
+        return await computer._post("/preview/stop", body)
 
     async def desktop_observation(self, binding: RunnerBinding, start_id: str) -> RunnerDesktopObservation:
         request = RunnerDesktopStartRequest(identity=binding.identity, start_id=start_id)

@@ -143,3 +143,128 @@ class LiveStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames, ["retry: 250\n\n"])
         self.assertFalse(source.pulling.is_set())
         self.assertTrue(source.closed.is_set())
+
+
+class FakeNativeStream:
+    def __init__(self, items: list[tuple[int, str]], gate: asyncio.Event | None = None, *, error: Exception | None = None):
+        self._items = items
+        self._gate = gate
+        self._error = error
+        self.offset = 0
+        self.closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.closed = True
+        return False
+
+    def __aiter__(self):
+        return self._iterate()
+
+    async def _iterate(self):
+        for offset, value in self._items:
+            if self._gate is not None:
+                await self._gate.wait()
+            self.offset = offset
+            yield value
+        if self._error is not None:
+            raise self._error
+
+
+class WorkflowEventHubTests(unittest.IsolatedAsyncioTestCase):
+    async def test_multiple_subscribers_and_reconnects_share_one_upstream_reader(self):
+        from taskonaut.live_stream import WorkflowEventHub
+
+        hub = WorkflowEventHub(idle_grace=0.05)
+        opens = 0
+        gate = asyncio.Event()
+
+        def opener(start: int):
+            nonlocal opens
+            opens += 1
+            return FakeNativeStream([(0, "chunk-0"), (1, "chunk-1"), (2, "done")], gate=gate)
+
+        async def collect(start_offset: int) -> list[tuple[int, str] | str]:
+            out = []
+            async for item in hub.subscribe(
+                ("wf-1", "public"),
+                start_offset,
+                opener,
+                is_finished=lambda e: e == "done",
+                transform=lambda e: e,
+            ):
+                out.append(item)
+            return out
+
+        t1 = asyncio.create_task(collect(0))
+        t2 = asyncio.create_task(collect(0))
+        t3 = asyncio.create_task(collect(1))
+        await asyncio.sleep(0.02)
+        self.assertEqual(opens, 1)
+        gate.set()
+        r1, r2, r3 = await asyncio.gather(t1, t2, t3)
+        self.assertEqual(opens, 1)
+        self.assertEqual(r1, [(0, "chunk-0"), (1, "chunk-1"), (2, "done")])
+        self.assertEqual(r2, [(0, "chunk-0"), (1, "chunk-1"), (2, "done")])
+        self.assertEqual(r3, [(1, "chunk-1"), (2, "done")])
+        self.assertEqual(hub.active_count(), 0)
+        await hub.close()
+
+    async def test_upstream_error_broadcasts_refresh_and_evicts_channel(self):
+        from taskonaut.live_stream import WorkflowEventHub
+
+        hub = WorkflowEventHub(idle_grace=0.05)
+
+        def opener(_start: int):
+            return FakeNativeStream([], error=RuntimeError("ResourceExhausted"))
+
+        items = [
+            entry async for entry in hub.subscribe(
+                ("wf-err", "public"), 0, opener, is_finished=lambda _e: False, transform=lambda e: e,
+            )
+        ]
+        self.assertEqual(items, ["refresh"])
+        self.assertEqual(hub.active_count(), 0)
+        await hub.close()
+
+    async def test_hub_close_cancels_active_upstream_reader(self):
+        from taskonaut.live_stream import WorkflowEventHub
+
+        hub = WorkflowEventHub(idle_grace=5.0)
+        gate = asyncio.Event()
+        opened = asyncio.Event()
+        stream_ref: list[FakeNativeStream] = []
+
+        def opener(_start: int):
+            opened.set()
+            s = FakeNativeStream([(0, "never")], gate=gate)
+            stream_ref.append(s)
+            return s
+
+        async def consume():
+            return [
+                entry async for entry in hub.subscribe(
+                    ("wf-close", "public"), 0, opener, is_finished=lambda _e: False, transform=lambda e: e,
+                )
+            ]
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(opened.wait(), timeout=2)
+        await hub.close()
+        res = await asyncio.wait_for(task, timeout=2)
+        self.assertEqual(res, [])
+        self.assertTrue(stream_ref[0].closed)
+
+    async def test_idle_expiry_task_propagates_cancellation(self):
+        from taskonaut.live_stream import WorkflowEventHub, _WorkflowChannel
+
+        hub = WorkflowEventHub(idle_grace=60.0)
+        channel = _WorkflowChannel(idle_grace=60.0)
+        task = asyncio.create_task(hub._expire_idle(("wf-idle", "public"), channel))
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(task.cancelled())

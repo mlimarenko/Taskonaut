@@ -3,7 +3,7 @@ import test from "node:test"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import type { ModelDescriptor } from "./generated/api"
-import { agentModelOptions, defaultAgentModel, fallbackModelOptions, FallbackModelControl, FixedModelLabel, ModelSelectionControl, selectableModels } from "./model-selection"
+import { agentModelOptions, defaultAgentModel, fallbackModelOptions, FallbackModelControl, FixedModelLabel, ModelSelectionControl, selectableModels, supportsStep } from "./model-selection"
 import { setLocale } from "./i18n"
 
 function descriptor(alias: string, overrides: Partial<ModelDescriptor> = {}): ModelDescriptor {
@@ -19,6 +19,21 @@ function descriptor(alias: string, overrides: Partial<ModelDescriptor> = {}): Mo
 const flash = descriptor("deepseek-flash", { label: "DeepSeek Flash" })
 const pro = descriptor("deepseek-pro", { label: "DeepSeek Pro", selectable: false, supported_efforts: ["low", "high"] })
 const decisions = descriptor("decisions", { protocol: "decisions", decision_bound_configured: true, supported_efforts: [] })
+
+test("decision selection requires a bounded LiteLLM route and never shows reasoning controls", () => {
+  setLocale("en")
+  const hidden = { ...decisions, alias: "saved", label: "Saved decision", selectable: false }
+  const models = [flash, hidden, decisions, { ...decisions, alias: "unbounded", decision_bound_configured: false }]
+  assert.deepEqual(selectableModels(models.filter(model => supportsStep(model, "decision"))), [decisions])
+  const render = (alias: string, catalog = models) => renderToStaticMarkup(
+    <ModelSelectionControl kind="decision" models={catalog} value={{ model: alias, effort: null }} onChange={() => {}} />,
+  )
+  assert.match(render("saved"), /Saved decision/)
+  assert.equal(render("saved").match(/role="combobox"/g)?.length, 1)
+  assert.match(render("unbounded"), /aria-invalid="true"/)
+  assert.match(render("removed", [flash]), /removed/)
+  assert.match(render("removed", [flash]), /No decision models/)
+})
 
 test("new model options keep catalog order and omit routes hidden from selection", () => {
   assert.deepEqual(agentModelOptions([pro, decisions, flash]).map(model => model.alias), ["deepseek-flash"])

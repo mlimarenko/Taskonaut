@@ -26,6 +26,14 @@ description: Implement or fix code in a repository, including setup, tests, and 
 6. Check the diff and, when admitted, have the native reviewer examine meaningful risks.
 7. Save a computer checkpoint when available and hand off the actual result.
 
+For Rust repositories, read `rust-toolchain.toml` and the workspace `Cargo.toml`
+`rust-version` before editing and stay within the pinned toolchain; write modern
+Rust with current stable features, std APIs and Cargo idioms instead of older
+workarounds, and do not use nightly-only APIs without explicit authorization.
+When changing a Rust pin, update `rust-toolchain.toml`, the CI `toolchain` input
+and every Rust builder image together, then verify `rustc`/`cargo` and run the
+repository's formatting, Clippy and test checks.
+
 If authentication is needed, use an explicitly selected native connection for
 the requested service. Graph connector references alone do not select accounts.
 If none is selected, direct the requester to Connections to configure and select

@@ -1,7 +1,5 @@
 """Product actions that authorize the individual account rather than a native user."""
 
-from __future__ import annotations
-
 from fastapi import HTTPException, Request
 
 from .product_identity import ProductIdentityAdapter, ProductPrincipal

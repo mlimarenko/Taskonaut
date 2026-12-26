@@ -4,13 +4,14 @@ import calendar
 import json
 import logging
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, UTC
 from decimal import Decimal
 from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from taskonaut.background_stop import pause
 
 from . import billing_sources
 from .db import now
@@ -147,7 +148,7 @@ class InfrastructureCosts:
 
     def enqueue(self, start, end):
         period(start, end)
-        today = datetime.now(timezone.utc).date()
+        today = datetime.now(UTC).date()
         for provider in ('modal', 'temporal'):
             if not self.enabled(provider):
                 continue
@@ -177,7 +178,7 @@ class InfrastructureCosts:
                     values = await billing_sources.temporal_costs(self.settings, start, end, state, save_state)
             if values is None:
                 # Avoid an indefinitely pending report after an upstream failure.
-                if datetime.now(timezone.utc) - datetime.fromisoformat(job['updated_at']) > timedelta(hours=2):
+                if datetime.now(UTC) - datetime.fromisoformat(job['updated_at']) > timedelta(hours=2):
                     raise billing_sources.BillingUnavailable('Billing report timed out. Retry sync.')
                 return
             with self.store.connect() as conn:
@@ -207,11 +208,11 @@ class InfrastructureCosts:
             await asyncio.gather(self.task, return_exceptions=True)
 
     async def watch(self):
-        refresh_at = datetime.min.replace(tzinfo=timezone.utc)
+        refresh_at = datetime.min.replace(tzinfo=UTC)
         while True:
             try:
                 self.wake.clear()
-                current = datetime.now(timezone.utc)
+                current = datetime.now(UTC)
                 if current >= refresh_at:
                     first = current.date().replace(day=1)
                     self.enqueue((first-timedelta(days=1)).replace(day=1), current.date())
@@ -226,10 +227,7 @@ class InfrastructureCosts:
                 raise
             except Exception as exc:
                 log.warning('Infrastructure sync paused (%s)', type(exc).__name__)
-            try:
-                await asyncio.wait_for(self.wake.wait(), timeout=60)
-            except TimeoutError:
-                pass
+            await pause(60, wake=self.wake)
 
     def routes(self):
         router = APIRouter()

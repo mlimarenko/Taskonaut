@@ -1,16 +1,17 @@
 """Host node dispatch uses activities and the ordinary answer lifecycle."""
 
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from app.ironrag import READ_TEXT_REVISION
+from app.integrations.ironrag import READ_TEXT_REVISION
 from pydantic_ai import ConversationTypeAdapter
 from temporalio.exceptions import ActivityError, ApplicationError
 
 from taskonaut.agent_graph_contracts import (
     ConditionNode,
+    ConnectorRetry,
     DeterministicNode,
     GraphBinding,
     GraphReference,
@@ -26,13 +27,15 @@ from taskonaut.contracts import CompletedTurn, PreparedTurn, RunScope
 from taskonaut.history_handoff import HistoryLimits
 from taskonaut.product_drain import DrainDecision
 from taskonaut.runner_contracts import RunnerIdentity, RunnerScope
-from taskonaut.workflow import TurnWorkflow
+from taskonaut.effects import PendingEffectError
+from taskonaut.product_continuation_errors import PENDING_EFFECT_MESSAGE, public_inference_message
+from taskonaut.workflow import TurnWorkflow, _is_missing_durable_reservation
 
 
 class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def dispatch(
         self, *, terminal=True, accepted=True, operation=None, deadline_seconds=900, workspace=False,
-        lost_ack=False, recovery_available=True, timer=False,
+        lost_ack=False, terminal_failure=None, recovery_available=True, timer=False, retry=False,
     ):
         scope = RunScope(
             session_id="session", turn_id="turn", actor_id="actor", model="unused",
@@ -89,12 +92,31 @@ class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(kwargs["retry_policy"].maximum_attempts, 1)
                     if workspace:
                         self.assertEqual(kwargs["start_to_close_timeout"].total_seconds(), 150)
+                    if retry:
+                        start = datetime(2026, 11, 4, tzinfo=UTC)
+                        return ConnectorRetry(next_attempt=2, wake_at=start + timedelta(seconds=5),
+                                              deadline=start + timedelta(minutes=15))
                     if lost_ack:
                         raise ActivityError(
                             "Worker lost after retaining the confirmed result", scheduled_event_id=1,
                             started_event_id=2, identity="worker", activity_type=name,
                             activity_id="execute", retry_state=None,
                         )
+                    if terminal_failure is not None:
+                        error = ActivityError(
+                            "Activity task failed", scheduled_event_id=1, started_event_id=2,
+                            identity="worker", activity_type=name, activity_id="execute",
+                            retry_state=None,
+                        )
+                        error.__cause__ = ApplicationError(
+                            "The finite graph dispatch allowance is exhausted.",
+                            type=terminal_failure,
+                        )
+                        raise error
+                return result
+            if name == "taskonaut_retry_connector_v1":
+                self.assertEqual(kwargs["args"], [scope, "guidance", 2])
+                self.assertEqual(kwargs["retry_policy"].maximum_attempts, 1)
                 return result
             if name == "taskonaut_recover_deterministic_node_v1":
                 self.assertEqual(kwargs["args"], [scope, "guidance"])
@@ -143,7 +165,17 @@ class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
             patch("taskonaut.workflow.current", return_value=SimpleNamespace(agent=agent)),
         ):
             instance = TurnWorkflow("turn")
-            if lost_ack and not recovery_available:
+            if terminal_failure is not None:
+                with self.assertRaises(ApplicationError) as caught:
+                    await instance.run_visit("turn")
+                cause = caught.exception
+                while cause is not None and not (
+                    isinstance(cause, ApplicationError) and cause.type == terminal_failure
+                ):
+                    cause = getattr(cause, "cause", None)
+                self.assertIsNotNone(cause, f"{terminal_failure} left the cause chain")
+                value = None
+            elif lost_ack and not recovery_available:
                 with self.assertRaises(ApplicationError):
                     await instance.run_visit("turn")
                 value = None
@@ -188,6 +220,16 @@ class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(execution["schedule_to_close_timeout"].total_seconds(), deadline)
                 self.assertEqual(sum(name == "taskonaut_recover_deterministic_node_v1" for name, _, _ in calls), 1)
 
+    async def test_connector_retry_uses_a_workflow_timer_and_one_visit(self):
+        with patch("taskonaut.workflow.workflow.sleep", new_callable=AsyncMock) as timer:
+            value, calls, _ = await self.dispatch(operation="youtrack_issue_claim", retry=True)
+        timer.assert_awaited_once_with(5)
+        self.assertEqual(value["status"], "completed")
+        names = [name for name, _, _ in calls]
+        self.assertEqual(names.count("taskonaut_retry_connector_v1"), 1)
+        self.assertEqual(names.count("taskonaut_complete_graph_visit_v1"), 1)
+        self.assertNotIn("taskonaut_recover_deterministic_node_v1", names)
+
     async def test_workspace_activity_uses_native_lifecycle_without_agent_or_short_connector_timeout(self):
         value, _, _ = await self.dispatch(workspace=True)
         self.assertEqual(value["status"], "completed")
@@ -219,6 +261,46 @@ class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("taskonaut_fail_turn_v1", names)
         self.assertNotIn("taskonaut_complete_graph_visit_v1", names)
         self.assertNotIn("taskonaut_save_answer_v1", names)
+
+    async def test_terminal_application_refusal_is_not_masked_by_recovery(self):
+        for error_type in ("GraphBudgetExceeded", "PermissionError", "ValueError", "RuntimeError", "PendingEffectError"):
+            with self.subTest(error_type=error_type):
+                _value, calls, _ = await self.dispatch(
+                    operation="gitlab_merge_request_diffs", terminal_failure=error_type,
+                )
+                names = [name for name, _, _ in calls]
+                self.assertEqual(names.count("taskonaut_execute_deterministic_node_v1"), 1)
+                self.assertNotIn("taskonaut_recover_deterministic_node_v1", names)
+
+    def test_pending_effect_message_and_missing_reservation_detection(self):
+        direct = PendingEffectError("An earlier action needs reconciliation before another write.")
+        self.assertEqual(public_inference_message(direct), PENDING_EFFECT_MESSAGE)
+        wrapped = ActivityError(
+            "activity failed", scheduled_event_id=1, started_event_id=2, identity="w",
+            activity_type="taskonaut_execute_deterministic_node_v1", activity_id="1", retry_state=None,
+        )
+        wrapped.__cause__ = ApplicationError(
+            "An earlier action needs reconciliation before another write.",
+            type="PendingEffectError", non_retryable=True,
+        )
+        self.assertEqual(public_inference_message(wrapped), PENDING_EFFECT_MESSAGE)
+
+        missing = ActivityError(
+            "recovery failed", scheduled_event_id=3, started_event_id=4, identity="w",
+            activity_type="taskonaut_recover_deterministic_node_v1", activity_id="2", retry_state=None,
+        )
+        missing.__cause__ = ApplicationError(
+            "This connector write has no durable reservation.",
+            type="ToolFailed", non_retryable=True,
+        )
+        self.assertTrue(_is_missing_durable_reservation(missing))
+        self.assertFalse(_is_missing_durable_reservation(wrapped))
+        other = ActivityError(
+            "recovery failed", scheduled_event_id=5, started_event_id=6, identity="w",
+            activity_type="taskonaut_recover_deterministic_node_v1", activity_id="3", retry_state=None,
+        )
+        other.__cause__ = ApplicationError("Temporary network error.", type="RuntimeError")
+        self.assertFalse(_is_missing_durable_reservation(other))
 
 
 if __name__ == "__main__":

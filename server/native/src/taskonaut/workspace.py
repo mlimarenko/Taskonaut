@@ -1,7 +1,5 @@
 """Read-only presentation of native run lineage and session resources."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json

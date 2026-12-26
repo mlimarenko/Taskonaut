@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.youtrack_tools import YouTrack, fingerprint, source_capture
+from app.integrations.youtrack import YouTrack, fingerprint, source_capture
 from pydantic import ValidationError
 
 INSTANCE = "11111111-1111-1111-1111-111111111111"
@@ -69,7 +69,7 @@ class ArticleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.transport = Transport()
         self.original = httpx.AsyncClient
-        patcher = patch("app.youtrack_tools.httpx.AsyncClient",
+        patcher = patch("app.integrations.youtrack.httpx.AsyncClient",
                         side_effect=lambda **kw: self.original(
                             transport=httpx.MockTransport(self.transport), **kw))
         patcher.start()
@@ -92,6 +92,7 @@ class ArticleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_range_returns_only_requested_lines_without_an_edit_receipt(self):
         self.transport.article_state = article(content="Outside first\nSecond\n\nFourth\nOutside last")
+        self.transport.article_state["created"] = 5
         adapter, _ = self.adapter(write=False)
         result = await adapter_call(adapter, "youtrack_article_read",
                                     {"article_id": "ABC-A-2", "start_line": 2, "end_line": 4})
@@ -99,6 +100,7 @@ class ArticleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["article"]["content"], "Second\n\nFourth")
         self.assertEqual(result["article"]["idReadable"], "ABC-A-2")
         self.assertEqual(result["article"]["updated"], 10)
+        self.assertEqual(result["article"]["created"], 5)
         self.assertFalse(result["complete"])
         self.assertFalse(result["editable"])
         self.assertNotIn("before_image", result)
@@ -150,11 +152,22 @@ class ArticleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_article_still_supplies_the_before_image(self):
         adapter, _ = self.adapter()
+        original = fingerprint(self.transport.article_state)
+        self.transport.article_state["created"] = 5
         result = await adapter_call(adapter, "youtrack_article_read", {"article_id": "10-2"})
+        self.assertEqual(result["article"]["created"], 5)
+        self.assertEqual(result["before_image"], original)
         self.assertEqual(set(result), {"article", "before_image", "editable", "complete"})
         self.assertTrue(result["editable"])
         self.assertTrue(result["complete"])
         self.assertEqual(result["before_image"], fingerprint(result["article"]))
+
+    async def test_invalid_creation_time_is_not_inferred(self):
+        adapter, _ = self.adapter(write=False)
+        for value in (None, True, "5"):
+            self.transport.article_state["created"] = value
+            result = await adapter_call(adapter, "youtrack_article_read", {"article_id": "10-2"})
+            self.assertNotIn("created", result["article"])
 
     async def test_create_posts_the_exact_project_and_reads_the_article_back(self):
         adapter, _ = self.adapter()

@@ -9,8 +9,6 @@ mechanically, and the host records the verdict. A screenshot alone is not a
 PASS; the terminal result requires the host verdict and the owner's artifacts.
 """
 
-from __future__ import annotations
-
 from .agent_graph_contracts import (
     AgentEdge,
     AgentGraphDefinition,

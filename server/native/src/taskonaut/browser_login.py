@@ -1,22 +1,18 @@
 """Durable human sign-in handoff for the existing shared browser."""
-from __future__ import annotations
-
-import json
 import time
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
-from pydantic import Field, TypeAdapter
+from pydantic import Field
 from pydantic_ai import CallDeferred, ConversationTypeAdapter, RunContext
 from pydantic_ai.capabilities import Toolset, durable_operation
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.workspaces import WorkspaceRef
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .computer import DESKTOP_VERSION, ComputerCommand, supports_surface
-from .contracts import RunScope
+from .contracts import WORKSPACE_REF, RunScope
 from .database import Database
 from .models import ComputerDesktop, ComputerLease, ComputerOperation, Session, Turn, User, new_id
 
@@ -66,7 +62,7 @@ class BrowserLogin(Toolset[RunScope]):
         await self.database.authorize_scope(scope)
         async with self.database.sessions() as db:
             session = await db.get(Session, scope.session_id)
-            reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace) if session and session.workspace else None
+            reference = WORKSPACE_REF.validate_json(session.workspace) if session and session.workspace else None
             desktop = await db.get(ComputerDesktop, scope.session_id)
             if (
                 reference is None or not supports_surface(reference.provider, "browser_login")
@@ -90,7 +86,7 @@ async def login_result(
         }
     session = await db.get(Session, session_id, populate_existing=True)
     desktop = await db.get(ComputerDesktop, session_id, populate_existing=True)
-    reference = TypeAdapter(WorkspaceRef).validate_python(json.loads(session.workspace)) if session and session.workspace else None
+    reference = WORKSPACE_REF.validate_json(session.workspace) if session and session.workspace else None
     if (
         not reference or not supports_surface(reference.provider, "browser_login") or reference.id != metadata.get("workspace_id")
         or not desktop or desktop.workspace_id != reference.id or desktop.version != DESKTOP_VERSION

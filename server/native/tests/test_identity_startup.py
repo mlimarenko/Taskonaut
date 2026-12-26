@@ -58,6 +58,66 @@ class ConfigurationAdmissionTests(unittest.TestCase):
 
 
 class SchemaAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(os.environ.get("TASKONAUT_TEST_POSTGRES"), "Disposable PostgreSQL DSN not provided")
+    async def test_harness_upgrade_requires_intact_receipt_and_keeps_history(self):
+        import asyncpg
+
+        from taskonaut.harness_schema import PREVIOUS_VERSIONS, shape, verify
+        from taskonaut.postgres import asyncpg_dsn
+        from taskonaut.stores import NativeStores
+
+        url = os.environ["TASKONAUT_TEST_POSTGRES"]
+        schema = "harness_" + uuid4().hex
+        dsn, options = asyncpg_dsn(url)
+        owner = await asyncpg.connect(dsn, **options)
+        self.addAsyncCleanup(owner.close)
+        await owner.execute(f'CREATE SCHEMA "{schema}"')
+        self.addAsyncCleanup(owner.execute, f'DROP SCHEMA "{schema}" CASCADE')
+        stores = NativeStores(Settings(
+            _env_file=None, database_url=url, database_schema=schema, native_schema_mode="verify",
+        ))
+        self.addAsyncCleanup(stores.close)
+        await stores.start(provision=True)
+        pool = stores.pool
+        async with pool.acquire() as db:
+            target = await shape(db)
+            await db.execute("""
+                CREATE TABLE taskonaut_turns(status text NOT NULL);
+                INSERT INTO taskonaut_turns VALUES ('waiting');
+                INSERT INTO step_persistence_messages VALUES ('existing', 'saved');
+                DROP TABLE step_persistence_instructions;
+                DROP TABLE agent_memory;
+                CREATE TABLE agent_memory (
+                    path TEXT PRIMARY KEY, content TEXT NOT NULL,
+                    version BIGINT NOT NULL DEFAULT 1, last_operation_id TEXT
+                );
+                INSERT INTO agent_memory (path, content) VALUES ('note', 'retained');
+            """)
+            source = await shape(db, previous=True)
+            await db.execute("""
+                UPDATE taskonaut_harness_schema SET sdk_version=$1, harness_version=$2, shape='wrong'
+            """, *PREVIOUS_VERSIONS)
+        with self.assertRaisesRegex(ValueError, "pre-upgrade receipt"):
+            await verify(pool, upgrade=True)
+        await pool.execute("UPDATE taskonaut_harness_schema SET shape=$1", source)
+        with self.assertRaisesRegex(ValueError, "Finish all turns"):
+            await verify(pool, upgrade=True)
+        await pool.execute("UPDATE taskonaut_turns SET status='completed'")
+        with self.assertRaisesRegex(ValueError, "schema/version"):
+            await verify(pool)
+        async with pool.acquire() as db:
+            self.assertEqual(await shape(db, previous=True), source)
+        await verify(pool, upgrade=True)
+        await verify(pool, upgrade=True)
+        await verify(pool)
+        async with pool.acquire() as db:
+            self.assertEqual(await shape(db), target)
+            self.assertEqual(await db.fetchval("SELECT message FROM step_persistence_messages"), "saved")
+            self.assertEqual(await db.fetchval("SELECT content FROM agent_memory"), "retained")
+            await db.execute("ALTER TABLE step_persistence_instructions DROP CONSTRAINT step_persistence_instructions_pkey")
+        with self.assertRaisesRegex(ValueError, "primary index"):
+            await verify(pool, upgrade=True)
+
     def test_supported_long_schema_emits_unique_postgres_index_identities(self):
         from taskonaut.product_schema import _ddl_index_name, application_metadata
 

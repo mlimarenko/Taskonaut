@@ -161,7 +161,10 @@ class InstallationBrandingTests(unittest.IsolatedAsyncioTestCase):
 
     def test_settings_accept_strict_json_branding(self):
         settings = settings_from(json.dumps(branding(accent="plum")))
-        self.assertEqual((settings.branding.name, settings.branding.accent), (NAME.strip(), "plum"))
+        self.assertEqual((settings.branding.name, settings.branding.accent), (NAME.strip(), "#794079"))
+        from taskonaut.branding import WorkspaceBrandingPayload
+
+        self.assertEqual(WorkspaceBrandingPayload(name="Acme", monogram="A", accent="plum").accent, "#794079")
         for preset in ("teal", "amber", "blue", "violet", "emerald", "rose", "cyan"):
             parsed = settings_from(json.dumps(branding(accent=preset)))
             self.assertEqual(parsed.branding.accent, preset)

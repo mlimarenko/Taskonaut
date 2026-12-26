@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.1.0
+
+### Upgrading
+
+- **Finish active turns before upgrading.** This release moves to Pydantic AI
+  2.84.0 and Harness 1.0.0. Use the stopped standalone upgrade or drain a
+  split installation before applying the upgrade. Startup does not migrate
+  the database. Do not restart the old SDK after the migration commits.
+  See the [upgrade instructions](https://github.com/mlimarenko/Taskonaut/blob/v0.1.0/server/docs/schema-migrations.md#offline-upgrade-to-harness-10).
+- Source builds now use Python 3.15.3 and Node.js 26.15.1. Docker users do
+  not need to install either runtime on the host.
+
+### Processes and automation
+
+- Zoom and pan through a run, fit the graph to the screen and see which
+  steps have not run yet. Compare process revisions and restore an earlier
+  revision without deleting run history.
+- Fork a run from a completed step to try a different path without changing
+  the original run.
+- Choose triggers supported by each connection. GitLab merge request
+  automations can filter by target branch. A read-only Wazuh connection
+  lets you check cluster status and inspect individual agents.
+- The operator inbox brings work that needs attention into one place.
+  Personal MCP clients can inspect a run and wait for its result.
+
+### Chats and reliability
+
+- Search personal chat templates and save session list preferences in your
+  profile. Streaming replies follow the latest text while you are at the
+  bottom of the chat.
+- History and search load message sources in batches. Chats fetch only the
+  attachments on the current page, preserving the order of Slack originals.
+- Run diagnostics distinguish a dropped model connection from a gateway
+  refusal and a request timeout from a step deadline.
+- The default coding workflow now includes guidance on Rust toolchains,
+  stable features and dependency updates.
+
 ## 0.0.13
 
 - **New chat** in a folder uses the last visibility you selected for this

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from app.capabilities import descriptor_for
 from app.connector_errors import ConnectorError
-from app.gitlab import GitLab, TrivyIntake
+from app.integrations.gitlab import GitLab, TrivyIntake
 from app.security_intake import finding_identity, normalize_trivy_report
 from pydantic import ValidationError
 
@@ -266,7 +266,7 @@ class GitLabTrivyIntakeTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(f'Unexpected synthetic GitLab path: {path}')
 
         transport = httpx.MockTransport(respond)
-        patcher = patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw))
+        patcher = patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -451,7 +451,7 @@ class GitLabTrivyCurrentDefaultIntakeTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(f'Unexpected synthetic GitLab path: {path}')
 
         transport = httpx.MockTransport(respond)
-        patcher = patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw))
+        patcher = patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
 

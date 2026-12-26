@@ -1,6 +1,4 @@
 """Private attachments, native image input, and references to workspace files."""
-from __future__ import annotations
-
 import asyncio
 import base64
 import io

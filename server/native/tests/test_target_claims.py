@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from app.project_connections import gitlab_connection
+from app.integrations.accounts import gitlab_connection
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
 from pydantic_ai.exceptions import ToolFailed
@@ -32,7 +32,7 @@ from taskonaut.database import Database
 from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
 from taskonaut.goal_models import Goal, GoalTurn
 from taskonaut.models import Base, Connection, Effect, Session, Turn, User, now
-from taskonaut.review_job_admission import review_job_target
+from taskonaut.integrations.review_job_admission import review_job_target
 from taskonaut.security import Security
 from taskonaut.settings import Settings
 from taskonaut.target_claim_models import TargetClaim
@@ -321,7 +321,7 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.claim_rows(), [])
 
     def test_out_of_scope_gitlab_writes_keep_the_grant_fence(self):
-        from taskonaut.target_claims import connector_claim_target
+        from taskonaut.integrations.targets import connector_claim_target
 
         for name, provider, args in (
             ("gitlab_create_release", "gitlab", {"project_id": "1", "tag_name": "v1"}),
@@ -341,7 +341,7 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
                 )
 
     def test_youtrack_exact_selection_uses_the_issue_fence(self):
-        from taskonaut.target_claims import connector_claim_target
+        from taskonaut.integrations.targets import connector_claim_target
 
         find = "youtrack_issue_find_or_create"
         for args in (
@@ -377,8 +377,20 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
             "grant:grant",
         )
 
+    def test_push_check_claims_bind_one_job_without_locking_other_projects(self):
+        from taskonaut.integrations.targets import connector_claim_target
+
+        def target(project, job):
+            return connector_claim_target(
+                "gitlab_play_push_job", {"project_id": project, "job_id": job}, grant_id="grant", provider="gitlab",
+            )
+
+        self.assertNotEqual(target("1", 2), target("1", 3))
+        self.assertNotEqual(target("1", 2), target("2", 2))
+        self.assertEqual(target("1", True), "grant:grant")
+
     def test_claim_target_uses_real_project_branch_and_iid_fields(self):
-        from taskonaut.target_claims import connector_claim_target
+        from taskonaut.integrations.targets import connector_claim_target
 
         commit = connector_claim_target(
             "gitlab_create_commit", {"project_id": "1", "branch": "taskonaut/one"},
@@ -958,7 +970,7 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
         await self.check_mixed_claims(await self.isolated_database())
 
     async def check_mixed_claims(self, database):
-        from taskonaut.target_claims import connector_claim_target
+        from taskonaut.integrations.targets import connector_claim_target
 
         first = await self.scope("first", "turn-first", database=database)
         second = await self.scope("second", "turn-second", database=database)
@@ -1011,7 +1023,7 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_unknown_commit_blocks_only_its_branch_and_general_writes(self):
-        from taskonaut.target_claims import connector_claim_target
+        from taskonaut.integrations.targets import connector_claim_target
 
         first = await self.scope("first", "turn-first")
         second = await self.scope("second", "turn-second")

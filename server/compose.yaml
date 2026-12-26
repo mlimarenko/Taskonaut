@@ -4,9 +4,9 @@ services:
       context: ..
       dockerfile: images/server/Dockerfile
       args:
-        TASKONAUT_PYTHON_BASE_IMAGE: ${TASKONAUT_PYTHON_BASE_IMAGE:?Set the Python 3.13 base image}
-        TASKONAUT_UV_IMAGE: ${TASKONAUT_UV_IMAGE:?Set the digest-pinned uv image}
-        TASKONAUT_RUST_IMAGE: ${TASKONAUT_RUST_IMAGE:?Set the digest-pinned Rust image}
+        TASKONAUT_PYTHON_BASE_IMAGE: ${TASKONAUT_PYTHON_BASE_IMAGE:?Set the Python 3.15.3 base image}
+        TASKONAUT_UV_IMAGE: ${TASKONAUT_UV_IMAGE:?Set the version-tagged uv image}
+        TASKONAUT_RUST_IMAGE: ${TASKONAUT_RUST_IMAGE:?Set the version-tagged Rust image}
         TASKONAUT_BUILD_SHA: ${TASKONAUT_BUILD_SHA:?Set the Taskonaut source revision}
         TASKONAUT_SOURCE_URL: ${TASKONAUT_SOURCE_URL:?Set the Taskonaut project source URL}
     init: true

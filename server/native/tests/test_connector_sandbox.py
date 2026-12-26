@@ -1,6 +1,7 @@
 """Exercise connector metadata and durable dispatch during sandbox activation."""
 
 import os
+import re
 import unittest
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -16,10 +17,12 @@ from temporalio.worker import Worker
 from taskonaut import workflow as turn_workflow
 
 with workflow.unsafe.imports_passed_through():
-    from pydantic_ai.durable_exec.temporal import PydanticAIWorkflow
+    from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow
+    from pydantic_ai.messages import ToolCallPart
     from pydantic_ai.tools import ToolDefinition
 
     from taskonaut import runtime
+    from taskonaut.agent import Authority
     from taskonaut.connection_policy import approval_requirement, read_only_tool
     from taskonaut.contracts import RunScope
 
@@ -39,6 +42,62 @@ def _test_server_download_dir() -> str:
     return str(directory)
 
 
+async def _start_time_skipping(**kwargs) -> WorkflowEnvironment:
+    kwargs["download_dest_dir"] = _test_server_download_dir()
+    try:
+        return await WorkflowEnvironment.start_time_skipping(**kwargs)
+    except RuntimeError as exc:
+        if not re.match(
+            "Failed starting test server: failed to download ephemeral server executable: "
+            r"error sending request for url \(https://temporal\.download/temporal-test-server/default[?)]",
+            str(exc),
+        ):
+            raise
+    return await WorkflowEnvironment.start_time_skipping(**kwargs)
+
+
+class TestServerDownloadRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_download_transport_failure_is_retried_once(self):
+        error = RuntimeError(
+            "Failed starting test server: failed to download ephemeral server executable: "
+            "error sending request for url (https://temporal.download/temporal-test-server/default?x)"
+        )
+        result = object()
+        with patch(__name__ + "._test_server_download_dir", return_value="/cache"), patch.object(
+            WorkflowEnvironment, "start_time_skipping", side_effect=[error, result]
+        ) as start:
+            self.assertIs(await _start_time_skipping(plugins=["plugin"]), result)
+            self.assertEqual(start.call_count, 2)
+            for call in start.call_args_list:
+                self.assertEqual(call.kwargs, {"plugins": ["plugin"], "download_dest_dir": "/cache"})
+
+        with patch(__name__ + "._test_server_download_dir", return_value="/cache"), patch.object(
+            WorkflowEnvironment, "start_time_skipping", side_effect=error
+        ) as start:
+            with self.assertRaises(RuntimeError):
+                await _start_time_skipping()
+            self.assertEqual(start.call_count, 2)
+
+    async def test_other_failures_are_not_retried(self):
+        import asyncio
+
+        errors = [
+            RuntimeError("server startup failed"),
+            RuntimeError("Failed starting test server: failed to download ephemeral server executable: bad archive"),
+            RuntimeError("Failed starting test server: failed to download ephemeral server executable: "
+                         "error sending request for url (https://other.example/)"),
+            ValueError("invalid input"),
+            asyncio.CancelledError(),
+        ]
+        for error in errors:
+            with self.subTest(error=error), patch(
+                __name__ + "._test_server_download_dir", return_value="/cache"
+            ), patch.object(WorkflowEnvironment, "start_time_skipping", side_effect=error) as start:
+                with self.assertRaises(type(error)):
+                    await _start_time_skipping()
+                self.assertEqual(start.call_count, 1)
+
+
 @workflow.defn
 class ConnectorMetadataWorkflow:
     @workflow.run
@@ -55,6 +114,22 @@ class ConnectorMetadataWorkflow:
 
 
 @workflow.defn
+class ToolDiscoveryWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        scope = RunScope(session_id="session", turn_id="turn", actor_id="actor", model="fake")
+        ctx = SimpleNamespace(deps=scope, run_id="run", metadata={})
+
+        async def discover(args):
+            return args["query"]
+
+        return await Authority(SimpleNamespace(tracer=None)).wrap_tool_execute(
+            ctx, call=ToolCallPart("search_tools", {"query": "gitlab"}, tool_call_id="search"),
+            tool_def=ToolDefinition(name="search_tools"), args={"query": "gitlab"}, handler=discover,
+        )
+
+
+@workflow.defn
 class ConnectorDispatchWorkflow(PydanticAIWorkflow):
     """Drive the real native agent, with its real NodePolicy, in the sandbox."""
 
@@ -65,9 +140,18 @@ class ConnectorDispatchWorkflow(PydanticAIWorkflow):
 
 
 class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_discovery_reaches_the_handler_in_the_sandbox(self):
+        async with await _start_time_skipping(plugins=[PydanticAIPlugin()]) as env:
+            queue = f"tool-discovery-{uuid.uuid4()}"
+            async with Worker(env.client, task_queue=queue, workflows=[ToolDiscoveryWorkflow]):
+                result = await env.client.execute_workflow(
+                    ToolDiscoveryWorkflow.run, id=queue, task_queue=queue,
+                    execution_timeout=timedelta(seconds=15),
+                )
+                self.assertEqual(result, "gitlab")
+
     async def test_gitlab_metadata_during_sandbox_activation(self):
-        async with await WorkflowEnvironment.start_time_skipping(
-            download_dest_dir=_test_server_download_dir(),
+        async with await _start_time_skipping(
         ) as env:
             queue = f"connector-sandbox-{uuid.uuid4()}"
             async with Worker(env.client, task_queue=queue, workflows=[ConnectorMetadataWorkflow]):
@@ -212,9 +296,8 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         activities = [drain, prepare, begin, limits, frontier, keepalive, complete, usage, save,
                       save_computer, preserve, fail]
         with patch.object(runtime_module, "_runtime", fake_runtime):
-            async with await WorkflowEnvironment.start_time_skipping(
+            async with await _start_time_skipping(
                 data_converter=pydantic_data_converter,
-                download_dest_dir=_test_server_download_dir(),
             ) as env:
                 queue = f"production-connector-{uuid.uuid4()}"
                 async with Worker(env.client, task_queue=queue, workflows=[turn_workflow.TurnWorkflow], activities=activities):
@@ -248,11 +331,11 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         """
         from pydantic_ai import Agent
         from pydantic_ai.capabilities import durable_operation
-        from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin
+        from pydantic_ai.durable_exec.temporal import AgentPlugin
         from pydantic_ai.messages import ToolReturnPart
         from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
-        from taskonaut.agent import Authority, make_durability
+        from taskonaut.agent import make_durability
         from taskonaut.agent_graph_contracts import (
             AgentNode,
             ConnectorToolRef,
@@ -260,12 +343,14 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
             GraphReference,
         )
         from taskonaut.agent_graph_runtime import NodePolicy
+        from taskonaut.computer_startup import on_demand_coder
         from taskonaut.connection_catalog import ConnectionToolSearch, connection_search
         from taskonaut.connections import connection_tools
         from taskonaut.contracts import Grant, NativeToolInvocation
         from taskonaut.effects import EffectReceipts, requires_receipt
         from taskonaut.model_catalog import ModelSelection
         from taskonaut.product_connections import ProductConnections
+        from taskonaut.runner_workspace import RunnerSandbox
         from taskonaut.settings import Settings
         from taskonaut.tools.tool_caller import ToolCaller
         from taskonaut.worker_capacity import ActivityCapacity
@@ -338,9 +423,13 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         class _Database:
             def __init__(self, node):
                 self.sessions, self.graphs, self.tracer = _Sessions(), _Graphs(node), None
+                self.settings = SimpleNamespace(included_routes=())
 
             async def authorize_scope(self, *_args, **_kwargs):
                 return None
+
+            async def _authorize_scope(self, scope, **_kwargs):
+                return [], self.graphs.node, (operation_name, admitted) if scope.authority_id is not None else None
 
         class _Authority(Authority):
             def get_model_settings(self):
@@ -386,13 +475,16 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
                 return await super().call(*args, **kwargs)
 
         authority.tool_caller = _ReadCaller()
+        settings = Settings()
         agent = Agent(function_model, name="taskonaut", deps_type=RunScope, capabilities=[
+            make_durability(settings, {function_model.model_name: function_model}, computer=True),
+            RunnerSandbox(settings, database),
+            on_demand_coder(authority.save_workspace, database, authority.prepare_computer),
             connection_tools(SimpleNamespace()),
             ConnectionToolSearch(strategy=connection_search, max_results=6),
             authority,
             NodePolicy(database),
             *([EffectReceipts(database)] if read_only else []),
-            make_durability(Settings(), {function_model.model_name: function_model}, computer=False),
         ])
         services = SimpleNamespace(execution=SimpleNamespace(tool=dispatch))
         services.toolset = lambda scope, grant: ProductConnections._canonical_tools(services, scope, grant)
@@ -417,8 +509,8 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(runtime, "_runtime", SimpleNamespace(
             agent=agent, product_connections=services,
         )):
-            async with await WorkflowEnvironment.start_time_skipping(
-                download_dest_dir=_test_server_download_dir(), plugins=[PydanticAIPlugin()],
+            async with await _start_time_skipping(
+                plugins=[PydanticAIPlugin()],
             ) as env, AsyncExitStack() as stack:
                 queue = f"{kind}-dispatch-{uuid.uuid4()}"
                 await stack.enter_async_context(Worker(
@@ -442,6 +534,7 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
             if event.HasField("activity_task_scheduled_event_attributes")
         ]
         self.assertEqual(result, "done")
+        self.assertFalse(any("__workspace__" in name for name in activities))
         # NodePolicy advertises only the admitted grant's connector.
         self.assertEqual(seen[0], [tool_name])
         if fail_read:

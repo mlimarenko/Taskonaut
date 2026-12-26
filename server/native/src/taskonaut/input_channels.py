@@ -5,8 +5,6 @@ never inspects a specific sender. A provider that cannot read its settings fails
 the catalog instead of being reported as absent.
 """
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Literal
 

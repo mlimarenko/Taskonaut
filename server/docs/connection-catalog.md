@@ -126,8 +126,16 @@ credentials. See [credential formats](../../docs/en/CONNECTORS.md#monitoring-and
 | `victoriametrics_query`, `prometheus_query` | `GET /api/v1/query` with `query` and optional Unix `time` in seconds. The credential check evaluates `vector(1)`. |
 | `victoriametrics_query_range`, `prometheus_query_range` | `GET /api/v1/query_range` with `query`, `start`, `end` and `step` in seconds. At most seven days and 360 samples per series, including endpoints. Both query types return up to `limit` series (default 10, maximum 50). Inspect `partial` and `truncated` before interpreting a missing series. |
 | `zabbix_problems`, `zabbix_alerts` | Only `problem.get` and `alert.get` via JSON-RPC `POST /api_jsonrpc.php`. Up to 100 unresolved problems. For alerts, compare `total` with `sample_size`: the status and media counts cover at most 500 alerts from the same time window (1 to 1440 minutes). No message text or recipients. |
+| `wazuh_status`, `wazuh_summary`, `wazuh_agents`, `wazuh_agent` | Wazuh Server 5.0.0 cluster status, agent summary, bounded agent pages and one agent. No SCA, indexer, keys or write operations. |
 | `bookstack_search`, `bookstack_page` | `GET /api/search` with the `{type:page}` filter and a one-based `page`, then `GET /api/pages/{id}`. |
 | `confluence_search`, `confluence_page` | `GET /rest/api/content/search` with a page-only CQL filter. Cloud uses `cursor` and `/api/v2/pages/{id}` under `/wiki`. Data Center uses `start` and `/rest/api/content/{id}` under the installation path. |
+
+Wazuh requires a dedicated read-only account, `TASKONAUT_WAZUH_ORIGIN` set to
+the exact HTTPS origin, and `TASKONAUT_WAZUH_CA_FILE` set to a mounted CA bundle
+on each process executing connections. A connection's address must equal that
+origin; other connectors do not use this opt-in. The account needs `cluster:status`
+and `agent:read` permissions. TLS verification remains enabled and redirects are
+not followed. Authentication obtains a short-lived JWT for each operation.
 
 PromQL results can include native histograms with up to 512 buckets per sample.
 Float and histogram samples share the 360-point limit.
@@ -144,7 +152,11 @@ caller cannot supply a URL, authentication header, HTTP method or RPC method.
 
 ### Tracker and library operations
 
-`app/youtrack_tools.py` defines ten YouTrack operations: `youtrack_issue_search`,
+`app/integrations/catalog.py` registers GitLab, YouTrack, IronRAG and SonarQube.
+The adapters own enrollment, scoped reads and write policy. The host checks
+the current grant at dispatch and records effects and audit history.
+
+`app/integrations/youtrack.py` defines operations including `youtrack_issue_search`,
 `youtrack_issue_read`, `youtrack_issue_create`, `youtrack_issue_update`,
 `youtrack_issue_comment`, `youtrack_issue_find_or_create`,
 `youtrack_article_search`, `youtrack_article_read`,
@@ -303,14 +315,17 @@ SonarQube uses a dedicated user token with Browse permission. Explicit
 account-wide consent creates one account grant; the grant is read-only unless
 enrollment also carries explicit `write: true` consent. `sonarqube_projects`
 lists visible projects. Without `revision`, `sonarqube_project_status` reads the
-quality gate and fixed measures for the requested or default branch without
-claiming a commit SHA. With `revision` and an explicit `branch`, it checks that
-the latest analysis matches that full SHA and reads the gate by analysis ID.
+quality gate, `quality_gate_conditions` and fixed measures for the requested or
+default branch without claiming a commit SHA. With `revision` and an explicit
+`branch`, it checks that the latest analysis matches that full SHA and reads the
+gate and `quality_gate_conditions` by analysis ID.
 This returns the verified analysis identity, not branch measures. An unconfirmed
 analysis or gate fails closed. The dashboard link still points to the branch.
 `sonarqube_project_findings` reads one bounded page of unresolved issues
 (OPEN, CONFIRMED or REOPENED) for one exact project, one explicit existing
-branch and the analysis of one required commit SHA. It confirms the project and
+branch and the analysis of one required commit SHA, with optional `types`,
+`severities` and `in_new_code_period` filters (disjoint from `issue_key`). It
+confirms the project and
 branch, requires the latest analysis revision to equal the required SHA exactly,
 and re-reads the same analysis after the finding page; a changed, missing or
 foreign analysis fails closed. The branch inventory and the scoped analysis
@@ -318,22 +333,35 @@ request bind the branch; any returned branch label must match. A page after
 the first requires the `analysis_key` from `next_arguments`, which pins the same
 analysis. `coverage.complete` is true only when that first page already contains
 the whole total; `has_more` is reported separately, so a later page read on its
-own is never complete. `coverage.clean` is true only for a complete read with
-zero findings and no exact issue filter. The retained read scope contains the
-status filter and, for an `issue_key` lookup, the exact key. The source link
-includes the requested key but does not pin the analysis. Completeness of an
-exact lookup does not describe all issues on the branch. Findings are untrusted
-metadata: the read returns only key, rule, type, severity, status, component,
-line, a link and a bounded message, never comments, flows or code.
+own is never complete. `coverage.clean` is true only for an unfiltered complete
+read with zero findings. The retained read scope contains the status filter and
+any active `issue_key`, `types`, `severities` or `in_new_code_period` filter.
+The source link includes the requested key but does not pin the analysis.
+Completeness of a filtered or exact lookup does not describe all issues on the
+branch. Findings are untrusted metadata: the read returns only key, rule, type,
+severity, status, component, line, a link and a bounded message, never comments,
+flows or code. `sonarqube_project_duplications` reads per-file duplication
+metrics via `measures/component_tree` (or bounded block ranges for one
+`component_path` via `duplications/show`). `sonarqube_project_coverage` reads
+per-file coverage metrics (`coverage`, `uncovered_lines`, `lines_to_cover`,
+`new_coverage`, `new_uncovered_lines`, reading `period.value` for new-code
+metrics) sorted by `uncovered_lines` or `new_uncovered_lines`.
 `sonarqube_quality_gate_select` assigns one quality
 gate, named exactly as the provider reports it, to one exact project and
 `sonarqube_project_exclusions_set` replaces one allowlisted exclusion setting
-(`sonar.exclusions`, `sonar.coverage.exclusions`, `sonar.test.exclusions`) on
+(`sonar.exclusions`, `sonar.coverage.exclusions`, `sonar.test.exclusions`,
+`sonar.test.inclusions`, `sonar.cpd.exclusions`) on
 one exact project. Each write sends one POST to its fixed endpoint and confirms
 the result by readback. Exclusion patterns are sent as the provider's repeated
 `values` parameter and must read back exactly, in order, as the project's own
 value; an inherited value is a conflict. Any mismatch is a conflict and is never
-retried. No other endpoint, method or setting key is accepted, and a token
+retried. `sonarqube_issue_comment` posts one justification comment via
+`issues/add_comment` and confirms it by readback; `sonarqube_issue_transition`
+triages one exact issue inside its owning project as `accept` or
+`falsepositive` via one `issues/do_transition` POST only after at least one
+comment is present on the issue, confirming `issueStatus` (`ACCEPTED` or
+`FALSE_POSITIVE`) by readback. Each write performs at most one POST. No other
+endpoint, method, transition or setting key is accepted, and a token
 without the provider's administration right is rejected. The connector does not
 claim an analysis timestamp or expose scans or general administration.
 
@@ -351,6 +379,12 @@ single-tag batch receipt under `.ci/promotions/` after confirming the successful
 job, exact pipeline, ref and source SHA. It verifies the requested release
 reference and returns the recorded OCI digest and artifact checksum. It does
 not check registry availability, overall CI acceptance or deployment.
+
+`gitlab_registry_tag` takes a numeric project ID, full repository path without
+the registry host, and exact tag. It requires one matching repository in the
+complete project inventory and checks the tag’s location against that repository.
+It returns the project and repository IDs, path, tag, location and manifest
+digest. This confirms tag availability at read time, not an image pull or deployment.
 
 `gitlab_pipeline_ci` reads the latest job attempts and bridges of one exact
 pipeline. The job-only state excludes bridges; the required state includes

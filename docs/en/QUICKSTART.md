@@ -19,7 +19,7 @@ Before the first start, export `TASKONAUT_ADMIN_LOGIN` and
 The tag in the URL selects the release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.13/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.1.0/install.sh | bash
 ```
 
 The installer asks for the model gateway URL, key and model alias, then verifies
@@ -31,7 +31,7 @@ save the gateway key. For existing services, a source build or split deployment,
 
 ### Development
 
-Use Python 3.13, uv, Node.js and npm from the repository root.
+Use Python 3.15, uv, Node.js 26 and npm 12 from the repository root.
 
 ```sh
 uv sync --frozen --group server-dev

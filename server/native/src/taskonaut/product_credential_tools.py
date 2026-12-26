@@ -1,7 +1,5 @@
 """Typed SDK credential tools with fail-closed historical command handling."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from app.credentials import CredentialRequest, ListCredentials, RunCredential

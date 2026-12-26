@@ -1,7 +1,5 @@
 """Session attachments around native agent execution; no external URL fetching."""
 
-from __future__ import annotations
-
 import re
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit

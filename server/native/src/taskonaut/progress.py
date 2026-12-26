@@ -1,7 +1,5 @@
 """Read public commentary from the Harness's authoritative step snapshots."""
 
-from __future__ import annotations
-
 import json
 from typing import TYPE_CHECKING, Any
 

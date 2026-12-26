@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from opentelemetry import trace
-from opentelemetry.sdk._logs.export import LogExportResult
+from opentelemetry.logs import SeverityNumber
+from opentelemetry.sdk.logs.export import LogRecordExportResult
 from pydantic import SecretStr
 
 from taskonaut import otlp_logs
@@ -53,7 +54,7 @@ class EndpointTests(unittest.TestCase):
 
 class HandlerTests(unittest.TestCase):
     def test_handler_redacts_fields_and_preserves_correlation(self):
-        handler = otlp_logs._OtlpLogHandler(logger_provider=None)
+        handler = otlp_logs._OtlpLogHandler(logger_provider=otlp_logs.LoggerProvider(shutdown_on_exit=False))
         handler.setFormatter(JsonFormatter())
         record = logging.LogRecord(
             "taskonaut", logging.ERROR, __file__, 1, "password=secret", (), None,
@@ -66,13 +67,11 @@ class HandlerTests(unittest.TestCase):
             is_remote=False,
             trace_flags=trace.TraceFlags(1),
         )
-        token = request_id.set("a" * 32)
-        try:
+        with request_id.set("a" * 32):
             with trace.use_span(trace.NonRecordingSpan(context)):
                 translated = handler._translate(record)
-        finally:
-            request_id.reset(token)
         self.assertNotIn("secret", translated.body)
+        self.assertEqual(translated.severity_number, SeverityNumber.ERROR)
         self.assertNotIn("Bearer abc", str(translated.attributes))
         self.assertEqual(translated.attributes["event"], "inference.error")
         self.assertEqual(translated.attributes["token"], "Bearer [redacted]")
@@ -89,7 +88,7 @@ class FakeExporter:
 
     def export(self, batch):
         self.batches.append(list(batch))
-        return LogExportResult.SUCCESS
+        return LogRecordExportResult.SUCCESS
 
     def shutdown(self):
         self.shutdown_called = True

@@ -7,11 +7,17 @@ from unittest.mock import patch
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import PIPELINE_CI_COMPARISON_OPERATION, GitLab
+from app.integrations.gitlab import (
+    PIPELINE_CI_COMPARISON_OPERATION,
+    PREPARE_CI_REPAIR_OPERATION,
+    GitLab,
+    delivery_ci_owner_checks_ready,
+    prepare_commit,
+)
 
 from taskonaut.agent_graph_contracts import DeterministicNode
 from taskonaut.agent_graph_service import AgentGraphs
-from taskonaut.remediation_admission import requires_host_only
+from taskonaut.integrations.remediation_admission import requires_host_only
 
 PROJECT = "7"
 SHA = "a" * 40
@@ -78,6 +84,7 @@ class DeliveryFixture:
                 "source_project_id": int(PROJECT), "target_project_id": int(PROJECT),
                 "state": "opened", "sha": self.mr_sha, "source_branch": SOURCE,
                 "target_branch": TARGET, "draft": self.draft,
+                "diff_refs": {"base_sha": BASE, "head_sha": self.mr_sha},
                 "head_pipeline": head,
             })
         if path == f"/projects/{PROJECT}/repository/commits/{SOURCE}":
@@ -127,7 +134,7 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
         self.fixture = DeliveryFixture()
         original = httpx.AsyncClient
         transport = httpx.MockTransport(self.fixture.respond)
-        patcher = patch("app.gitlab.httpx.AsyncClient",
+        patcher = patch("app.integrations.gitlab.httpx.AsyncClient",
                         side_effect=lambda **kw: original(transport=transport, **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -398,11 +405,47 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
                          [(1, False, "script_failure")])
         self.assertEqual([(job["id"], job["allow_failure"]) for job in result["advisory"]], [(2, True)])
         self.assertTrue(result["complete"])
+        self.assertIs(result["advisory_clear"], False)
+        actions = [{"action": "update", "file_path": path,
+                    "replace_exact": {"anchor": anchor, "replacement": "fixed"}}
+                   for path, anchor in (("src/a", "first"), ("src/b", "second"), ("src/a", "third"))]
+        message = "fix(TSK-1275): correct CI errors"
+        self.assertEqual(prepare_commit(PREPARE_CI_REPAIR_OPERATION, {
+            "project_id": PROJECT, "start_sha": SHA, "issue_key": "TSK-1275",
+            "ci": result, "bucket": "required", "job_index": 0, "job_id": 1,
+            "finding": "Two related failures", "actions": actions, "commit_message": message,
+        }), {"actions": actions, "commit_message": message})
         self.assertFalse(self.base_requests())
         fixture.current_jobs[0]["status"] = "success"
         self.assertEqual((await self.observe_mr_check())["state"], "ready")
         fixture.current_jobs.pop(0)
-        self.assertEqual((await self.observe_mr_check())["state"], "advisory_only")
+        advisory_only = await self.observe_mr_check()
+        self.assertEqual(advisory_only["state"], "advisory_only")
+        self.assertIs(advisory_only["advisory_clear"], False)
+
+    async def test_pipeline_wait_reads_only_the_pinned_head_until_it_settles(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "running"
+        fixture.current_jobs = [check(1, "unit", "running", pipeline_value=fixture.current_pipeline)]
+        waiting = await self.observe_mr_check(wait_for_pipeline=True, wait_for_advisory=True)
+        self.assertEqual((waiting["state"], waiting["complete"], waiting["pipeline"]), ("pending", False, None))
+        self.assertEqual((waiting["required"], waiting["advisory"], waiting["job_states"]), ([], [], {}))
+        self.assertIs(waiting["advisory_clear"], False)
+        self.assertEqual(len(fixture.calls), 1)
+        self.assertEqual(fixture.mr_reads, 1)
+        self.assertTrue((await self.observe_mr_check())["complete"])
+        fixture.current_pipeline["status"] = "success"
+        fixture.current_jobs = [check(1, "unit", "success", pipeline_value=fixture.current_pipeline)]
+        finished = await self.observe_mr_check(wait_for_pipeline=True)
+        self.assertEqual((finished["state"], finished["complete"], finished["pipeline"]["id"]),
+                         ("ready", True, PIPELINE))
+        self.assertEqual(finished["job_states"], {"unit": {"id": 1, "status": "success"}})
+
+    async def test_pipeline_wait_still_refuses_a_foreign_running_pipeline(self):
+        self.fixture.current_pipeline.update(status="running", project_id=int(PROJECT) + 1)
+        with self.assertRaises(ConnectorError):
+            await self.observe_mr_check(wait_for_pipeline=True)
+        self.assertEqual(len(self.fixture.calls), 1)
 
     async def test_advisory_wait_is_optional_and_reports_pending_until_failed_advisory(self):
         fixture = self.fixture
@@ -413,6 +456,7 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
         default = await self.observe_mr_check()
         self.assertEqual((default["state"], default["advisory"][0]["status"], default["complete"]),
                          ("advisory_only", "running", True))
+        self.assertIs(default["advisory_clear"], False)
 
         pending = await self.observe_mr_check(wait_for_advisory=True)
         self.assertEqual(pending["state"], "pending")
@@ -424,6 +468,7 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
                          [("advisory-tests", "running", True)])
         self.assertEqual(pending["job_states"], {"advisory-tests": {"id": 1, "status": "running"}})
         self.assertTrue(pending["complete"])
+        self.assertIs(pending["advisory_clear"], False)
 
         active["status"] = "failed"
         active["finished_at"] = "2026-01-02T00:01:00+00:00"
@@ -434,6 +479,7 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(row["name"], row["status"], row["allow_failure"]) for row in finished["advisory"]],
                          [("advisory-tests", "failed", True)])
         self.assertEqual(finished["job_states"], {"advisory-tests": {"id": 1, "status": "failed"}})
+        self.assertIs(finished["advisory_clear"], False)
 
     async def test_advisory_wait_ignores_skipped_and_unstarted_manual_jobs(self):
         fixture = self.fixture
@@ -456,10 +502,12 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
         fixture.current_triggers = []
         default = await self.observe_mr_check()
         self.assertEqual(default["state"], "blocked")
+        self.assertIs(default["advisory_clear"], False)
         waiting = await self.observe_mr_check(wait_for_advisory=True)
         self.assertEqual((waiting["state"], waiting["complete"], waiting["pipeline"]["id"]),
                          ("pending", True, PIPELINE))
         self.assertEqual((waiting["required"], waiting["advisory"]), ([], []))
+        self.assertIs(waiting["advisory_clear"], False)
 
     async def test_advisory_wait_does_not_change_state_when_required_jobs_exist(self):
         fixture = self.fixture
@@ -475,6 +523,167 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
                          [("required-tests", False)])
         self.assertEqual([(row["name"], row["status"], row["allow_failure"]) for row in result["advisory"]],
                          [("advisory-tests", "running", True)])
+        self.assertIs(result["advisory_clear"], False)
+
+    async def test_advisory_clear_requires_nonempty_all_advisory_effective_success(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "success"
+        fixture.current_jobs = [
+            check(1, "advisory-tests", "success", pipeline_value=fixture.current_pipeline, allow_failure=True),
+        ]
+        fixture.current_triggers = [{
+            **check(2, "advisory-deploy", "success", pipeline_value=fixture.current_pipeline,
+                    stage="deploy", allow_failure=True),
+            "downstream_pipeline": {"id": 101, "status": "success", "sha": SHA, "ref": SOURCE},
+        }]
+        result = await self.observe_mr_check()
+        self.assertEqual((result["state"], result["required"], len(result["advisory"])), ("advisory_only", [], 2))
+        self.assertIs(result["advisory_clear"], True)
+
+        fixture.current_jobs.append(
+            check(3, "required-unit", "success", pipeline_value=fixture.current_pipeline),
+        )
+        result = await self.observe_mr_check()
+        self.assertEqual((result["state"], result["advisory_clear"]), ("ready", False))
+        fixture.current_jobs.pop()
+
+        fixture.current_triggers[0]["downstream_pipeline"]["status"] = "failed"
+        result = await self.observe_mr_check()
+        self.assertEqual((result["state"], result["advisory_clear"]), ("advisory_only", False))
+
+        fixture.current_triggers[0]["downstream_pipeline"]["status"] = "success"
+        fixture.current_triggers[0]["status"] = "failed"
+        result = await self.observe_mr_check()
+        self.assertEqual((result["state"], result["advisory_clear"]), ("advisory_only", False))
+
+        fixture.current_triggers[0]["status"] = "success"
+        fixture.current_jobs[0]["status"] = "failed"
+        result = await self.observe_mr_check()
+        self.assertEqual((result["state"], result["advisory_clear"]), ("advisory_only", False))
+
+        fixture.current_jobs[0]["status"] = "success"
+        fixture.current_pipeline["status"] = "failed"
+        result = await self.observe_mr_check()
+        self.assertIs(result["advisory_clear"], False)
+
+    async def test_owner_checks_ready_requires_named_effective_success_on_successful_pipeline(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "success"
+        fixture.current_jobs = [
+            check(1, "sealed-extra", "failed", pipeline_value=fixture.current_pipeline, allow_failure=True),
+            check(2, "other-advisory", "failed", pipeline_value=fixture.current_pipeline, allow_failure=True),
+        ]
+        fixture.current_triggers = [{
+            **check(3, "deploy-extra", "success", pipeline_value=fixture.current_pipeline,
+                    stage="deploy", allow_failure=True),
+            "downstream_pipeline": {"id": 101, "status": "failed", "sha": SHA, "ref": MERGE_REQUEST_REF},
+        }]
+        result = await self.observe_mr_check()
+        self.assertEqual(result["state"], "advisory_only")
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["required"], [])
+        self.assertEqual([(row["name"], row["status"], row["allow_failure"]) for row in result["advisory"]],
+                         [("sealed-extra", "failed", True), ("other-advisory", "failed", True),
+                          ("deploy-extra", "success", True)])
+        self.assertIs(result["advisory_clear"], False)
+        self.assertIs(result["owner_checks_ready"], False)
+        self.assertEqual(result["job_states"], {"sealed-extra": {"id": 1, "status": "failed"},
+                                                "other-advisory": {"id": 2, "status": "failed"}})
+        self.assertIs(delivery_ci_owner_checks_ready(result, ("sealed-extra", "deploy-extra")), False)
+
+        fixture.current_jobs[0]["status"] = "success"
+        fixture.current_jobs[1]["status"] = "success"
+        result = await self.observe_mr_check()
+        self.assertIs(delivery_ci_owner_checks_ready(result, ("sealed-extra", "deploy-extra")), False)
+        fixture.current_jobs[1]["status"] = "failed"
+        fixture.current_triggers[0]["downstream_pipeline"]["status"] = "success"
+        result = await self.observe_mr_check()
+        self.assertIs(result["advisory_clear"], False)
+        self.assertIs(result["owner_checks_ready"], False)
+        self.assertIs(delivery_ci_owner_checks_ready(result, ("sealed-extra", "deploy-extra")), True)
+
+        fixture.current_triggers[0]["status"] = "failed"
+        result = await self.observe_mr_check()
+        self.assertIs(delivery_ci_owner_checks_ready(result, ("sealed-extra", "deploy-extra")), False)
+        self.assertIs(delivery_ci_owner_checks_ready(result, ("sealed-extra",)), True)
+        self.assertIs(delivery_ci_owner_checks_ready(result, ("sealed-extra", "missing-extra")), False)
+
+    async def test_owner_checks_ready_rejects_incomplete_duplicate_foreign_and_malformed(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "success"
+        fixture.current_jobs = [
+            check(1, "sealed-extra", "success", pipeline_value=fixture.current_pipeline, allow_failure=True),
+        ]
+        fixture.current_triggers = [{
+            **check(2, "deploy-extra", "success", pipeline_value=fixture.current_pipeline,
+                    stage="deploy", allow_failure=True),
+            "downstream_pipeline": {"id": 101, "status": "success", "sha": SHA, "ref": MERGE_REQUEST_REF},
+        }]
+        result = await self.observe_mr_check()
+        required = ("sealed-extra", "deploy-extra")
+        self.assertIs(delivery_ci_owner_checks_ready(result, required), True)
+        self.assertIs(delivery_ci_owner_checks_ready({**result, "complete": False}, required), False)
+
+        duplicate = json.loads(json.dumps(result))
+        duplicate["advisory"].append({**duplicate["advisory"][0], "id": 99})
+        self.assertIs(delivery_ci_owner_checks_ready(duplicate, required), False)
+
+        foreign = json.loads(json.dumps(result))
+        foreign["advisory"][0]["pipeline"]["id"] = PIPELINE + 1
+        self.assertIs(delivery_ci_owner_checks_ready(foreign, required), False)
+
+        malformed = json.loads(json.dumps(result))
+        del malformed["advisory"][1]["downstream_pipeline"]
+        self.assertIs(delivery_ci_owner_checks_ready(malformed, required), False)
+
+        for status in ("pending", "running", "manual", "canceled", "failed", "skipped"):
+            with self.subTest(status=status):
+                rejected = json.loads(json.dumps(result))
+                rejected["advisory"][0]["status"] = status
+                self.assertIs(delivery_ci_owner_checks_ready(rejected, required), False)
+
+        fixture.pipeline_head_sha = BASE
+        pending = await self.observe_mr_check()
+        self.assertEqual((pending["complete"], pending["owner_checks_ready"]), (False, False))
+
+    async def test_owner_checks_ready_empty_requirements_require_valid_complete_nonempty_inventory(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "failed"
+        fixture.current_jobs = [
+            check(1, "required-failed", "failed", pipeline_value=fixture.current_pipeline),
+            check(2, "advisory-failed", "failed", pipeline_value=fixture.current_pipeline, allow_failure=True),
+        ]
+        result = await self.observe_mr_check()
+        self.assertEqual((result["state"], result["complete"], result["owner_checks_ready"]),
+                         ("failed", True, False))
+        self.assertIs(delivery_ci_owner_checks_ready(result, ()), True)
+        self.assertIs(delivery_ci_owner_checks_ready({**result, "complete": False}, ()), False)
+        self.assertIs(
+            delivery_ci_owner_checks_ready({**result, "required": [], "advisory": []}, ()), False,
+        )
+        malformed = json.loads(json.dumps(result))
+        malformed["required"][0]["status"] = "unknown"
+        self.assertIs(delivery_ci_owner_checks_ready(malformed, ()), False)
+
+    async def test_owner_checks_ready_rejects_missing_or_mismatched_pipeline_identity(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "success"
+        fixture.current_jobs = [
+            check(1, "sealed-extra", "success", pipeline_value=fixture.current_pipeline, allow_failure=True),
+        ]
+        result = await self.observe_mr_check()
+        for required in ((), ("sealed-extra",)):
+            with self.subTest(required=required):
+                self.assertIs(delivery_ci_owner_checks_ready(result, required), True)
+                for field, wrong in (("project_id", None), ("project_id", int(PROJECT) + 1),
+                                     ("sha", None), ("sha", BASE)):
+                    with self.subTest(field=field, wrong=wrong):
+                        bad = json.loads(json.dumps(result))
+                        if wrong is None:
+                            del bad["pipeline"][field]
+                        else:
+                            bad["pipeline"][field] = wrong
+                        self.assertIs(delivery_ci_owner_checks_ready(bad, required), False)
 
     async def test_named_job_evidence_is_separate_from_ci_policy(self):
         fixture = self.fixture

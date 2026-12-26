@@ -4,8 +4,6 @@ Only a completed tool batch may cross this boundary. This is not crash recovery:
 an interrupted or uncertain external action is never replayed from a snapshot.
 """
 
-from __future__ import annotations
-
 import asyncio
 import json
 from dataclasses import dataclass, field, replace
@@ -14,7 +12,7 @@ from typing import TYPE_CHECKING
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 from pydantic_ai import ConversationTypeAdapter
-from pydantic_ai.messages import ModelRequest, ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, StepEvent, is_provider_valid
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -30,6 +28,11 @@ if TYPE_CHECKING:
     from .runtime import Runtime
 
 VERSION = "taskonaut-agent-history-handoff-v1"
+
+
+def retained_failed(part: object) -> bool:
+    """Retries and refused or interrupted tools are not completed actions."""
+    return isinstance(part, ToolReturnPart) and part.outcome != "success"
 
 
 @dataclass
@@ -58,6 +61,7 @@ class AgentCheckpoint:
     tool_retries: dict[str, int] = field(default_factory=dict)
     deployment_handoff: DeploymentHandoff | None = None
     allow_history_only: bool = False
+    correct_handoff: bool = False
 
 
 @dataclass
@@ -70,6 +74,10 @@ class HistoryHandoff:
     deployment_handoff: DeploymentHandoff | None = None
     pending_deployment_handoff: DeploymentHandoff | None = None
     maintenance_workspace: bool = False
+
+
+AGENT_CHECKPOINT = TypeAdapter(AgentCheckpoint)
+HISTORY_HANDOFF = TypeAdapter(HistoryHandoff)
 
 
 def is_turn_run(run_id: str | None, turn_id: str) -> bool:
@@ -182,7 +190,7 @@ async def turn_snapshots(
 async def turn_events(runtime: Runtime, turn_id: str) -> list[StepEvent]:
     runs = await turn_run_ids(runtime, turn_id)
     batches = await asyncio.gather(*(runtime.stores.steps.list_events(run_id=run_id) for run_id in runs))
-    events = [event for batch in batches for event in batch]
+    events = [*batch for batch in batches]
     return sorted(events, key=lambda event: event.timestamp)
 
 
@@ -205,10 +213,10 @@ async def failed_attempts(runtime: Runtime, turn_id: str, events: list[StepEvent
         elif isinstance(message, ModelRequest) and run_id:
             for part in message.parts:
                 if (
-                    isinstance(part, (ToolReturnPart, RetryPromptPart)) and part.tool_call_id
+                    isinstance(part, ToolReturnPart) and part.tool_call_id
                     and part.tool_call_id not in recorded and part.tool_name
                     and calls.get(part.tool_call_id) == part.tool_name
-                    and (isinstance(part, RetryPromptPart) or getattr(part, "outcome", None) == "failed")
+                    and retained_failed(part)
                 ):
                     missing.append(StepEvent(
                         run_id=run_id, kind="tool_call_failed", step_index=0,
@@ -276,7 +284,7 @@ async def save_history_checkpoint(checkpoint: AgentCheckpoint) -> CheckpointSave
     # Control hints are carried separately by HistoryHandoff. A history-only
     # save must not look like an approved deployment in the agent snapshot.
     snapshot = replace(checkpoint, deployment_handoff=None, allow_history_only=False)
-    reference = await runtime.objects.put(TypeAdapter(AgentCheckpoint).dump_json(snapshot))
+    reference = await runtime.objects.put(AGENT_CHECKPOINT.dump_json(snapshot))
     if scope.agent_messages:
         from .agent_messages import AgentMessages, receipts
         ids, _ = receipts(ConversationTypeAdapter.validate_json(snapshot.conversation).messages)
@@ -293,7 +301,7 @@ async def load_history_checkpoint(
     from .runtime import current
 
     runtime = current()
-    checkpoint = TypeAdapter(AgentCheckpoint).validate_json(await runtime.objects.get(reference))
+    checkpoint = AGENT_CHECKPOINT.validate_json(await runtime.objects.get(reference))
     scope = checkpoint.prepared.scope
     if scope.history_segment < 0:
         raise PermissionError("This history checkpoint belongs to another turn.")

@@ -37,6 +37,39 @@ export function connectionStatus(connection: ConnectionStatusInput, translate: (
   return { tone: "neutral", label: translate("connections.statusNotChecked") }
 }
 
+export interface ConnectionAccountInput {
+  connected: boolean
+  label?: string | null
+  identity?: string | null
+}
+
+/**
+ * Cleanly deduplicated account metadata segments for a connection subtitle.
+ * Avoids leaking raw English placeholders (such as "Not connected") when disconnected
+ * and collapses repeated " · " segments across provider, label, and identity.
+ */
+export function connectionAccountSegments(
+  connection: ConnectionAccountInput,
+  labels: { provider: string; noAccount: string; noIdentity: string },
+): string[] {
+  if (!connection.connected) return [labels.noAccount]
+  const seen = new Set<string>([labels.provider.trim().toLowerCase()])
+  const segments: string[] = []
+  const pushText = (raw?: string | null) => {
+    for (const part of (raw ?? "").split("·")) {
+      const trimmed = part.trim()
+      if (!trimmed) continue
+      const key = trimmed.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      segments.push(trimmed)
+    }
+  }
+  pushText(connection.label || labels.noAccount)
+  pushText(connection.identity || labels.noIdentity)
+  return segments
+}
+
 /** Credential inventory status, same tone vocabulary as the list contract. */
 export function credentialStatus(status: string, labels: Record<string, string>): ProductStatusValue {
   const tone = status === "active" ? "success" : status === "revoked" ? "disabled" : status === "expired" || status === "invalid" ? "warning" : "neutral"
@@ -66,16 +99,27 @@ export function automationStatusValue(condition: AutomationCondition, label: str
 export function automationRunTone(status: string): ProductStatusTone {
   switch (status) {
     case "completed":
-    case "idle": return "success"
+    case "idle":
+    case "included": return "success"
     case "pending":
+    case "queued":
     case "running":
+    case "starting":
+    case "saving":
+    case "resumed":
     case "started":
+    case "admitted":
+    case "accepted":
     case "ready": return "progress"
     case "failed": return "danger"
     case "blocked":
     case "denied":
+    case "interrupted":
+    case "waiting":
     case "unbound": return "warning"
     case "skipped":
+    case "stopped":
+    case "cancelled":
     case "paused": return "disabled"
     default: return "neutral"
   }

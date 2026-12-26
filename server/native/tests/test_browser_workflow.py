@@ -11,13 +11,18 @@ from taskonaut.acceptance_contracts import (
     BrowserAcceptancePolicy,
     BrowserArtifact,
     BrowserAssertion,
+    BrowserTargetBinding,
     BrowserViewport,
 )
 from taskonaut.agent_graph_contracts import AgentGraphDefinition, BuiltinToolRef
+from taskonaut.browser_outcomes import BrowserNotDispatched
 from taskonaut.browser_policy import (
     STATEFUL_ACTIONS,
+    BrowserKeyboardStep,
     evaluate_assertions,
+    focus_target,
     for_scope,
+    keyboard_sequence,
     origin_key,
     prepared,
 )
@@ -102,11 +107,108 @@ class BrowserAcceptancePolicyTests(unittest.TestCase):
                 BrowserArtifact(name="screenshot.png", media_type="image/png"),
             ))
 
+    def test_one_exact_focus_target_per_observation(self):
+        target = BrowserAssertion(kind="focused", role="button", expected="Retry")
+        self.assertEqual(focus_target(_policy(assertions=(target,)).assertions),
+                         {"role": "button", "name": "Retry"})
+        with self.assertRaises(ValidationError):
+            _policy(assertions=(target, target))
+        geometry = BrowserAssertion(kind="focus_geometry_in_view", role="button", expected="Retry")
+        self.assertEqual(focus_target(_policy(assertions=(target, geometry)).assertions),
+                         {"role": "button", "name": "Retry"})
+        with self.assertRaises(ValidationError):
+            _policy(assertions=(target, geometry.model_copy(update={"expected": "Other"})))
+        for invalid in (
+            {"kind": "focused", "expected": "Retry"},
+            {"kind": "focused", "role": "button", "expected": " "},
+            {"kind": "text", "role": "button", "expected": "Retry"},
+            {"kind": "horizontal_overflow", "expected": "1"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                BrowserAssertion(**invalid)
+
     def test_url_assertions_must_stay_inside_the_declared_origins(self):
         with self.assertRaises(ValidationError):
             _policy(assertions=(
                 BrowserAssertion(kind="url", expected="https://other.example/app"),
             ))
+
+    def test_historical_policy_serialization_omits_optional_multi_viewport_and_target_binding(self):
+        policy = _policy()
+        dumped = policy.model_dump(mode="json")
+        self.assertNotIn("viewports", dumped)
+        self.assertNotIn("target_binding", dumped)
+        for item in dumped["assertions"]:
+            self.assertNotIn("steps", item)
+            self.assertNotIn("role", item)
+        self.assertEqual(policy.required_viewports(), (policy.viewport,))
+
+    def test_multi_viewport_contract_bounds_and_uniqueness(self):
+        desktop = BrowserViewport(width=1280, height=720)
+        narrow = BrowserViewport(width=320, height=800)
+        policy = _policy(viewports=(desktop, narrow))
+        self.assertEqual(policy.required_viewports(), (desktop, narrow))
+        self.assertEqual(policy.model_dump(mode="json")["viewports"], [
+            {"width": 1280, "height": 720},
+            {"width": 320, "height": 800},
+        ])
+        with self.assertRaises(ValidationError):
+            _policy(viewports=())
+        with self.assertRaises(ValidationError):
+            _policy(viewports=(desktop, desktop))
+        with self.assertRaises(ValidationError):
+            _policy(viewports=tuple(BrowserViewport(width=320 + i * 10, height=600) for i in range(9)))
+
+    def test_target_binding_contract_validation_and_omission(self):
+        binding = BrowserTargetBinding(source_sha="a" * 40, deployment_target="staging-web")
+        self.assertNotIn("deployment_generation", binding.model_dump(mode="json"))
+        policy = _policy(target_binding=binding)
+        self.assertEqual(policy.model_dump(mode="json")["target_binding"], {
+            "source_sha": "a" * 40, "deployment_target": "staging-web",
+        })
+        with_gen = BrowserTargetBinding(
+            source_sha="b" * 64, deployment_target="prod-web", deployment_generation=4,
+        )
+        self.assertEqual(with_gen.model_dump(mode="json")["deployment_generation"], 4)
+        for invalid in (
+            {"source_sha": "short", "deployment_target": "web"},
+            {"source_sha": "A" * 40, "deployment_target": "web"},
+            {"source_sha": "a" * 40, "deployment_target": " "},
+            {"source_sha": "a" * 40, "deployment_target": "web", "deployment_generation": 0},
+            {"source_sha": "a" * 40, "deployment_target": "web", "deployment_generation": True},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                BrowserTargetBinding(**invalid)
+
+    def test_keyboard_sequence_assertion_contract_validation(self):
+        step_exact = BrowserKeyboardStep(key="Tab", role="textbox", expected="Email", require_in_view=True)
+        step_pattern = BrowserKeyboardStep(key="Tab", role="button", expected_pattern=r"^Save\b")
+        step_focus_only = BrowserKeyboardStep(key="Escape", require_in_view=True)
+        assertion = BrowserAssertion(kind="keyboard_sequence", steps=(step_exact, step_pattern, step_focus_only))
+        policy = _policy(assertions=(assertion,))
+        self.assertEqual(len(keyboard_sequence(policy.assertions) or []), 3)
+        with self.assertRaises(ValidationError):
+            _policy(assertions=(assertion, assertion))
+        for invalid_step in (
+            {"key": "Control+c", "role": "button", "expected": "Copy"},
+            {"key": "Tab"},
+            {"key": "Tab", "role": "button", "expected": "Save", "expected_pattern": "^Save$"},
+            {"key": "Tab", "role": "button", "expected": "   "},
+            {"key": "Tab", "role": "button", "expected_pattern": "[unclosed"},
+            {"key": "Tab", "role": "button", "expected": "Bad\nName"},
+        ):
+            with self.subTest(invalid_step=invalid_step), self.assertRaises(ValidationError):
+                BrowserKeyboardStep(**invalid_step)
+        for invalid_assertion in (
+            {"kind": "keyboard_sequence"},
+            {"kind": "keyboard_sequence", "steps": ()},
+            {"kind": "keyboard_sequence", "role": "button", "steps": (step_exact,)},
+            {"kind": "keyboard_sequence", "steps": tuple(step_exact for _ in range(17))},
+            {"kind": "text", "expected": "Hi", "steps": (step_exact,)},
+            {"kind": "text", "expected": ""},
+        ):
+            with self.subTest(invalid_assertion=invalid_assertion), self.assertRaises(ValidationError):
+                BrowserAssertion(**invalid_assertion)
 
 
 class BrowserPolicyTests(unittest.IsolatedAsyncioTestCase):
@@ -141,6 +243,27 @@ class BrowserPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(policy.viewport, (390, 844))
         self.assertEqual(policy.dispatch_view()["viewport"], [390, 844])
 
+    async def test_multi_viewport_scope_accepts_declared_sizes_and_refuses_others(self):
+        multi = _policy(viewports=(
+            BrowserViewport(width=1280, height=720),
+            BrowserViewport(width=320, height=800),
+        ))
+        selected = await for_scope(
+            SimpleNamespace(sessions=lambda: _session()),
+            _scope(multi), self._reference(), starting=False, viewport=(320, 800),
+        )
+        self.assertEqual(selected.viewport, (320, 800))
+        preserved = await for_scope(
+            SimpleNamespace(sessions=lambda: _session()),
+            _scope(multi), self._reference(), starting=False,
+        )
+        self.assertIsNone(preserved.viewport)
+        with self.assertRaises(BrowserNotDispatched):
+            await for_scope(
+                SimpleNamespace(sessions=lambda: _session()),
+                _scope(multi), self._reference(), starting=False, viewport=(800, 600),
+            )
+
     async def test_session_links_remain_the_fallback_without_a_contract(self):
         policy = await for_scope(
             SimpleNamespace(sessions=lambda: _session()), _scope(None), self._reference(), starting=False,
@@ -168,6 +291,30 @@ def _session():
 
 
 class BrowserAssertionEvaluationTests(unittest.TestCase):
+    def test_geometry_requires_both_focus_and_measured_geometry(self):
+        assertion = BrowserAssertion(kind="focus_geometry_in_view", role="button", expected="Retry")
+        for focus, geometry, expected in ((True, True, True), (False, True, False),
+                                          (True, False, False), (True, None, False), (True, 1, False)):
+            result = evaluate_assertions([assertion], "", "", truncated=False,
+                                         focused=focus, focus_geometry_in_view=geometry)
+            self.assertIs(result["passed"], expected)
+
+    def test_text_cannot_substitute_for_measured_focus_and_overflow(self):
+        assertions = [
+            BrowserAssertion(kind="focused", role="button", expected="Retry"),
+            BrowserAssertion(kind="horizontal_overflow", expected="0"),
+        ]
+        for focus, overflow, passed in (
+            (True, 0, True), (False, 0, False), (True, 1, False),
+            (None, None, False), (True, False, False), (1, 0, False),
+        ):
+            result = evaluate_assertions(
+                assertions, "https://example.com", 'button "Retry" 0', truncated=False,
+                focused=focus, horizontal_overflow=overflow,
+            )
+            self.assertIs(result["passed"], passed)
+            self.assertEqual(result["assertions"][0]["role"], "button")
+
     def test_url_assertion_is_exact(self):
         assertion = BrowserAssertion(kind="url", expected="https://example.com/app")
         self.assertTrue(evaluate_assertions([assertion], "https://example.com/app", "", truncated=False)["passed"])
@@ -191,6 +338,37 @@ class BrowserAssertionEvaluationTests(unittest.TestCase):
 
     def test_empty_assertions_never_pass(self):
         self.assertFalse(evaluate_assertions([], "https://example.com", "", truncated=False)["passed"])
+
+    def test_keyboard_sequence_evaluation_checks_key_role_name_pattern_and_geometry(self):
+        assertion = BrowserAssertion(
+            kind="keyboard_sequence",
+            steps=(
+                BrowserKeyboardStep(key="Tab", role="textbox", expected="Email", require_in_view=True),
+                BrowserKeyboardStep(key="Tab", role="button", expected_pattern=r"^Save\b"),
+            ),
+        )
+        good = [
+            {"key": "Tab", "focused": True, "role": "textbox", "name": "Email", "focus_geometry_in_view": True},
+            {"key": "Tab", "focused": True, "role": "button", "name": "Save changes", "focus_geometry_in_view": False},
+        ]
+        result = evaluate_assertions([assertion], "https://example.com", "", truncated=False, keyboard_results=good)
+        self.assertTrue(result["passed"])
+        self.assertEqual(len(result["assertions"][0]["step_results"]), 2)
+        for bad in (
+            None,
+            good[:1],
+            [{**good[0], "focus_geometry_in_view": False}, good[1]],
+            [{**good[0], "focused": False}, good[1]],
+            [{**good[0], "role": "button"}, good[1]],
+            [{**good[0], "name": "Other"}, good[1]],
+            [good[0], {**good[1], "name": "Cancel"}],
+            [good[0], {**good[1], "key": "Enter"}],
+        ):
+            with self.subTest(bad=bad):
+                verdict = evaluate_assertions(
+                    [assertion], "https://example.com", "", truncated=False, keyboard_results=bad,
+                )
+                self.assertFalse(verdict["passed"])
 
 
 class BrowserWorkflowTests(unittest.TestCase):

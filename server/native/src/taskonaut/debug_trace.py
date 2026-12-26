@@ -1,7 +1,5 @@
 """Requester-only export of private reasoning and tool details."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from datetime import UTC, datetime
@@ -13,7 +11,7 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
-    RetryPromptPart,
+    RetryFeedbackPart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -25,7 +23,7 @@ from pydantic_ai.messages import (
 from sqlalchemy import select
 
 from .failure_diagnostics import FAILURE_KIND, safe_failure_metadata
-from .history_handoff import TurnSnapshots, is_turn_run, turn_snapshots
+from .history_handoff import TurnSnapshots, is_turn_run, retained_failed, turn_snapshots
 from .models import Event, Message, Turn, User
 from .presentation import private_tool
 from .runtime import Runtime
@@ -85,9 +83,12 @@ async def debug_trace(runtime: Runtime, user: User, session_id: str) -> dict[str
             select(Message).where(Message.session_id == session_id).order_by(Message.id)
         ))
 
-        from .message_sources import public_message
-        public = {row.id: (await public_message(runtime.database, db, row))[0] for row in messages}
-        own = {turn.actor_id: await runtime.database.same_person(db, user, turn.actor_id) for turn in turns}
+        from .message_sources import public_messages
+        public = await public_messages(runtime.database, db, messages)
+        own = {
+            actor_id: await runtime.database.same_person(db, user, actor_id)
+            for actor_id in dict.fromkeys(turn.actor_id for turn in turns)
+        }
         failure_records = list(await db.scalars(select(Event).where(
             Event.session_id == session_id, Event.kind == FAILURE_KIND,
         ).order_by(Event.id)))
@@ -139,7 +140,7 @@ async def debug_trace(runtime: Runtime, user: User, session_id: str) -> dict[str
                 "step_id": len(steps) + 1,
                 "timestamp": user_message.created_at,
                 "source": "user",
-                "message": public[user_message.id],
+                "message": public[user_message.id][0],
                 "extra": {
                     "turn_id": turn.id,
                     "turn_status": turn.status,
@@ -196,11 +197,13 @@ async def debug_trace(runtime: Runtime, user: User, session_id: str) -> dict[str
                                             "message": text,
                                             "extra": {"kind": "steering", **({"input_turn_id": input_id} if input_id else {})},
                                         })
-                                elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
+                                elif isinstance(part, RetryFeedbackPart):
+                                    add_system(str(part.content), message.timestamp, {"kind": "retry"})
+                                elif isinstance(part, ToolReturnPart):
                                     call_id = part.tool_call_id
                                     issued = tool_steps.get(call_id) if call_id else None
                                     if issued is None:
-                                        if isinstance(part, RetryPromptPart):
+                                        if part.outcome == "retried":
                                             if private_tool(part.tool_name):
                                                 add_system(
                                                     f"[redacted: result of private tool {part.tool_name} "
@@ -221,7 +224,7 @@ async def debug_trace(runtime: Runtime, user: User, session_id: str) -> dict[str
                                         if private_result
                                         else str(part.content)[:30_000]
                                     )
-                                    failed = part.part_kind == "retry-prompt" or getattr(part, "outcome", None) == "failed"
+                                    failed = retained_failed(part)
                                     observation = agent_step.setdefault("observation", {"results": []})
                                     result: dict[str, Any] = {
                                         "source_call_id": call_id,

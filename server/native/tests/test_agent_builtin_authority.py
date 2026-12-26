@@ -1,5 +1,6 @@
 """Native builtin execution through a synthetic workspace activity boundary."""
 
+import asyncio
 import json
 import unittest
 from dataclasses import replace
@@ -19,7 +20,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import CommandResult, FileEntry, Workspace, WorkspaceRef
-from pydantic_ai_harness.filesystem._toolset import FileSystemToolset
+from pydantic_ai_harness.file_system import FileSystemToolset
 from sqlalchemy import select
 from temporalio.exceptions import ApplicationError
 from temporalio.worker import ExecuteActivityInput
@@ -42,12 +43,13 @@ from taskonaut.agent_graph_contracts import (
     GraphReference,
 )
 from taskonaut.agent_graph_models import AgentGraphReservation
+from taskonaut.agent_graph_service import GraphBudgetExceeded
 from taskonaut.contracts import NativeToolInvocation, NewMessage
 from taskonaut.effects import EffectReceipts
 from taskonaut.execution import AuthorizedActivity
 from taskonaut.inference_usage import InferenceUsage
 from taskonaut.model_catalog import ModelSelection
-from taskonaut.models import Connection, Session, Turn
+from taskonaut.models import Connection, Session, Turn, User
 from taskonaut.storage import ObjectStore
 from taskonaut.stores import NativeStores
 
@@ -136,6 +138,58 @@ class BuiltinAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.authority = Authority(self.database)
         self.info = SimpleNamespace(activity_type="agent__taskonaut__workspace__call", workflow_namespace="test",
             workflow_id="workflow", workflow_run_id="run", activity_id="activity", attempt=1)
+
+    async def test_competing_tool_calls_share_one_hold_and_reauthorize_replay(self):
+        graphs = self.database.graphs
+        definition, _, _ = graphs.builtin_snapshot("read_file")
+        async with self.database.sessions.begin() as db:
+            policy = await graphs.authorize_authority(db, self.scope)
+            child = await graphs.narrow_authority(
+                db, self.scope, "reader", policy.model_copy(update={"output_bytes": 64}),
+            )
+        scope = replace(self.scope, authority_id=child.id)
+
+        async def reserve(call_id, path="file.txt"):
+            return await self.authority.reserve_native_tool(
+                scope, definition, {"path": path}, scope.root_run_id, call_id, self.turn_id,
+            )
+
+        with (patch.object(graphs, "lock_run", wraps=graphs.lock_run) as lock,
+              patch.object(graphs, "_authorize_visit", wraps=graphs._authorize_visit) as visit):
+            results = await asyncio.gather(reserve("a"), reserve("b"), return_exceptions=True)
+            # Both calls enter the lock; only the winner reaches the final live check.
+            self.assertEqual((lock.await_count, visit.await_count), (2, 3))
+        self.assertCountEqual([type(result) for result in results], [NativeToolInvocation, GraphBudgetExceeded])
+        receipt = next(result for result in results if isinstance(result, NativeToolInvocation))
+        self.assertEqual(receipt.output_hold, 64)
+        self.assertEqual(await reserve(receipt.call_id), receipt)
+        with self.assertRaises(PermissionError):
+            await reserve(receipt.call_id, "changed.txt")
+        async with self.database.sessions.begin() as db:
+            rows = (await db.scalars(select(AgentGraphReservation))).all()
+            self.assertCountEqual([(row.kind, row.reserved_units) for row in rows], [("tool", 1), ("output", 64)])
+            (await db.get(User, scope.actor_id)).enabled = False
+        with self.assertRaises(PermissionError):
+            await reserve(receipt.call_id)
+
+    async def test_native_tool_rechecks_requester_after_output_estimate(self):
+        graphs = self.database.graphs
+        definition, _, _ = graphs.builtin_snapshot("read_file")
+        allowance = graphs.output_allowance
+
+        async def disable_during_estimate(db, scope):
+            hold = await allowance(db, scope)
+            (await db.get(User, scope.actor_id)).enabled = False
+            await db.flush()
+            return hold
+
+        with (patch.object(graphs, "output_allowance", side_effect=disable_during_estimate),
+              self.assertRaises(PermissionError)):
+            await self.authority.reserve_native_tool(
+                self.scope, definition, {"path": "file.txt"}, self.scope.root_run_id, "call", self.turn_id,
+            )
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.scalars(select(AgentGraphReservation))).all(), [])
 
     async def test_file_tool_uses_one_retained_invocation(self):
         root_scope = self.scope
@@ -343,20 +397,25 @@ class BuiltinAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await policy.permitted_tool(scope, undeclared))
         catalog = [tools["shell"].tool_def, undeclared, definition, replace(definition, sequential=not definition.sequential)]
         graphs = self.database.graphs
-        with patch.object(graphs, "_verify_authority_chain", wraps=graphs._verify_authority_chain) as verify:
+        with (patch.object(graphs, "_verify_authority_chain", wraps=graphs._verify_authority_chain) as verify,
+              patch.object(graphs, "_authorize_visit", wraps=graphs._authorize_visit) as visit):
             self.assertEqual(await policy.permitted_tools(scope, catalog[:1]), [True])
             one = verify.await_count
-            self.assertGreater(one, 0)
+            self.assertEqual(one, 1)
+            self.assertEqual(visit.await_count, 1)
             verify.reset_mock()
+            visit.reset_mock()
             self.assertEqual(await policy.permitted_tools(scope, catalog), [True, False, True, False])
             self.assertEqual(verify.await_count, one)
-        async with self.database.sessions() as db:
-            live = await graphs.authorize_authority(db, scope)
-        with patch.object(graphs, "authorize_authority", side_effect=[live, PermissionError, live, PermissionError]):
-            self.assertFalse(await policy.permitted_tool(scope, definition))
-            self.assertEqual(await policy.permitted_tools(scope, catalog), [False] * len(catalog))
-        with patch.object(graphs, "authorize_authority", side_effect=PermissionError), self.assertRaises(PermissionError):
+            self.assertEqual(visit.await_count, 1)
+            visit.reset_mock()
+            self.assertEqual(await policy.binding(scope), node)
+            self.assertEqual(visit.await_count, 1)
+        with patch.object(graphs, "_authorize_authority", side_effect=PermissionError), self.assertRaises(PermissionError):
             await policy.permitted_tools(scope, catalog)
+        superseded = replace(scope, graph=scope.graph.model_copy(update={"visit": scope.graph.visit + 1}))
+        with self.assertRaises(PermissionError):
+            await policy.permitted_tools(superseded, catalog)
         self.assertEqual(self.runner.calls, [])
 
     async def test_missing_and_forged_workspace_origin_never_reaches_runner(self):
@@ -526,7 +585,7 @@ class BuiltinAuthorityTests(unittest.IsolatedAsyncioTestCase):
                 return await interceptor.execute_activity(activity_input)
 
         result = await self.authority.wrap_tool_execute(ctx, call=call, tool_def=definition, args=args, handler=handler)
-        self.assertIn("PID: 123", result)
+        self.assertIn("PID: 123", result.return_value)
         self.assertEqual(self.runner.calls.count("run"), 1)
         ctx.metadata["taskonaut_tool_invocation"] = receipt
         with self.assertRaises(ToolFailed):

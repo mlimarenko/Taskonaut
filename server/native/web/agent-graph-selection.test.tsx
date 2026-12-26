@@ -37,7 +37,7 @@ function state(overrides: Partial<ReturnType<typeof useAgentGraphSelection>> = {
         models: [hidden], publications: [publication], selected: graph, persisted: null,
         workspaceDefault: graph, instance: false, parameters: {}, youtrackIssue: null, pinned: null, withdrawn: false,
       },
-      loading: false, error: "", refresh: () => {},
+      loading: false, error: "", reason: null, refresh: () => {},
     },
     reference: graph,
     connectionGraph: graph,

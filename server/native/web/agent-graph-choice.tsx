@@ -16,7 +16,7 @@ export function Choice({ id: givenId, label, value, options, onChange, disabled 
   return <div className="ns-field">
     <Label htmlFor={id}>{label}</Label>
     <Select value={value} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger id={id} aria-describedby={hint ? `${id}-hint` : undefined}><SelectValue /></SelectTrigger>
+      <SelectTrigger id={id} aria-describedby={hint ? `${id}-hint` : undefined}><SelectValue placeholder={label} /></SelectTrigger>
       <SelectContent>
         {!options.some(option => option.value === value) && value && <SelectItem value={value}>{value}</SelectItem>}
         {options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}

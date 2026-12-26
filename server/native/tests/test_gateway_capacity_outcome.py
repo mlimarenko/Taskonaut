@@ -40,12 +40,12 @@ from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.litellm import LiteLLMProvider
 from sqlalchemy import event, select
-from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError
-
 from taskonaut.activities import fail_turn
 from taskonaut.agent import make_durability
 from taskonaut.contracts import PreparedTurn, RunScope
 from taskonaut.database import Database
+from taskonaut.execution import AuthorizedActivity
+from taskonaut.failure_diagnostics import capture_failure
 from taskonaut.inference_acceptance import InferenceAcceptance
 from taskonaut.inference_usage import (
     INFERENCE_ACTIVITY,
@@ -54,6 +54,8 @@ from taskonaut.inference_usage import (
 )
 from taskonaut.models import Base, Session, Turn, User
 from taskonaut.product_continuation_errors import (
+    GATEWAY_BUDGET_EXCEEDED_MESSAGE,
+    GATEWAY_BUDGET_EXCEEDED_TYPE,
     GRAPH_MODEL_STEPS_EXHAUSTED_TYPE,
     INFERENCE_ADMISSION_DENIED_MESSAGE,
     INFERENCE_ADMISSION_DENIED_TYPE,
@@ -64,6 +66,7 @@ from taskonaut.product_continuation_errors import (
     INFERENCE_PRIOR_DISPATCH_MESSAGE,
     INFERENCE_PRIOR_DISPATCH_TYPE,
     INFERENCE_RATE_LIMIT_MESSAGE,
+    PENDING_EFFECT_MESSAGE,
     admission_error_type,
     public_inference_message,
 )
@@ -77,6 +80,7 @@ from taskonaut.product_inference_routes import _denied
 from taskonaut.security import Security
 from taskonaut.settings import Settings
 from taskonaut.workflow import TurnWorkflow
+from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError
 
 
 class _Stream(httpx.AsyncByteStream):
@@ -175,7 +179,8 @@ def _service(native: Database):
     )
     service = ProductInferenceService(
         database, SimpleNamespace(taskonaut_separate_broker=False, max_agent_iterations=0,
-                                  model_timeout_seconds=10), None,
+                                  model_timeout_seconds=10),
+        SimpleNamespace(database=SimpleNamespace(check_owner=lambda: None)),
     )
     service.validate_request = lambda request, capture: ("gateway", "key")
     service.model_route = lambda scope: SimpleNamespace(
@@ -184,7 +189,7 @@ def _service(native: Database):
     )
     service.slots = SimpleNamespace(
         acquire=AsyncMock(return_value=object()), release_async=AsyncMock(),
-        ownership=lambda: (1, datetime.now(UTC).isoformat()),
+        ownership=lambda: (1, datetime.now(UTC).isoformat()), check=lambda: None,
     )
     service.verify_gateway_model = AsyncMock()
     database.product_inference = service
@@ -198,18 +203,89 @@ async def _send(service, scope, gateway, identity):
     request = httpx.Request(
         "POST", "https://gateway.test/v1/responses", json={"model": "test", "input": "fixture"},
     )
-    token = INFERENCE_ACTIVITY.set(activity)
-    try:
+    with INFERENCE_ACTIVITY.set(activity):
         response = await InferenceUsageTransport(gateway).handle_async_request(request)
         await response.aread()
         await response.aclose()
         assert activity.latest is not None
         return response, activity.latest, activity
-    finally:
-        INFERENCE_ACTIVITY.reset(token)
 
 
 class GatewayCapacityOutcomeTests(unittest.IsolatedAsyncioTestCase):
+    def test_pre_dispatch_denials_survive_broker_and_temporal_without_provider_text(self):
+        for basis, expected_type, message_part in (
+            ("catalog_unavailable", "TaskonautInferenceCatalogUnavailable", "catalog"),
+            ("access_denied", "TaskonautInferenceAccessDenied", "permissions"),
+            ("admission_timeout", "TaskonautInferenceAdmissionTimeout", "timed out before dispatch"),
+        ):
+            with self.subTest(basis=basis):
+                denied = InferenceAdmissionError("private detail", basis=basis)
+                response = _denied(denied)
+                self.assertEqual(response.headers["x-taskonaut-inference-basis"], basis)
+                self.assertNotIn("private detail", str(response.headers))
+                self.assertEqual(admission_error_type(denied.basis), expected_type)
+                error = ApplicationError("private detail", type=expected_type, non_retryable=True)
+                notice = public_inference_message(_activity_error(error))
+                self.assertIn(message_part, notice)
+                self.assertIn("not sent", notice)
+                self.assertNotIn("private detail", notice)
+                for nested, expected in (
+                    (INFERENCE_PRIOR_DISPATCH_TYPE, INFERENCE_PRIOR_DISPATCH_MESSAGE),
+                    ("PendingEffectError", PENDING_EFFECT_MESSAGE),
+                ):
+                    error.__cause__ = _activity_error(ApplicationError("private detail", type=nested))
+                    self.assertEqual(public_inference_message(error), expected)
+
+    async def test_gateway_budget_is_not_a_generic_validation_error_or_an_admission_refusal(self):
+        requests = []
+        refusal = {"message": "private gateway details: budget_exceeded", "code": "422", "type": "budget_exceeded"}
+
+        async def reject(request):
+            requests.append(request)
+            return httpx.Response(422, json={"error": refusal})
+
+        client = AsyncOpenAI(
+            base_url="https://gateway.test/v1", api_key=uuid4().hex, max_retries=0,
+            http_client=DefaultAsyncHttpxClient(transport=httpx.MockTransport(reject)),
+        )
+        self.addAsyncCleanup(client.close)
+        model = OpenAIResponsesModel("test", provider=LiteLLMProvider(openai_client=client))
+        policy = make_durability(SimpleNamespace(model_timeout_seconds=10), {}, computer=False)
+
+        async def request_model(_input):
+            with model_errors_as_application_errors(policy._non_retryable_model_errors):
+                async with model.request_stream(
+                    [ModelRequest.user_text_prompt("fixture")], None, ModelRequestParameters(),
+                ):
+                    self.fail("A rejected request cannot start a response stream.")
+
+        scope = RunScope(session_id="session", turn_id="turn", actor_id="actor", model="test")
+        info = SimpleNamespace(workflow_namespace="ns", workflow_id="wf", workflow_run_id="run",
+                               activity_id="activity", attempt=1)
+        interceptor = AuthorizedActivity(
+            SimpleNamespace(execute_activity=request_model), SimpleNamespace(tracer=trace.get_tracer(__name__)),
+        )
+        for kind in ("budget_exceeded", "invalid_request_error"):
+            refusal["type"] = kind
+            with self.assertRaises(ApplicationError) as failed:
+                await interceptor.execute_model_activity(
+                    SimpleNamespace(), scope, None, info, identity=kind, logical_identity=kind, foreground=False,
+                )
+            error = failed.exception
+            if kind == "budget_exceeded":
+                self.assertEqual(error.type, GATEWAY_BUDGET_EXCEEDED_TYPE)
+                self.assertTrue(error.non_retryable)
+                self.assertFalse(error.details)
+                self.assertIsNone(error.__cause__)
+                activity = _activity_error(error)
+                self.assertEqual(public_inference_message(activity), GATEWAY_BUDGET_EXCEEDED_MESSAGE)
+                self.assertNotIn("private gateway details", str(capture_failure(activity)))
+                self.assertNotIn("private gateway details", str(error))
+            else:
+                self.assertEqual(error.type, "ModelHTTPError")
+                self.assertIsNone(public_inference_message(_activity_error(error)))
+        self.assertEqual(len(requests), 2)
+
     async def test_competing_response_reaches_workflow_and_persists_on_its_own_turn(self):
         directory = tempfile.TemporaryDirectory(prefix="tsk876-gateway-")
         self.addCleanup(directory.cleanup)
@@ -251,8 +327,7 @@ class GatewayCapacityOutcomeTests(unittest.IsolatedAsyncioTestCase):
         async def model_iteration(prompt, *, deps, model, **_):
             context = InferenceActivity(service.database, deps, "logical-b",
                                         logical_identity="logical-b", foreground=False)
-            token = INFERENCE_ACTIVITY.set(context)
-            try:
+            with INFERENCE_ACTIVITY.set(context):
                 # Only Temporal's delivery of an ActivityError is in-process; the
                 # SDK parses the real competing response and rebuilds its own error.
                 with rebuilt_model_errors():
@@ -280,8 +355,6 @@ class GatewayCapacityOutcomeTests(unittest.IsolatedAsyncioTestCase):
                         raise _activity_error(error) from error
                 self.fail("The competing request unexpectedly produced a model response.")
                 yield
-            finally:
-                INFERENCE_ACTIVITY.reset(token)
 
         async def execute(name, *args, **kwargs):
             if name == "taskonaut_prepare_turn_v1":
@@ -301,6 +374,8 @@ class GatewayCapacityOutcomeTests(unittest.IsolatedAsyncioTestCase):
         first = asyncio.create_task(_send(service, a, gateway, "logical-a"))
         try:
             await asyncio.wait_for(gateway.first_entered.wait(), timeout=5)
+            # Slow shards reach the ownership monitor while this request holds the slot.
+            service._check_owner()
             with (
                 patch("taskonaut.workflow.workflow.execute_activity", side_effect=execute),
                 patch("taskonaut.workflow.AgentEventStream"),
@@ -433,13 +508,28 @@ class GatewayCapacityOutcomeTests(unittest.IsolatedAsyncioTestCase):
             public_inference_message(ApplicationError("root visit failed", type="ModelOverloadedError")),
             INFERENCE_OVERLOAD_MESSAGE,
         )
+        from taskonaut.product_continuation_errors import (
+            INFERENCE_QUOTA_EXCEEDED_MESSAGE,
+            INFERENCE_UNAVAILABLE_MESSAGE,
+        )
+        self.assertEqual(
+            public_inference_message(ApplicationError("root visit failed", type="ModelUnavailableError")),
+            INFERENCE_UNAVAILABLE_MESSAGE,
+        )
+        self.assertEqual(
+            public_inference_message(ApplicationError("root visit failed", type="ModelQuotaExceededError")),
+            INFERENCE_QUOTA_EXCEEDED_MESSAGE,
+        )
 
     def test_model_activity_stops_automatic_retry_for_rate_and_overload(self):
+        from pydantic_ai.exceptions import ModelQuotaExceededError, ModelUnavailableError
         durability = make_durability(
             SimpleNamespace(model_timeout_seconds=10), {}, computer=False,
         )
         self.assertIn(ModelRateLimitError, durability._non_retryable_model_errors)
         self.assertIn(ModelOverloadedError, durability._non_retryable_model_errors)
+        self.assertIn(ModelUnavailableError, durability._non_retryable_model_errors)
+        self.assertIn(ModelQuotaExceededError, durability._non_retryable_model_errors)
 
 
 if __name__ == "__main__":

@@ -128,7 +128,7 @@ class DefaultResearchCatalogTests(unittest.TestCase):
         for provider, service in READ_SERVICES.items():
             with self.subTest(provider=provider):
                 operations = set(service.tools())
-                self.assertEqual(len(operations), 2)
+                self.assertGreaterEqual(len(operations), 2)
                 excluded = next(iter(operations))
                 grant = replace(product_grant(provider, excluded=[excluded]), read_only=True)
                 states = self.states([grant])

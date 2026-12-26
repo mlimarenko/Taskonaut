@@ -1,15 +1,12 @@
 """Native deferred requests bound to one durable graph wait visit."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
-from pydantic import TypeAdapter
-from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests, DeferredToolResults
+from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai_harness.ask_user import (
     DECLINED,
@@ -24,7 +21,7 @@ from sqlalchemy import select
 from .agent_graph_contracts import WaitDecision, WaitNode
 from .agent_graph_service import GraphBudgetExceeded
 from .agent_graph_wait import GraphWaits
-from .contracts import PreparedTurn
+from .contracts import DEFERRED_RESULTS, PREPARED_TURN, PreparedTurn
 from .goal_models import Goal
 from .models import Event, Turn
 
@@ -184,7 +181,7 @@ class GraphWaitDeferred:
             raise HTTPException(409, "The pending native request changed.")
         pending = ConversationTypeAdapter.validate_json(serialized).deferred_tool_requests
         try:
-            parsed = TypeAdapter(DeferredToolResults).validate_python(results)
+            parsed = DEFERRED_RESULTS.validate_python(results)
             call_id = deferred["call_id"]
             if pending is None or parsed.metadata or pending.remaining(parsed) is not None:
                 raise ValueError("Incomplete deferred result.")
@@ -270,7 +267,7 @@ class GraphWaitDeferred:
                     or deferred.get("conversation") != prepared.conversation
                     or deferred.get("request_fingerprint") != _digest(prepared.conversation)):
                 raise PermissionError("The resolved wait does not match its admitted response.")
-            saved = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(turn.preparation))
+            saved = PREPARED_TURN.validate_json(self.database.security.unseal(turn.preparation))
             if (saved.scope.turn_id != scope.turn_id or saved.scope.actor_id != scope.actor_id
                     or saved.scope.graph != scope.graph):
                 raise PermissionError("The resolved wait preparation changed.")
@@ -288,7 +285,7 @@ class GraphWaitDeferred:
                 raise PermissionError("The resolved wait results do not match their original preparation.")
             conversation = ConversationTypeAdapter.validate_json(prepared.conversation)
             pending = conversation.deferred_tool_requests
-            results = TypeAdapter(DeferredToolResults).validate_python(prepared.deferred_results)
+            results = DEFERRED_RESULTS.validate_python(prepared.deferred_results)
             if pending is None or pending.remaining(results) is not None or len(pending.calls) + len(pending.approvals) != 1:
                 raise PermissionError("The resolved native wait is incomplete.")
             call = (pending.calls or pending.approvals)[0]
@@ -306,7 +303,7 @@ class GraphWaitDeferred:
             serialized = ConversationTypeAdapter.dump_json(conversation).decode()
             saved.conversation = serialized
             saved.deferred_results = None
-            turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(saved))
+            turn.preparation = self.database.security.seal(PREPARED_TURN.dump_json(saved))
             turn.deferred_results = None
             turn.conversation = self.database.security.seal(serialized)
             state["consumed"] = {"result_fingerprint": result_fingerprint, "conversation": serialized}

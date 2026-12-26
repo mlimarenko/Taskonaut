@@ -4,8 +4,6 @@ Calendar presets match the shared frontend analytics helper. Receipt-cohort vers
 merge-event semantics preserve the original product reporting contract; no legacy engine or database is imported.
 """
 
-from __future__ import annotations
-
 import csv
 import io
 import math
@@ -13,10 +11,11 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation, getcontext, localcontext
 from typing import Any
 
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens", "cache_write_tokens")
+_MAX_INT64 = 1 << 63
 
 
 def utc(value: Any, *, require_timezone: bool = False) -> datetime | None:
@@ -126,7 +125,8 @@ class UsageTotals:
 
     def add(self, item: UsageEvent) -> None:
         self.usage_samples += 1
-        requests = integer(item.requests) or 0
+        raw_req = item.requests
+        requests = raw_req if isinstance(raw_req, int) and not isinstance(raw_req, bool) and 0 <= raw_req < _MAX_INT64 else 0
         self.requests += requests
         if item.legacy:
             self.legacy_turns.add(item.turn_id)
@@ -134,17 +134,37 @@ class UsageTotals:
                 self.unknown_request_turns.add(item.turn_id)
         if item.cost is not None:
             self.priced_requests += requests
-            with localcontext() as context:
-                context.prec = 128
+            if getcontext().prec >= 128:
                 self.known_cost += item.cost
+            else:
+                with localcontext() as context:
+                    context.prec = 128
+                    self.known_cost += item.cost
         else:
             self.unpriced_requests += requests
-        for name in TOKEN_FIELDS:
-            value = integer(getattr(item, name))
-            if value is not None:
-                setattr(self, name, getattr(self, name) + value)
-                self.token_observations[name] = self.token_observations.get(name, 0) + 1
-        self.token_samples = self.token_observations.get("total_tokens", 0)
+        obs = self.token_observations
+        v = item.input_tokens
+        if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < _MAX_INT64:
+            self.input_tokens += v
+            obs["input_tokens"] = obs.get("input_tokens", 0) + 1
+        v = item.output_tokens
+        if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < _MAX_INT64:
+            self.output_tokens += v
+            obs["output_tokens"] = obs.get("output_tokens", 0) + 1
+        v = item.total_tokens
+        if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < _MAX_INT64:
+            self.total_tokens += v
+            count = obs.get("total_tokens", 0) + 1
+            obs["total_tokens"] = count
+            self.token_samples = count
+        v = item.cache_read_tokens
+        if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < _MAX_INT64:
+            self.cache_read_tokens += v
+            obs["cache_read_tokens"] = obs.get("cache_read_tokens", 0) + 1
+        v = item.cache_write_tokens
+        if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < _MAX_INT64:
+            self.cache_write_tokens += v
+            obs["cache_write_tokens"] = obs.get("cache_write_tokens", 0) + 1
 
     @property
     def pricing_status(self) -> str:
@@ -185,15 +205,19 @@ def usage_totals(
     totals = UsageTotals()
     totals.unknown_request_turns.update(unknown_turns)
     totals.capture_gap_turns.update(capture_gaps)
-    for item in events:
-        totals.add(item)
+    with localcontext() as context:
+        context.prec = 128
+        for item in events:
+            totals.add(item)
     return totals
 
 
 def model_totals(events: Iterable[UsageEvent], models: Iterable[str] = ()) -> list[dict[str, Any]]:
     grouped = {model: UsageTotals() for model in models}
-    for item in events:
-        grouped.setdefault(item.model, UsageTotals()).add(item)
+    with localcontext() as context:
+        context.prec = 128
+        for item in events:
+            grouped.setdefault(item.model, UsageTotals()).add(item)
     return [{"model": model, **totals.view()} for model, totals in sorted(grouped.items())]
 
 
@@ -205,15 +229,23 @@ def daily_usage(events: Iterable[UsageEvent], period: ReportRange) -> list[dict[
         grouped[item.created_at.date().isoformat()].append(item)
     cumulative = UsageTotals()
     rows = []
-    for day, values in grouped.items():
-        for item in values:
-            cumulative.add(item)
-        rows.append({
-            "date": day, **usage_totals(values).view(), "models": model_totals(values, models),
-            "cumulative_cost_usd": cumulative.view()["cost_usd"],
-            "cumulative_cost_usd_exact": cumulative.view()["cost_usd_exact"],
-            "cumulative_pricing_status": cumulative.pricing_status,
-        })
+    with localcontext() as context:
+        context.prec = 128
+        for day, values in grouped.items():
+            day_totals = UsageTotals()
+            by_model = {model: UsageTotals() for model in models}
+            for item in values:
+                cumulative.add(item)
+                day_totals.add(item)
+                by_model[item.model].add(item)
+            cum_view = cumulative.view()
+            rows.append({
+                "date": day, **day_totals.view(),
+                "models": [{"model": model, **by_model[model].view()} for model in models],
+                "cumulative_cost_usd": cum_view["cost_usd"],
+                "cumulative_cost_usd_exact": cum_view["cost_usd_exact"],
+                "cumulative_pricing_status": cumulative.pricing_status,
+            })
     return rows
 
 

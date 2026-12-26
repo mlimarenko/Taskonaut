@@ -4,14 +4,12 @@ The app is built in-process with a synthetic product configuration so every
 optional router is mounted. Nothing connects to the configured services.
 """
 
-from __future__ import annotations
-
 import json
 import sys
 import tempfile
 import warnings
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -41,7 +39,7 @@ SYNTHETIC_PRODUCT = {
 
 
 @contextmanager
-def schema_app() -> Iterator[FastAPI]:
+def schema_app() -> Generator[FastAPI]:
     """The app as the frontend sees it: product mode with every optional router mounted."""
     from .api import create_app
     from .product_config import NATIVE_KEY_FORMAT, NATIVE_OBJECT_FORMAT, load_product_config

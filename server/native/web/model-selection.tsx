@@ -21,7 +21,13 @@ export function selectableModels(models: readonly ModelDescriptor[]): ModelDescr
 
 /** Editable agent steps and launch overrides never offer a decision-only route. */
 export function agentModelOptions(models: readonly ModelDescriptor[]): ModelDescriptor[] {
-  return selectableModels(models).filter(model => model.protocol !== "decisions")
+  return selectableModels(models).filter(model => supportsStep(model, "agent"))
+}
+
+export function supportsStep(model: ModelDescriptor, kind: "agent" | "decision"): boolean {
+  return kind === "decision"
+    ? model.transport === "litellm" && model.protocol === "decisions" && model.decision_bound_configured
+    : model.protocol === "responses"
 }
 
 /** The model a new graph and a new agent step start from. */
@@ -34,7 +40,7 @@ export function fallbackModelOptions(models: readonly ModelDescriptor[], primary
   return agentModelOptions(models).filter(model => model.alias !== primary)
 }
 
-function AgentModelOption({ model }: { model: ModelDescriptor }) {
+function ModelOption({ model }: { model: ModelDescriptor }) {
   return <SelectItem value={model.alias}>
     <span className="model-selection-option"><span>{model.label}</span><small>{model.provider} · {model.model_id}</small></span>
   </SelectItem>
@@ -71,7 +77,8 @@ function ReasoningControl({ model, effort, disabled, compact, label, onChange }:
   </div>
 }
 
-export function ModelSelectionControl({ models, value, onChange, disabled = false, compact = false, label }: {
+export function ModelSelectionControl({ models, value, onChange, disabled = false, compact = false, label, kind = "agent" }: {
+  kind?: "agent" | "decision"
   models: readonly ModelDescriptor[]
   value: ModelSelectionInput
   onChange: (selection: ModelSelectionInput) => void
@@ -82,24 +89,26 @@ export function ModelSelectionControl({ models, value, onChange, disabled = fals
   const { t } = useI18n()
   label = label ?? t('chat.model')
   const id = useId()
-  const agentModels = agentModelOptions(models)
-  // The full catalog resolves a saved hidden agent route for the label, effort
-  // list and availability error; only the option list stays limited to new choices.
-  const selected = models.find(model => model.alias === value.model && model.protocol !== "decisions")
+  const compatible = models.filter(model => supportsStep(model, kind))
+  const options = selectableModels(compatible)
+  const selected = compatible.find(model => model.alias === value.model)
   const available = selected !== undefined
   return <div className={`model-selection${compact ? " model-selection-compact" : ""}`}>
     <div className="model-selection-field">
       <Label htmlFor={`${id}-model`} className={compact ? "sr-only" : undefined}>{label}</Label>
-      <Select value={value.model} disabled={disabled || agentModels.length === 0} onValueChange={model => onChange({ model, effort: null })}>
+      <Select value={value.model} disabled={disabled || !options.length} onValueChange={model => {
+        if (options.some(item => item.alias === model)) onChange({ model, effort: null })
+      }}>
         <SelectTrigger id={`${id}-model`} aria-label={label} aria-invalid={!available}>
-          <SelectValue placeholder={t('chat.chooseModel')}>{selected ? selected.label : t('chat.modelUnavailable')}</SelectValue>
+          <SelectValue placeholder={t('chat.chooseModel')}>{selected ? selected.label : `${t('chat.modelUnavailable')} · ${value.model}`}</SelectValue>
         </SelectTrigger>
-        <SelectContent>{agentModels.map(model => <AgentModelOption model={model} key={model.alias} />)}</SelectContent>
+        <SelectContent>{options.map(model => <ModelOption model={model} key={model.alias} />)}</SelectContent>
       </Select>
     </div>
-    <ReasoningControl label={t('chat.reasoningEffort')} model={selected} effort={value.effort ?? null}
-      compact={compact} disabled={disabled} onChange={effort => onChange({ model: value.model, effort })} />
-    {!available && <p className="error" role="alert">{t('chat.modelUnavailableError')}</p>}
+    {kind === "agent" && <ReasoningControl label={t('chat.reasoningEffort')} model={selected} effort={value.effort ?? null}
+      compact={compact} disabled={disabled} onChange={effort => onChange({ model: value.model, effort })} />}
+    {!available && <p className="error" role="alert">{kind === "decision" && !options.length
+      ? t("graphFields.noDecisionModels") : t('chat.modelUnavailableError')}</p>}
   </div>
 }
 
@@ -138,7 +147,7 @@ export function FallbackModelControl({ models, primary, value, effort, onChange 
             <SelectItem value={noReserve}>{t('graphFields.fallbackNone')}</SelectItem>
             {duplicate && <SelectItem value={value}>{t('graphFields.fallbackDuplicateValue', { alias: value })}</SelectItem>}
             {unavailable && <SelectItem value={value}>{unavailableLabel}</SelectItem>}
-            {options.map(model => <AgentModelOption model={model} key={model.alias} />)}
+            {options.map(model => <ModelOption model={model} key={model.alias} />)}
           </SelectContent>
         </Select>
       </div>

@@ -1,7 +1,5 @@
 """Native role lifetimes using the product's existing ownership protocols."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import re
@@ -146,7 +144,11 @@ class ProductRoleLifecycle:
     async def start_broker(self) -> None:
         from app.broker_ownership import BrokerMaintenance, BrokerRequests, BrokerWork
         from app.spend import Spend
-        from app.spend_recovery import RECEIPT_OWNER_PREFIX, receipt_recovery_configured, receipt_scope_fingerprint
+        from app.spend_recovery import (
+            RECEIPT_OWNER_PREFIX,
+            receipt_recovery_configured,
+            receipt_scope_fingerprint,
+        )
 
         from .product_connections import CommittedSourceWrites
 
@@ -182,15 +184,23 @@ class ProductRoleLifecycle:
         assert product is not None
         while True:
             try:
-                await source_io(product.store.database.check_owner)
-                if self.admission is not None:
+                if self.admission is None:
+                    await source_io(product.store.database.check_owner)
+                else:
                     from app.database import DatabaseBusyError
                     try:
+                        # _observe() verifies the same ownership locks and
+                        # compatibility policies inside its pooled transaction,
+                        # and connect() fences a lost owner session before the
+                        # pool is awaited. One check per cycle is sufficient.
                         await self.admission.refresh()
                     except DatabaseBusyError:
                         # Hot adoption may wait for the canonical writer/pool.
                         # Contention is not loss of this process's owner. The
                         # controller cannot seal/promote an unregistered member.
+                        # The owner session never waits for the pool, so it
+                        # still fences ownership within this busy cycle.
+                        await source_io(product.store.database.check_owner)
                         if not self.admission_busy:
                             log.warning("Fleet admission is waiting for database capacity.")
                         self.admission_busy = True

@@ -6,8 +6,6 @@ project provider payloads down to bounded summaries. No adapter accepts an
 endpoint, HTTP method, RPC method or inventory request from its caller.
 """
 
-from __future__ import annotations
-
 import re
 from time import time as current_time
 from typing import Any, ClassVar
@@ -18,6 +16,8 @@ from .connector_errors import ConnectorError
 from .connector_schemas import Args
 from .service_reads import ReadAccount, ReadService, invalid_response
 
+ALERT_GET_METHOD = "alert.get"
+
 MAX_PAGE_ITEMS = 100
 MAX_PANELS = 200
 SENTRY_CURSOR = re.compile(r"^[A-Za-z0-9_=:.\-]{1,200}$")
@@ -26,7 +26,7 @@ GRAFANA_UID = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 ZABBIX_ID = re.compile(r"^[1-9][0-9]{0,19}$")
 ZABBIX_MEDIA_ID = re.compile(r"^[0-9]{1,20}$")
 RPC_ID = 1
-RPC_METHODS = frozenset({"problem.get", "alert.get"})
+RPC_METHODS = frozenset({"problem.get", ALERT_GET_METHOD})
 
 
 def _bounded_text(value: Any, *, maximum: int = 500, allow_empty: bool = False) -> str:
@@ -492,8 +492,8 @@ class Zabbix(ReadService):
         now = int(current_time())
         time_from = now - args["minutes"] * 60
         window = {"time_from": time_from, "time_till": now}
-        total = _integer(await self._rpc("alert.get", {"countOutput": True, **window}, account))
-        rows = await self._rpc("alert.get", {
+        total = _integer(await self._rpc(ALERT_GET_METHOD, {"countOutput": True, **window}, account))
+        rows = await self._rpc(ALERT_GET_METHOD, {
             "output": ["alertid", "clock", "status", "mediatypeid"],
             **window,
             "sortfield": ["clock"],

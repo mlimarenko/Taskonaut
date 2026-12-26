@@ -79,6 +79,7 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
             sessions=self.sessions,
             security=self.security,
             authorize_scope=AsyncMock(),
+            _authorize_scope=AsyncMock(return_value=([], None, None)),
         )
         self.graphs = AgentGraphs(self.database)
 
@@ -251,10 +252,11 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
                     predicate="q == 'run' and threshold == 10",
                     inputs={
                         "q": InputBinding(key="prompt"),
+                        "returned": InputBinding(key="taskonaut.review_return"),
                         "threshold": LiteralBinding(value=10),
                         "revision": LiteralBinding(value="head"),
                     },
-                    outputs=("result", "threshold", "revision"),
+                    outputs=("result", "threshold", "revision", "returned"),
                     outcomes=("true", "false", "missing", "error"),
                 ),
             ),
@@ -288,7 +290,7 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
         )
         result = await self.graphs.execute_condition(scope, "turn")
         self.assertEqual(result.outcome, "true")
-        self.assertEqual(result.data, {"result": True, "threshold": 10, "revision": "head"})
+        self.assertEqual(result.data, {"result": True, "threshold": 10, "revision": "head", "returned": False})
         for child in (True, False):
             for field in ("q", "unbound"):
                 invalid = _node.model_copy(update={"outputs": (field,)})
@@ -409,7 +411,7 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
 
         from app.connectors import TOOLS
-        from app.youtrack_tools import Search
+        from app.integrations.youtrack import Search
 
         from taskonaut.product_connector_execution import (
             CanonicalConnectorExecution,
@@ -526,7 +528,7 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(PermissionError, "read-only; mutation is not authorized"):
             await self.graphs.execute_deterministic(scope, "turn")
 
-    async def _retained_deterministic_scope(self):
+    async def _retained_deterministic_scope(self, *, error_outcome=None):
         from taskonaut.agent_graph_contracts import GraphAuthorityPolicy
         from taskonaut.agent_graph_models import AgentGraphAuthority
 
@@ -537,10 +539,16 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
             nodes=(
                 DeterministicNode(
                     id="fetch", label="Fetch", operation="gitlab_projects", grant_id="grant1",
-                    outputs=("projects",), outcomes=("success",),
+                    outputs=("projects",),
+                    outcomes=("success", "failure") if error_outcome else ("success",),
+                    **({"error_outcome": error_outcome} if error_outcome else {}),
                 ),
             ),
-            edges=(AgentEdge(id="e1", source_node_id="fetch", on_outcome="success", target_node_id=None),),
+            edges=(
+                AgentEdge(id="e1", source_node_id="fetch", on_outcome="success", target_node_id=None),
+                *((AgentEdge(id="e2", source_node_id="fetch", on_outcome="failure", target_node_id=None),)
+                  if error_outcome else ()),
+            ),
         )
         routes = self.graphs.route_pins(manifest)
         grant = Grant(id="grant1", kind="gitlab", revision=1, credential="c", read_only=False)
@@ -577,6 +585,12 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
                 scope_digest=digest, manifest_digest=binding.manifest_digest,
                 policy=policy.model_dump_json(),
             ))
+
+        async def authorize(current, *, db, input_id):
+            node, retained = await self.graphs._authorize_authority(db, current)
+            return current.grants, node, retained
+
+        self.database._authorize_scope.side_effect = authorize
         return replace(scope, authority_id=root_id)
 
     async def _failed_deterministic_dispatch(self, scope):
@@ -597,6 +611,28 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((output.reserved_units, output.settled_units), (262144, None))
         self.assertEqual({row.kind for row in rows}, {"tool", "output"})
         return runtime, tool, recover, output
+
+    async def test_defined_error_outcome_settles_the_failed_dispatch_output(self):
+        from unittest.mock import patch
+
+        scope = await self._retained_deterministic_scope(error_outcome="failure")
+        tool = AsyncMock(side_effect=RuntimeError("provider unavailable"))
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(
+            execution=SimpleNamespace(tool=tool)))
+        with patch("taskonaut.runtime.current", return_value=runtime):
+            result = await self.graphs.execute_deterministic(scope, "turn")
+        self.assertEqual((result.outcome, result.error, result.data),
+                         ("failure", "Operation failed.", {}))
+        tool.assert_awaited_once()
+        async with self.sessions() as db:
+            rows = (await db.scalars(select(AgentGraphReservation).where(
+                AgentGraphReservation.turn_id == "turn",
+                AgentGraphReservation.kind == "output",
+            ))).all()
+        self.assertEqual(len(rows), 1)
+        encoded = result.model_dump_json().encode()
+        self.assertEqual((rows[0].settled_units, rows[0].result_digest),
+                         (len(encoded), hashlib.sha256(encoded).hexdigest()))
 
     async def test_recovery_uses_the_original_output_reservation(self):
         from unittest.mock import patch

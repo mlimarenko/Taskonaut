@@ -27,7 +27,7 @@ from app import api_operations
 from app.api_operations import API, APIResult
 from app.connector_errors import ConnectorError
 from app.connectors import SCOPED_ADAPTERS
-from app.gitlab import GitLab
+from app.integrations.gitlab import GitLab
 from app.spend import gateway_scope
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
@@ -104,6 +104,7 @@ class SyntheticGitLab:
         self.source_branch_gone = False
         self.source_head = HEAD
         self.mr_sha = HEAD
+        self.observed_sha = HEAD
         self.pipeline_id = 11
         self.allow_failure = False
         self.extra_job_status = "success"
@@ -120,6 +121,8 @@ class SyntheticGitLab:
         self.notes_error = None
         self.on_notes_read = None
         self.note_reads = 0
+        self.discussion_pages = {1: ([], "")}
+        self.discussion_error = None
         self.user_calls = 0
         self.user_fail_at = None
         self.machine = {"id": 99, "username": "taskonaut-machine", "state": "active", "locked": False}
@@ -128,11 +131,23 @@ class SyntheticGitLab:
             42: {"id": 42, "username": "reviewer", "state": "active", "locked": False},
             43: {"id": 43, "username": "stranger", "state": "active", "locked": False},
         }
+        self.mr_diff_base = NEW
+        self.target_head = NEW
+        self.override_jobs = None
+        self.base_pipeline_id = 21
+        self.base_pipeline_status = "success"
+        self.base_pipeline_updated = "2026-12-01T01:00:00+00:00"
+        self.base_jobs: list[dict] = []
+        self.base_triggers: list[dict] = []
+        self.job_details: dict[int, dict] = {}
+        self.job_artifacts: dict[int, bytes] = {}
+        self.requests: list[tuple[str, str, dict]] = []
 
     def merge_request(self) -> dict:
         value = {
             "id": 70, "iid": 7, "project_id": 1, "source_project_id": 1, "target_project_id": 1,
             "state": self.state, "source_branch": SOURCE_BRANCH, "target_branch": TARGET_BRANCH,
+            "draft": False,
             "sha": self.mr_sha if self.state == "opened" or self.squash_sha or self.fast_forward else MERGE,
             "merge_commit_sha": None if self.state == "opened" else self.merge_sha,
             "squash_commit_sha": None if self.state == "opened" else self.squash_sha,
@@ -140,7 +155,7 @@ class SyntheticGitLab:
             "title": "Reviewed delivery", "description": "",
             "updated_at": UPDATED, "web_url": "https://gitlab.example/p/-/merge_requests/7",
             "merged_at": UPDATED if self.state == "merged" else None,
-            "diff_refs": {"head_sha": self.mr_sha, "base_sha": NEW},
+            "diff_refs": {"head_sha": self.mr_sha, "base_sha": self.mr_diff_base},
             "head_pipeline": {
                 "id": self.pipeline_id, "sha": self.mr_sha, "ref": self.pipeline_ref, "source": PIPELINE_SOURCE,
                 "status": "success",
@@ -150,7 +165,7 @@ class SyntheticGitLab:
 
     def pipeline(self) -> dict:
         return {
-            "id": self.observed_pipeline_id, "project_id": 1, "sha": HEAD, "ref": self.observed_pipeline_ref,
+            "id": self.observed_pipeline_id, "project_id": 1, "sha": self.observed_sha, "ref": self.observed_pipeline_ref,
             "source": self.observed_pipeline_source, "status": "success",
             "web_url": f"https://gitlab.example/p/{self.observed_pipeline_id}", "updated_at": UPDATED,
         }
@@ -159,7 +174,9 @@ class SyntheticGitLab:
         self.jobs_reads += 1
         if self.on_jobs_read is not None:
             self.on_jobs_read(self.jobs_reads)
-        identity = {"id": self.observed_pipeline_id, "project_id": 1, "sha": HEAD, "ref": self.observed_pipeline_ref}
+        if self.override_jobs is not None:
+            return [dict(row) for row in self.override_jobs]
+        identity = {"id": self.observed_pipeline_id, "project_id": 1, "sha": self.observed_sha, "ref": self.observed_pipeline_ref}
         return [
             {"id": 1, "name": "test", "stage": "test", "status": self.job_status,
              "allow_failure": self.allow_failure,
@@ -169,32 +186,88 @@ class SyntheticGitLab:
              "pipeline": identity, "started_at": UPDATED, "finished_at": UPDATED, "retried": False},
         ]
 
+    def base_pipeline(self) -> dict:
+        return {
+            "id": self.base_pipeline_id, "project_id": 1, "sha": self.target_head,
+            "ref": TARGET_BRANCH, "source": "push", "status": self.base_pipeline_status,
+            "web_url": f"https://gitlab.example/p/{self.base_pipeline_id}",
+            "updated_at": self.base_pipeline_updated,
+        }
+
+    def configure_unchanged_advisory_failure(self, *, missing_baseline=False) -> None:
+        self.allow_failure = True
+        artifact = json.dumps([{
+            "fingerprint": "fp-1", "check_name": "test", "description": "existing", "severity": "major",
+        }], sort_keys=True).encode()
+        current = {
+            "id": 1, "name": "test", "stage": "test", "status": "failed", "allow_failure": True,
+            "pipeline": {"id": self.observed_pipeline_id, "project_id": 1, "sha": self.observed_sha,
+                         "ref": self.observed_pipeline_ref},
+            "started_at": UPDATED, "finished_at": UPDATED,
+        }
+        base = {
+            "id": 2, "name": "test", "stage": "test", "status": "failed", "allow_failure": True,
+            "pipeline": {"id": self.base_pipeline_id, "project_id": 1, "sha": self.target_head,
+                         "ref": TARGET_BRANCH},
+            "started_at": "2026-12-01T00:00:00+00:00", "finished_at": "2026-12-01T00:01:00+00:00",
+        }
+        self.override_jobs = [current]
+        self.base_jobs = [] if missing_baseline else [base]
+        self.job_details = {
+            1: {**current, "artifacts": [{"file_type": "codequality", "size": len(artifact)}]},
+        }
+        self.job_artifacts = {1: artifact}
+        if not missing_baseline:
+            self.job_details[2] = {**base, "artifacts": [{"file_type": "codequality", "size": len(artifact)}]}
+            self.job_artifacts[2] = artifact
+
     async def request(self, method, path, *, params=None, json=None, raw=False, max_bytes=0,
                       credentials=None):
         from urllib.parse import unquote
 
         decoded = unquote(path)
+        self.requests.append((method, decoded, dict(params or {})))
         if method == "GET" and decoded == "/projects/1":
             return {"id": 1, "merge_method": "ff" if self.fast_forward else "merge"}, ""
         if method == "GET" and decoded == "/projects/1/merge_requests/7":
             return self.merge_request(), ""
         if method == "GET" and decoded == "/projects/1/repository/branches/develop":
-            return {"name": TARGET_BRANCH, "protected": self.branch_protected, "commit": {"id": HEAD}}, ""
+            return {"name": TARGET_BRANCH, "protected": self.branch_protected,
+                    "commit": {"id": self.target_head}}, ""
         if method == "GET" and decoded == f"/projects/1/repository/commits/{SOURCE_BRANCH}":
             if self.source_branch_gone:
                 raise ConnectorError("synthetic missing source branch", status_code=404, dispatched=False)
             return {"id": self.source_head}, ""
+        if method == "GET" and decoded == f"/projects/1/repository/commits/{TARGET_BRANCH}":
+            return {"id": self.target_head}, ""
         if method == "GET" and decoded == "/projects/1/pipelines":
+            if params is not None and (params.get("sha"), params.get("ref"), params.get("source")) == (
+                self.target_head, TARGET_BRANCH, "push",
+            ):
+                return ([self.base_pipeline()] if self.base_pipeline_status != "missing" else []), ""
             assert params is not None and (params.get("sha"), params.get("ref"), params.get("source")) == (
-                HEAD, self.observed_pipeline_ref, self.observed_pipeline_source,
+                self.observed_sha, self.observed_pipeline_ref, self.observed_pipeline_source,
             )
             return [self.pipeline()], ""
+        if method == "GET" and decoded == f"/projects/1/pipelines/{self.base_pipeline_id}":
+            return self.base_pipeline(), ""
+        if method == "GET" and decoded == f"/projects/1/pipelines/{self.base_pipeline_id}/jobs":
+            return list(self.base_jobs), ""
+        if method == "GET" and decoded == f"/projects/1/pipelines/{self.base_pipeline_id}/trigger_jobs":
+            return list(self.base_triggers), ""
         if method == "GET" and decoded == f"/projects/1/pipelines/{self.observed_pipeline_id}":
             return self.pipeline(), ""
         if method == "GET" and decoded == f"/projects/1/pipelines/{self.observed_pipeline_id}/jobs":
             return self.jobs(), ""
         if method == "GET" and decoded == f"/projects/1/pipelines/{self.observed_pipeline_id}/trigger_jobs":
             return [], ""
+        if method == "GET" and decoded.startswith("/projects/1/jobs/"):
+            rest = decoded.removeprefix("/projects/1/jobs/")
+            if rest.endswith("/artifacts"):
+                job_id = int(rest.split("/", 1)[0])
+                return self.job_artifacts[job_id], ""
+            job_id = int(rest)
+            return self.job_details[job_id], ""
         if method == "GET" and decoded == "/projects/1/merge_requests/7/notes":
             self.note_reads += 1
             if self.notes_error is not None:
@@ -205,6 +278,10 @@ class SyntheticGitLab:
             if self.on_notes_read is not None:
                 self.on_notes_read()
             return notes, ""
+        if method == "GET" and decoded == "/projects/1/merge_requests/7/discussions":
+            if self.discussion_error is not None:
+                raise self.discussion_error
+            return self.discussion_pages[(params or {})["page"]]
         if method == "GET" and decoded == "/user":
             self.user_calls += 1
             if self.user_fail_at == self.user_calls:
@@ -220,7 +297,7 @@ class SyntheticGitLab:
         if method == "GET" and decoded == "/projects/1/repository/files/src/app.py":
             return {
                 "file_path": FILE_PATH, "ref": (params or {}).get("ref", HEAD),
-                "commit_id": HEAD, "blob_id": BLOB, "size": len(FILE_BYTES),
+                "commit_id": self.observed_sha, "blob_id": BLOB, "size": len(FILE_BYTES),
                 "content_sha256": hashlib.sha256(FILE_BYTES).hexdigest(),
                 "encoding": "base64", "content": base64.b64encode(FILE_BYTES).decode(),
             }, ""
@@ -633,7 +710,7 @@ class ReviewedDeliveryTests(ReviewedDelivery):
             self.assertTrue(decision.accepted, decision.gaps)
 
     def test_fast_forward_requires_complete_provider_evidence(self):
-        from app.gitlab import matching_merge, merge_result
+        from app.integrations.gitlab import matching_merge, merge_result
 
         self.transport.fast_forward = True
         self.transport.state = "merged"
@@ -671,7 +748,7 @@ class ReviewedDeliveryTests(ReviewedDelivery):
         await self.assert_pinned_delivery_merges()
 
     def test_squash_requires_exact_merged_head_and_unambiguous_result(self):
-        from app.gitlab import matching_merge, merge_result
+        from app.integrations.gitlab import matching_merge, merge_result
 
         mr = {**self.transport.merge_request(), "state": "merged", "squash": True, "squash_commit_sha": MERGE}
         args = {"project_id": "1", "iid": 7, "ref": SOURCE_BRANCH, "target_branch": TARGET_BRANCH, "sha": HEAD}
@@ -706,6 +783,23 @@ class ReviewedDeliveryTests(ReviewedDelivery):
             self.assertEqual([(item.name, item.state) for item in decision.required_checks],
                              [("pipeline", "success")])
 
+    async def test_owner_required_check_gates_all_advisory_pipeline_without_baseline(self):
+        await self.enable_advisory_ci(required_checks=("extra",))
+        self.transport.allow_failure = True
+        self.transport.job_status = "failed"
+        submission_id = await self.prepare_reviewed_delivery()
+
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("merged", 1))
+        decision = await self.final_acceptance(submission_id)
+        assert decision is not None
+        self.assertTrue(decision.accepted, decision.gaps)
+        self.assertEqual([(item.name, item.state) for item in decision.required_checks],
+                         [("extra", "success")])
+        self.assertIn("check_not_successful:test:failed", decision.advisories)
+        self.assertFalse(any(path.endswith("/artifacts") for _, path, _ in self.transport.requests))
+
     async def test_absent_advisory_opt_in_keeps_all_advisory_pipeline_strict(self):
         self.transport.allow_failure = True
         submission_id = await self.prepare_reviewed_delivery()
@@ -713,6 +807,115 @@ class ReviewedDeliveryTests(ReviewedDelivery):
         self.assertTrue(await self.service.advance(submission_id))
 
         self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+        async with self.database.sessions() as db:
+            session = await db.get(Session, "session")
+            assert session is not None
+            self.assertEqual(session.status, "idle")
+            self.assertIsNone(session.active_turn)
+
+    async def test_advisory_failed_check_confirmed_unchanged_merges_once(self):
+        await self.enable_advisory_ci()
+        self.transport.configure_unchanged_advisory_failure()
+        submission_id = await self.prepare_reviewed_delivery()
+
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("merged", 1))
+        decision = await self.final_acceptance(submission_id)
+        assert decision is not None
+        self.assertTrue(decision.accepted, decision.gaps)
+        self.assertEqual([(item.name, item.state) for item in decision.required_checks],
+                         [("pipeline", "success")])
+        self.assertIn("check_not_successful:test:failed", decision.advisories)
+
+    async def test_advisory_baseline_cannot_waive_owner_required_check(self):
+        await self.enable_advisory_ci(required_checks=("test",))
+        self.transport.configure_unchanged_advisory_failure()
+        submission_id = await self.prepare_reviewed_delivery()
+
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+        decision = await self.final_acceptance(submission_id)
+        assert decision is not None
+        self.assertFalse(decision.accepted)
+        self.assertIn("check_not_successful:test:failed", {gap.code for gap in decision.gaps})
+        self.assertIsNone(decision.required_checks[0].baseline_pipeline_id)
+
+    async def test_unchanged_failure_of_required_job_on_publication_read_blocks_merge(self):
+        await self.enable_advisory_ci(required_checks=("test",))
+        self.transport.allow_failure = True
+        submission_id = await self.prepare_reviewed_delivery()
+
+        def fail_on_publication(read_count):
+            if read_count == 2:
+                self.transport.configure_unchanged_advisory_failure()
+
+        self.transport.on_jobs_read = fail_on_publication
+        await self.service.advance(submission_id)
+        self.assertFalse(any(path.endswith("/artifacts") for _, path, _ in self.transport.requests))
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+
+    async def test_unprotected_target_cannot_supply_a_failure_baseline(self):
+        self.policy = self.policy.model_copy(update={"expected_target_protected": False})
+        await self.enable_advisory_ci()
+        self.transport.branch_protected = False
+        self.transport.configure_unchanged_advisory_failure()
+        submission_id = await self.prepare_reviewed_delivery()
+
+        await self.service.advance(submission_id)
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+        self.assertFalse(any(path.endswith("/artifacts") for _, path, _ in self.transport.requests))
+
+    async def test_advisory_failed_check_without_baseline_never_merges(self):
+        await self.enable_advisory_ci()
+        self.transport.configure_unchanged_advisory_failure(missing_baseline=True)
+        submission_id = await self.prepare_reviewed_delivery()
+
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+        decision = await self.final_acceptance(submission_id)
+        assert decision is not None
+        self.assertFalse(decision.accepted)
+
+    async def test_advisory_stale_target_base_never_merges(self):
+        await self.enable_advisory_ci()
+        submission_id = await self.prepare_reviewed_delivery()
+        self.transport.target_head = "e" * 40
+
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+        decision = await self.final_acceptance(submission_id)
+        assert decision is not None
+        self.assertFalse(decision.accepted)
+
+    async def test_advisory_changed_diff_base_never_merges(self):
+        await self.enable_advisory_ci()
+        submission_id = await self.prepare_reviewed_delivery()
+        self.transport.mr_diff_base = "e" * 40
+
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+        decision = await self.final_acceptance(submission_id)
+        assert decision is not None
+        self.assertFalse(decision.accepted)
+
+    async def test_advisory_green_delivery_reads_no_baseline_pipeline(self):
+        await self.enable_advisory_ci()
+        submission_id = await self.prepare_reviewed_delivery()
+        self.transport.requests.clear()
+
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("merged", 1))
+        self.assertFalse([
+            request for request in self.transport.requests
+            if request[1] == "/projects/1/pipelines" and request[2].get("sha") == NEW
+        ])
 
     async def test_advisory_opt_in_merge_still_requires_host_continuation(self):
         await self.enable_advisory_ci()
@@ -842,6 +1045,132 @@ class ReviewedDeliveryTests(ReviewedDelivery):
         assert failure is not None
         self.assertIs(failure.dispatched, False)
         self.assertIn("exact delivery head pipeline", str(failure))
+
+    async def test_merge_refuses_non_mergeable_states_before_dispatch(self):
+        cases = (
+            ("draft", {"draft": True}),
+            ("wip", {"work_in_progress": True}),
+            ("conflicts", {"has_conflicts": True}),
+            ("cannot_be_merged", {"merge_status": "cannot_be_merged"}),
+            ("need_rebase", {"detailed_merge_status": "need_rebase"}),
+        )
+        for label, patch_fields in cases:
+            with self.subTest(case=label):
+                gitlab = FakeGitLab(self.transport)
+                lifecycle = SimpleNamespace(prepare=AsyncMock(), acknowledge=AsyncMock(), observe=AsyncMock())
+                gitlab.lifecycle = lifecycle
+                request = gitlab.request
+
+                async def patched_mr(method, path, **kwargs):
+                    value, next_page = await request(method, path, **kwargs)
+                    if method == "GET" and path == "/projects/1/merge_requests/7":
+                        value = {**value, **patch_fields}
+                    return value, next_page
+
+                failure = None
+                with patch.object(gitlab, "request", new=patched_mr):
+                    try:
+                        await self.publish_fixture_merge(gitlab, pipeline_id=11, source=PIPELINE_SOURCE)
+                    except ConnectorError as error:
+                        failure = error
+
+                self.assertEqual((self.transport.merge_calls, lifecycle.prepare.await_count), (0, 0))
+                assert failure is not None
+                self.assertIs(failure.dispatched, False)
+                self.assertEqual(failure.code, "merge_not_ready")
+
+    async def test_merge_discussion_inventory_guards_dispatch(self):
+        def discussion(identity, note_id, *, resolvable, resolved=None):
+            note = {"id": note_id, "type": "DiscussionNote" if resolvable else None,
+                    "resolvable": resolvable, "noteable_id": 70, "noteable_iid": 7,
+                    "noteable_type": "MergeRequest", "body": "private review text"}
+            if resolved is not None:
+                note["resolved"] = resolved
+            return {"id": identity * 40, "individual_note": not resolvable, "notes": [note]}
+
+        normal = discussion("a", 1, resolvable=False)
+        resolved = discussion("b", 2, resolvable=True, resolved=True)
+        unresolved = discussion("c", 3, resolvable=True, resolved=False)
+        for pages in (
+            {1: ([normal], "2"), 2: ([unresolved], "")},
+            {1: ([discussion("a", 1, resolvable=True)], "")},
+            {1: ([normal], None)},
+            {1: ([normal], "3")},
+            {1: ([normal], "2"), 2: ([normal], "")},
+            {1: ([], "2")},
+            {1: ([{**resolved, "notes": [{**resolved["notes"][0], "noteable_id": 71}]}], "")},
+            {1: ([{**resolved, "notes": [{**resolved["notes"][0], "type": "unknown"}]}], "")},
+        ):
+            with self.subTest(pages=pages):
+                self.transport.discussion_pages = pages
+                gitlab = FakeGitLab(self.transport)
+                gitlab.lifecycle = SimpleNamespace(prepare=AsyncMock(), acknowledge=AsyncMock(), observe=AsyncMock())
+                with self.assertRaises(ConnectorError) as failure:
+                    await self.publish_fixture_merge(gitlab, pipeline_id=11, source=PIPELINE_SOURCE)
+                self.assertNotIn("private review text", str(failure.exception))
+                self.assertEqual(self.transport.merge_calls, 0)
+                gitlab.lifecycle.prepare.assert_not_awaited()
+
+        self.transport.discussion_error = ConnectorError("private review text", dispatched=True)
+        with self.assertRaises(ConnectorError) as failure:
+            await self.publish_fixture_merge(FakeGitLab(self.transport), pipeline_id=11, source=PIPELINE_SOURCE)
+        self.assertNotIn("private review text", str(failure.exception))
+        self.assertFalse(failure.exception.dispatched)
+        self.assertEqual(self.transport.merge_calls, 0)
+
+        self.transport.discussion_error = None
+        self.transport.discussion_pages = {1: ([normal], "2"), 2: ([resolved], "")}
+        result = await self.publish_fixture_merge(FakeGitLab(self.transport), pipeline_id=11, source=PIPELINE_SOURCE)
+        self.assertEqual((result["state"], self.transport.merge_calls), ("merged", 1))
+
+    async def test_merge_discussion_optional_identity_and_resolution_profiles(self):
+        def thread(note_type, *, resolvable, iid_marker, resolved_marker):
+            note = {"id": 1, "type": note_type, "resolvable": resolvable,
+                    "noteable_id": 70, "noteable_type": "MergeRequest"}
+            if iid_marker != "absent":
+                note["noteable_iid"] = iid_marker
+            if resolved_marker != "absent":
+                note["resolved"] = resolved_marker
+            return {"id": "a" * 40, "individual_note": note_type is None, "notes": [note]}
+
+        gitlab = FakeGitLab(self.transport)
+        config = gitlab.configuration({
+            "base_url": "https://gitlab.example", "account_scope": "full", "token": "token",
+        })
+        for note_type, resolvable, resolved_values in (
+            ("DiscussionNote", True, (True,)),
+            ("DiffNote", True, (True,)),
+            (None, False, ("absent", None, False)),
+        ):
+            for iid in ("absent", None, 7):
+                for resolved in resolved_values:
+                    with self.subTest(note_type=note_type, iid=iid, resolved=resolved):
+                        self.transport.state = "opened"
+                        self.transport.merge_calls = 0
+                        self.transport.discussion_pages = {
+                            1: ([thread(note_type, resolvable=resolvable, iid_marker=iid,
+                                        resolved_marker=resolved)], ""),
+                        }
+                        result = await self.publish_fixture_merge(gitlab, pipeline_id=11, source=PIPELINE_SOURCE)
+                        self.assertEqual((result["state"], self.transport.merge_calls), ("merged", 1))
+
+        for iid, resolved in ((8, True), ("7", True), (True, True), (7, "absent"), (7, None),
+                              (7, "true"), (None, False)):
+            with self.subTest(iid=iid, resolved=resolved):
+                self.transport.state = "opened"
+                self.transport.merge_calls = 0
+                self.transport.discussion_pages = {
+                    1: ([thread("DiffNote", resolvable=True, iid_marker=iid, resolved_marker=resolved)], ""),
+                }
+                with self.assertRaises(ConnectorError):
+                    await self.publish_fixture_merge(gitlab, pipeline_id=11, source=PIPELINE_SOURCE)
+                self.assertEqual(self.transport.merge_calls, 0)
+
+        self.transport.discussion_pages = {
+            1: ([thread(None, resolvable=False, iid_marker=None, resolved_marker="invalid")], ""),
+        }
+        with self.assertRaises(ConnectorError):
+            await gitlab.require_resolved_merge_discussions("1", 7, 70, config)
 
     async def test_merge_uses_selected_push_pipeline_when_mr_has_its_own_pipeline(self):
         gitlab = FakeGitLab(self.transport)
@@ -1639,6 +1968,17 @@ class ReviewedDeliveryTests(ReviewedDelivery):
         self.assertEqual(self.transport.merge_calls, 0)
         self.assertEqual([gap.code for gap in decision.gaps], ["review_changes_requested"])
         self.assertEqual(decision.next_action, decision.gaps[0].next_action)
+
+    async def test_accepted_review_still_rejects_unconfirmed_advisory_failure(self):
+        await self.enable_advisory_ci()
+        self.transport.allow_failure = True
+        self.transport.job_status = "failed"
+        submission_id = await self.prepare_reviewed_delivery()
+        self.assertTrue(await self.service.advance(submission_id))
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+        decision = await self.final_acceptance(submission_id)
+        self.assertFalse(decision.accepted)
+        self.assertEqual([gap.code for gap in decision.gaps], ["acceptance_infrastructure_failed"])
 
     async def test_external_rejected_review_never_reads_or_waits_for_a_human_note(self):
         await self.enable_external_decision()

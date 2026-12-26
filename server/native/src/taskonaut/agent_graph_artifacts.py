@@ -1,7 +1,5 @@
 """Resolve explicit graph handoffs against settled visits and creation receipts."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from typing import TYPE_CHECKING, Any

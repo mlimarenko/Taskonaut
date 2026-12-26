@@ -6,8 +6,6 @@ namespace grant. No kubectl, kubeconfig, delete verb, secret or RBAC kind is
 reachable from this module.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json as jsonlib
 import re
@@ -31,6 +29,8 @@ from .infrastructure_connections import (
     kubernetes_connection,
 )
 from .kubernetes_service import service_routing
+
+KUBERNETES_OBJECT_NAME_REQUIRED = "Use an exact Kubernetes object name."
 
 KUBERNETES_RESOURCES = {
     "pod": ("", "v1", "pods"),
@@ -89,7 +89,7 @@ class CronJobRunArgs(NamespaceArgs):
     @classmethod
     def exact_name(cls, value: str) -> str:
         if not is_kubernetes_name(value):
-            raise ValueError("Use an exact Kubernetes object name.")
+            raise ValueError(KUBERNETES_OBJECT_NAME_REQUIRED)
         return value
 
 
@@ -426,6 +426,7 @@ def _job_outcome(status: dict[str, Any]) -> dict[str, Any]:
 
 def _pod_status(
     value: Any, namespace: str, label_key: str | None, selected_container: str | None,
+    selector_keys: tuple[str, ...],
 ) -> dict[str, Any]:
     metadata = value.get("metadata") if isinstance(value, dict) else None
     if (not isinstance(metadata, dict) or metadata.get("namespace") != namespace
@@ -465,8 +466,11 @@ def _pod_status(
         })
     labels = metadata.get("labels")
     label = labels.get(label_key) if isinstance(labels, dict) and label_key is not None else None
+    selected = {key: labels[key] for key in selector_keys
+                if isinstance(labels, dict) and isinstance(labels.get(key), str)}
     return {
         "name": name, "label": label if isinstance(label, str) else None,
+        **({"selector_labels": selected} if selector_keys else {}),
         "phase": _status_text(status.get("phase")), "ready": ready,
         "terminating": metadata.get("deletionTimestamp") is not None, "containers": projected,
     }
@@ -642,7 +646,7 @@ class Kubernetes:
             }
         name_value = str(args["name"]) if "name" in args else None
         if name_value is not None and not is_kubernetes_name(name_value):
-            raise ConnectorError("Use an exact Kubernetes object name.", dispatched=False)
+            raise ConnectorError(KUBERNETES_OBJECT_NAME_REQUIRED, dispatched=False)
         if name == "kubernetes_list":
             selector = args.get("label_selector")
             params = {"labelSelector": str(selector)} if selector else None
@@ -663,7 +667,11 @@ class Kubernetes:
                 if not isinstance(continuation, str) or not _status_text(resource_version) or value.get("kind") != "PodList":
                     raise ConnectorError("The Kubernetes API returned an invalid pod collection receipt.",
                                          code="response_unavailable", dispatched=True)
-                items = [_pod_status(row, namespace, view["label_key"], view["container"]) for row in items]
+                selector_keys = ()
+                if selector and re.fullmatch(r"[\w./-]+=[\w.-]*(?:,[\w./-]+=[\w.-]*)*", selector):
+                    selector_keys = tuple(pair.partition("=")[0] for pair in selector.split(","))
+                items = [_pod_status(row, namespace, view["label_key"], view["container"], selector_keys)
+                         for row in items]
                 if len({row["name"] for row in items}) != len(items):
                     raise ConnectorError("The Kubernetes API repeated a pod identity.",
                                          code="response_unavailable", dispatched=True)
@@ -699,7 +707,7 @@ class Kubernetes:
             raise ConnectorError("This kind is not writable through Kubernetes operations.",
                                  dispatched=False)
         if not is_kubernetes_name(name):
-            raise ConnectorError("Use an exact Kubernetes object name.", dispatched=False)
+            raise ConnectorError(KUBERNETES_OBJECT_NAME_REQUIRED, dispatched=False)
         patch = args.get("patch")
         if not isinstance(patch, dict):
             raise ConnectorError("Supply a JSON object merge patch.", dispatched=False)

@@ -1,7 +1,5 @@
 """Private conversation ingress for one explicitly bound Botron Telegram flow."""
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import json
@@ -41,6 +39,8 @@ TelegramMessageID = Annotated[int, Field(strict=True, gt=0, le=2**31 - 1)]
 _ORIGIN = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 _OUTPUT = ConfigDict(json_schema_serialization_defaults_required=True)
 
+
+TELEGRAM_RECEIPT_MISSING = "This Telegram message has no matching receipt."
 
 class TelegramAddress(BaseModel):
     model_config = _ORIGIN
@@ -168,7 +168,7 @@ class BotronTelegram:
 
     async def _origin(self, db: AsyncSession, turn: Turn) -> TelegramOrigin:
         if (turn.session_id, turn.actor_id) != (self.binding.session_id, self.binding.user_id):
-            raise HTTPException(404, "This Telegram message has no matching receipt.")
+            raise HTTPException(404, TELEGRAM_RECEIPT_MISSING)
         source = await db.get(MessageSource, f"user:{turn.id}")
         admission = await db.get(AgentGraphAdmission, turn.id)
         if (
@@ -176,14 +176,14 @@ class BotronTelegram:
             or admission is None or admission.root_turn_id != turn.id
             or (admission.graph_id, admission.revision) != (self.binding.graph.id, self.binding.graph.revision)
         ):
-            raise HTTPException(404, "This Telegram message has no matching receipt.")
+            raise HTTPException(404, TELEGRAM_RECEIPT_MISSING)
         try:
             data = json.loads(self.runtime.security.unseal(source.data))
             stored = TelegramOrigin.model_validate(data["origin"])
         except (KeyError, TypeError, ValueError):
-            raise HTTPException(404, "This Telegram message has no matching receipt.") from None
+            raise HTTPException(404, TELEGRAM_RECEIPT_MISSING) from None
         if stored.address != self.binding.address or self._event(stored).request_key != turn.request_key:
-            raise HTTPException(404, "This Telegram message has no matching receipt.")
+            raise HTTPException(404, TELEGRAM_RECEIPT_MISSING)
         return stored
 
     def _event(self, origin: TelegramOrigin, text: str = "") -> InboundEvent:
@@ -238,19 +238,19 @@ class BotronTelegram:
             await self._authorize(db, principal)
             root = await db.get(Turn, turn_id)
             if root is None:
-                raise HTTPException(404, "This Telegram message has no matching receipt.")
+                raise HTTPException(404, TELEGRAM_RECEIPT_MISSING)
             stored = await self._origin(db, root)
             receipt = await db.scalar(select(Event.id).where(
                 Event.identity == root.request_key, Event.kind == _ADMISSION_EVENT, Event.turn_id == root.id,
             ))
             if receipt is None:
-                raise HTTPException(404, "This Telegram message has no matching receipt.")
+                raise HTTPException(404, TELEGRAM_RECEIPT_MISSING)
             await database._check_product_turn(db, root, principal.grant)
             turn = root
             if root.status == "resumed":
                 turn = await latest_run_turn(db, root.id)
                 if (turn.session_id, turn.actor_id) != (root.session_id, root.actor_id):
-                    raise HTTPException(404, "This Telegram message has no matching receipt.")
+                    raise HTTPException(404, TELEGRAM_RECEIPT_MISSING)
                 await database._check_product_turn(db, turn, principal.grant)
             if turn.status == "completed" and turn.result_accepted is True and turn.result:
                 text = redact(self.runtime.security.unseal(turn.result).decode(), progress_secrets(self.runtime, turn))

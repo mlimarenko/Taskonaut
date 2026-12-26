@@ -262,6 +262,3 @@ class BrokerOwnershipMiddleware:
             await self.app(scope, receive, send)
         finally:
             self.owner.tasks.discard(task)
-
-
-from .schema_initializers import initialize_broker_ownership as initialize_schema

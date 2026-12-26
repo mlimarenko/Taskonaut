@@ -25,7 +25,8 @@ its mounts. Existing retained computers stay on their pinned images and storage;
 the runner does not migrate profiles, journals or credentials and does not
 establish compatibility with their historical helper paths.
 
-Build from the repository root with the digest-pinned Python, uv and Go images
+Build from the repository root with the version-tagged Python 3.15.3, uv 0.14.0
+and Go 1.27.5 images
 (`TASKONAUT_PYTHON_BASE_IMAGE`, `TASKONAUT_UV_IMAGE`, `TASKONAUT_GO_IMAGE` in
 [the image toolchain](../toolchain.yml)). Set `TASKONAUT_BUILD_SHA` and
 `TASKONAUT_SOURCE_URL` so the image records its source identity:

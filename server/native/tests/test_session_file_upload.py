@@ -12,20 +12,20 @@ from uuid import uuid4
 import httpx
 import psycopg
 from psycopg import sql
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from taskonaut import images
 from taskonaut.agent_graph_evidence_session import EVENT_KIND
 from taskonaut.api import COOKIE, create_app
+from taskonaut.goal_models import Goal
 from taskonaut.images import can_upload_session_file
-from taskonaut.models import Base, Event, Message, Session, Turn, TurnImage, Upload, User
+from taskonaut.models import Base, Event, Message, MessageSource, Session, Turn, TurnImage, Upload, User
 from taskonaut.runtime import Runtime
 from taskonaut.settings import Settings
 
-
 POSTGRES = os.environ.get("TASKONAUT_TEST_POSTGRES")
 ORIGIN = "http://localhost"
-CONTENT = "Synthetic files in a chat.\r\n".encode()
+CONTENT = b"Synthetic files in a chat.\r\n"
 
 
 class SessionFileUploadTests(unittest.IsolatedAsyncioTestCase):
@@ -153,6 +153,97 @@ class SessionFileUploadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await db.scalar(select(func.count()).select_from(Upload)), 0)
         self.assertFalse(self.runtime.objects.directory.exists())
 
+    async def test_messages_use_ordered_images_and_slack_originals(self):
+        async with self.runtime.database.sessions.begin() as db:
+            turns = [
+                Turn(session_id=self.shared, actor_id=self.owner, model="", status="completed",
+                     request_key=key, request_fingerprint=key, prompt="", workflow_id=key)
+                for key in ("images", "slack")
+            ]
+            uploads = [
+                Upload(id=key, owner_id=self.owner, session_id=session, name=key + ".png",
+                       media_type="image/png", digest=key, size=size)
+                for key, session, size in (
+                    ("first", self.shared, 1), ("second", self.shared, 2),
+                    ("thumbnail", self.shared, 3), ("original", self.shared, 4),
+                    ("foreign", self.private, 5), ("unrelated", self.shared, 6),
+                )
+            ]
+            db.add_all(turns + uploads)
+            await db.flush()
+            db.add_all([
+                TurnImage(turn_id=turns[0].id, upload_id="second", position=1),
+                TurnImage(turn_id=turns[0].id, upload_id="first", position=0),
+                TurnImage(turn_id=turns[0].id, upload_id="foreign", position=2),
+                TurnImage(turn_id=turns[1].id, upload_id="thumbnail", position=0),
+                Goal(session_id=self.shared, owner_id=self.owner, auth_version=1,
+                     source_turn_id=turns[0].id, objective="goal", model="", grants_key="fixture"),
+            ])
+            db.add_all([
+                Message(session_id=self.shared, turn_id=turn.id, author_id=self.owner, role="user",
+                        content=self.runtime.security.seal(text), identity=text)
+                for turn, text in zip(turns, ("images", "slack"))
+            ])
+            await db.flush()
+            db.add(MessageSource(message_identity="slack", kind="slack", data=self.runtime.security.seal({
+                "kind": "slack", "files": [
+                    {"upload_id": "original"}, {"upload_id": "missing"}, {"upload_id": "foreign"},
+                ],
+            })))
+        async with self.runtime.database.sessions() as db:
+            actor = await db.get(User, self.owner)
+        messages = await self.runtime.database.messages(actor, self.shared)
+        self.assertEqual([row["content"] for row in messages], ["images", "slack"])
+        self.assertEqual([row["sent_as_goal"] for row in messages], [True, False])
+        self.assertTrue(all(row["is_self"] and row["author_name"] == "owner" for row in messages))
+        self.assertEqual(messages[0]["attachments"], [
+            {"id": "first", "name": "first.png", "media_type": "image/png", "size": 1},
+            {"id": "second", "name": "second.png", "media_type": "image/png", "size": 2},
+        ])
+        self.assertEqual(messages[1]["source"], "slack")
+        self.assertEqual(messages[1]["attachments"], [
+            {"id": "original", "name": "original.png", "media_type": "image/png", "size": 4},
+        ])
+        async with self.runtime.database.sessions.begin() as db:
+            source = await db.get(MessageSource, "slack")
+            source.data = self.runtime.security.seal({"kind": "slack", "deleted": True, "files": []})
+            db.add_all([
+                Message(session_id=self.shared, turn_id=turns[0].id, role=role,
+                        content=self.runtime.security.seal(identity), identity=identity)
+                for role, identity in (("assistant", "reply"), ("system", "delegation:child"))
+            ])
+        deleted, reply, delegated = await self.runtime.database.messages(actor, self.shared, after=messages[0]["id"])
+        self.assertTrue(deleted["deleted"])
+        self.assertEqual(deleted["attachments"], [])
+        self.assertEqual(reply["attachments"], [])
+        self.assertEqual(delegated["attachments"], messages[0]["attachments"])
+
+    async def test_pages_without_attachments_do_not_read_session_uploads(self):
+        async with self.runtime.database.sessions.begin() as db:
+            actor = await db.get(User, self.owner)
+            turn = Turn(session_id=self.shared, actor_id=self.owner, model="", status="completed",
+                        request_key="plain", request_fingerprint="plain", prompt="", workflow_id="plain")
+            db.add(turn)
+            await db.flush()
+            db.add(Message(session_id=self.shared, turn_id=turn.id, author_id=self.owner, role="user",
+                           content=self.runtime.security.seal("plain"), identity="plain"))
+        statements = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().lower().startswith("select"):
+                statements.append(statement.lower())
+
+        engine = self.runtime.database.engine.sync_engine
+        event.listen(engine, "before_cursor_execute", capture)
+        self.addCleanup(event.remove, engine, "before_cursor_execute", capture)
+        message, = await self.runtime.database.messages(actor, self.shared)
+        self.assertEqual(message["attachments"], [])
+        self.assertFalse(any("taskonaut_uploads" in sql for sql in statements))
+        statements.clear()
+        self.assertEqual(await self.runtime.database.messages(actor, self.shared, after=message["id"]), [])
+        self.assertFalse(any("taskonaut_uploads" in sql or "taskonaut_turn_images" in sql for sql in statements),
+                         statements)
+
     async def test_archive_while_storing_does_not_publish_a_file(self):
         put = self.runtime.objects.put
 
@@ -183,9 +274,11 @@ class SessionFileUploadTests(unittest.IsolatedAsyncioTestCase):
             permitted = await can_upload_session_file(*args)
             checks += 1
             if checks == 2:
-                with closing(sqlite3.connect(self.data_dir / "taskonaut.db", timeout=0)) as writer:
-                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
-                        writer.execute("UPDATE taskonaut_sessions SET archived = 1 WHERE id = ?", (self.shared,))
+                with (
+                    closing(sqlite3.connect(self.data_dir / "taskonaut.db", timeout=0)) as writer,
+                    self.assertRaisesRegex(sqlite3.OperationalError, "locked"),
+                ):
+                    writer.execute("UPDATE taskonaut_sessions SET archived = 1 WHERE id = ?", (self.shared,))
             return permitted
 
         async with self.client(self.owner) as owner:

@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert"
 import { test } from "node:test"
 import {
-  activeProcessConnections, canSubmitConversationInput, conversationProcessState, homeSubmission, isLaunchBlockerError, launchBlocker, launchBlockerError,
+  activeProcessConnections, applyStarter, canSubmitConversationInput, conversationProcessState, homeSubmission, isLaunchBlockerError, launchBlocker, launchBlockerError,
   messageLaunchFields, parseLaunchParameters, processConnectionsReady, processStarters,
 } from "./process-launch-state"
 import type { GraphParameterOutput, GraphPinnedRevision } from "./generated/api"
@@ -131,6 +131,18 @@ test("launch blocker prioritizes missing parameters over connections and accepts
   assert.equal(connBlocker?.kind, "connections-missing")
   setLocale("ru")
   assert.match(localizedError(launchBlockerError(connBlocker!)), /подключение/i)
+})
+
+test("quick actions preserve the task, command and formatting without double insertion", () => {
+  const task = "/goal Change the button\n  color: blue"
+  const action = "Deploy and verify."
+  assert.equal(applyStarter("", action), action)
+  assert.equal(applyStarter(task, ""), task)
+  for (const suffix of ["", "\n", "\n\n"]) {
+    const result = applyStarter(task + suffix, action)
+    assert.equal(result, `${task}\n\n${action}`)
+    assert.equal(applyStarter(result, action), result)
+  }
 })
 
 test("process starters are returned only when explicitly defined by the selected process", () => {

@@ -293,7 +293,7 @@ class ProviderAdvisoryPolicyTests(unittest.TestCase):
             provider_checks(value, observed, "p")
 
     def test_delivery_merge_args_stays_pinned_identity_without_relaxation_flag(self):
-        from app.gitlab import Merge
+        from app.integrations.gitlab import Merge
         from pydantic import ValidationError
 
         _, policy, subject = self.delivery_submission()

@@ -6,13 +6,11 @@ computer keeps its advisory lease. This row only lets every worker see one
 holder and one fencing epoch before provider I/O.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -24,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .contracts import RunScope
+from .integrations.targets import RESOURCE_CLAIM_PROVIDERS
 from .models import Connection, Effect, Session, Turn, now
 from .target_claim_models import TargetClaim
 
@@ -77,100 +76,6 @@ def inputs_digest(name: str, args: dict[str, Any], *, grant_id: str | None = Non
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-# Only an explicit numeric project ID is an unambiguous provider identity. A
-# namespace path can alias the same project, so it keeps the grant-wide fence
-# rather than creating a second, non-conflicting key for one project.
-_GITLAB_PROJECT = re.compile(r"^[1-9][0-9]*$")
-_GITLAB_REF = re.compile(r"^[^\s\x00-\x1f\x7f]+$")
-_GITLAB_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
-_YOUTRACK_ID = re.compile(r"(?:0|[1-9][0-9]*)-(?:0|[1-9][0-9]*)")
-_YOUTRACK_READABLE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:-A)?-[0-9]+")
-_MERGE_REQUEST_OPERATIONS = frozenset({
-    "gitlab_update_merge_request", "gitlab_comment_merge_request", "gitlab_merge_merge_request",
-})
-
-
-def gitlab_project_id(value: object) -> str | None:
-    """Return one exact positive decimal GitLab project ID, never an alias or path."""
-    if isinstance(value, int) and not isinstance(value, bool):
-        value = str(value)
-    if (not isinstance(value, str) or not value or len(value) > 512
-            or _GITLAB_PROJECT.fullmatch(value) is None):
-        return None
-    return value
-
-
-def _gitlab_ref(value: object, *, maximum: int) -> str | None:
-    if (not isinstance(value, str) or not value or len(value) > maximum
-            or _GITLAB_REF.fullmatch(value) is None or "\\" in value
-            or any(part in {"", ".", ".."} for part in value.split("/"))):
-        return None
-    return value
-
-
-def _gitlab_claim_target(grant_id: str, kind: str, *parts: str) -> str:
-    key = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
-    return f"grant:{grant_id}:gitlab-{kind}:" + hashlib.sha256(key.encode()).hexdigest()
-
-
-def connector_claim_target(
-    name: str, args: dict[str, Any], *, grant_id: str | None, provider: str,
-) -> str:
-    """The canonical target one connector write actually serialises.
-
-    Operations without an unambiguous resource keep the account-wide fence.
-    The engineering contract still checks the grant separately.
-    """
-    base = f"grant:{grant_id}"
-    if provider == "youtrack" and grant_id:
-        from app.youtrack_tools import WORK_OPERATIONS
-
-        # An exact existing issue selection only reads and confirms that issue, so
-        # its exact numeric or readable key can share the per-issue fence. Writes
-        # use only the canonical internal ID; discovery or creation serializes
-        # per project because one search phrase can match another search's issue.
-        if name == "youtrack_issue_find_or_create":
-            issue = args.get("issue_id")
-            if isinstance(issue, str) and (
-                _YOUTRACK_ID.fullmatch(issue) or _YOUTRACK_READABLE.fullmatch(issue)
-            ):
-                return f"{base}:youtrack-issue:{issue}"
-            project = args.get("project")
-            if isinstance(project, str) and _YOUTRACK_ID.fullmatch(project):
-                return f"{base}:youtrack-project:{project}"
-        elif name in WORK_OPERATIONS:
-            # A readable key is a mutable alias, so real holder transitions
-            # narrow only on the canonical internal issue ID.
-            issue = args.get("issue_id")
-            if isinstance(issue, str) and _YOUTRACK_ID.fullmatch(issue):
-                return f"{base}:youtrack-issue:{issue}"
-    if provider != "gitlab" or not grant_id:
-        return base
-    project = gitlab_project_id(args.get("project_id"))
-    if project is None:
-        return base
-    if name == "gitlab_create_commit":
-        branch = _gitlab_ref(args.get("branch"), maximum=1024)
-        if branch is not None:
-            return _gitlab_claim_target(grant_id, "branch", project, branch)
-        # A first commit derives its isolated branch after admission. Identical
-        # retries still share one target, while another change from the same
-        # base is a different future branch and may proceed in parallel.
-        digest = inputs_digest(name, args, grant_id=grant_id)
-        start_sha = args.get("start_sha")
-        start = start_sha if isinstance(start_sha, str) and _GITLAB_SHA.fullmatch(start_sha) else ""
-        return _gitlab_claim_target(grant_id, "commit-base", project, start, digest)
-    if name == "gitlab_create_merge_request":
-        source = _gitlab_ref(args.get("source_branch"), maximum=1024)
-        return base if source is None else _gitlab_claim_target(grant_id, "branch", project, source)
-    if name in _MERGE_REQUEST_OPERATIONS:
-        iid = args.get("iid")
-        return _gitlab_claim_target(grant_id, "merge-request", project, str(iid)) if (
-            type(iid) is int and iid > 0
-        ) else base
-    return base
-
-
 def _validate(target: str, effect: str) -> None:
     if not isinstance(target, str) or len(target) > 550 or TARGET.fullmatch(target) is None:
         raise TargetClaimRefused("A target claim requires one canonical engineering target.")
@@ -213,7 +118,7 @@ class TargetClaims:
         self.database = database
 
     @asynccontextmanager
-    async def _session(self, db: AsyncSession | None) -> AsyncIterator[AsyncSession]:
+    async def _session(self, db: AsyncSession | None) -> AsyncGenerator[AsyncSession]:
         if db is not None:
             yield db
             return
@@ -224,7 +129,7 @@ class TargetClaims:
         # Serialize admission, not provider I/O. The first claim may have no row to lock.
         for grant in scope.grants:
             general = f"grant:{grant.id}"
-            if grant.kind not in {"gitlab", "youtrack"} or not (
+            if grant.kind not in RESOURCE_CLAIM_PROVIDERS or not (
                 target == general or target.startswith(f"{general}:{grant.kind}-")
             ):
                 continue
@@ -418,12 +323,15 @@ class TargetClaims:
                     or _admitted(row.digests) != [{"effect": "write", "digest": digest}]):
                 raise TargetClaimRefused("This run does not own the retained finding reservation.")
 
-    async def verify_once(self, scope: RunScope, *, target: str, effect: str, intent: str, digest: str) -> None:
+    async def verify_once(
+        self, scope: RunScope, *, target: str, effect: str, intent: str, digest: str,
+        db: AsyncSession | None = None,
+    ) -> None:
         """Verify the permanent stop/settle claim fence created by reserve_once."""
         _validate(target, effect)
         generation, key = _policy(scope)
-        async with self._session(None) as db:
-            row = await db.get(TargetClaim, target, populate_existing=True)
+        async with self._session(db) as transaction:
+            row = await transaction.get(TargetClaim, target, populate_existing=True)
             if (row is None or row.state != "remediation_held" or row.intent != intent
                     or row.effect != effect
                     or (row.actor_id, row.session_id, row.turn_id) != (scope.actor_id, scope.session_id, scope.turn_id)

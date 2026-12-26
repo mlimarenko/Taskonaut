@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { automationConditionTone, automationRunTone, automationStatusValue, connectionStatus, credentialStatus, settingsAutomationCondition, type ConnectionStatusInput } from "./product-list-status.ts"
+import { automationConditionTone, automationRunTone, automationStatusValue, connectionAccountSegments, connectionStatus, credentialStatus, settingsAutomationCondition, type ConnectionStatusInput } from "./product-list-status.ts"
 
 const key = (value: string) => value
 
@@ -72,4 +72,26 @@ test("settings scheduler states map to distinct conditions", () => {
   assert.equal(settingsAutomationCondition("deleted"), "disabled")
   assert.equal(settingsAutomationCondition("admitted"), "unknown")
   assert.equal(settingsAutomationCondition("something-new"), "unknown")
+})
+
+test("connection account segments avoid English disconnected leaks and repeated phrases", () => {
+  const labels = { provider: "Piping", noAccount: "Учетная запись не подключена", noIdentity: "Нет идентификатора" }
+  assert.deepEqual(
+    connectionAccountSegments({ connected: false, label: "", identity: "Not connected" }, { ...labels, provider: "API" }),
+    ["Учетная запись не подключена"],
+  )
+  assert.deepEqual(
+    connectionAccountSegments(
+      { connected: true, label: "Piping MCP · token permissions", identity: "Piping · token permissions" },
+      labels,
+    ),
+    ["Piping MCP", "token permissions"],
+  )
+  assert.deepEqual(
+    connectionAccountSegments(
+      { connected: true, label: "GitLab account: gitlab (ID 42)", identity: "all accessible projects" },
+      { ...labels, provider: "GitLab" },
+    ),
+    ["GitLab account: gitlab (ID 42)", "all accessible projects"],
+  )
 })

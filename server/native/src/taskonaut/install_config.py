@@ -1,7 +1,5 @@
 """Configure a fresh Docker bundle without a host Python or Node installation."""
 
-from __future__ import annotations
-
 import argparse
 import getpass
 import json

@@ -1,11 +1,13 @@
 """Project code discovery through the granted connector dispatch."""
 
+import base64
+import hashlib
 import unittest
 from unittest.mock import patch
 
 import httpx
 import test_gitlab_account_authority
-from app.gitlab import BlobSearch
+from app.integrations.gitlab import BlobSearch
 from pydantic import ValidationError
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ToolFailed
@@ -31,7 +33,7 @@ class RepositorySearchTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(self.status, json=self.rows, headers={"x-next-page": self.next_page})
 
         transport = httpx.MockTransport(respond)
-        client = patch("app.gitlab.httpx.AsyncClient",
+        client = patch("app.integrations.gitlab.httpx.AsyncClient",
                        side_effect=lambda **kw: self.original_client(transport=transport, **kw))
         client.start()
         self.addCleanup(client.stop)
@@ -55,6 +57,26 @@ class RepositorySearchTests(unittest.IsolatedAsyncioTestCase):
         next_result = await self.invoke(result["next_arguments"], "next")
         self.assertFalse(next_result["coverage"]["has_more"])
         self.assertEqual(self.calls[1][2]["page"], "2")
+
+    async def test_repeated_model_read_observes_current_branch_and_provider_refusal(self):
+        tools = self.service.toolset(self.scope, self.grant)
+        ctx = RunContext(deps=self.scope, model=FunctionModel(lambda *_: None), usage=RunUsage())
+        file = (await tools.get_tools(ctx))["repository_file"]
+        args = {"project_id": "9876", "ref": "main", "file_path": "src/main.py"}
+        for revision, text in (("a", "first"), ("b", "second")):
+            ctx.tool_call_id = revision
+            self.rows = {
+                **args, "commit_id": revision * 40, "blob_id": revision * 40,
+                "encoding": "base64", "size": len(text), "content": base64.b64encode(text.encode()).decode(),
+                "content_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            }
+            result = await tools.call_tool("repository_file", args, ctx, file)
+            self.assertTrue(result.endswith("---\n" + text))
+        ctx.tool_call_id = "refused"
+        self.status = 403
+        with self.assertRaisesRegex(ToolFailed, r"\(403\)"):
+            await tools.call_tool("repository_file", args, ctx, file)
+        self.assertEqual(len(self.calls), 3)
 
     async def test_bounds_and_wrong_project_fail_closed(self):
         for args in ({"query": ""}, {"query": " "}, {"query": "x", "per_page": 101}):

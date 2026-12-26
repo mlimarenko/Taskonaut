@@ -1,7 +1,5 @@
 """The GitHub research-and-development graph: search, compare, retain evidence."""
 
-from __future__ import annotations
-
 import json
 from typing import Literal
 

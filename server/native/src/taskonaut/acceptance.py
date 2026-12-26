@@ -7,8 +7,6 @@ Pydantic validation establishes shape, not authenticity. This module neither
 authenticates providers nor persists receipts or applies completion decisions.
 """
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from typing import Literal
 
@@ -371,11 +369,12 @@ class AcceptanceDecision(AcceptanceValue):
 
 
 def ordered_gaps(gaps: Sequence[AcceptanceGap]) -> tuple[AcceptanceGap, ...]:
-    """One gap per exact code, in the stable order the settlement reports."""
+    """Report a rejection before checks that cannot run until approval."""
     unique: dict[str, AcceptanceGap] = {}
     for gap in gaps:
         unique.setdefault(gap.code, gap)
-    return tuple(unique[code] for code in sorted(unique))
+    priority = {"review_changes_requested": 0, "external_decision_changes_requested": 1}
+    return tuple(unique[code] for code in sorted(unique, key=lambda code: (priority.get(code, 2), code)))
 
 
 # One table owns the category and the owner next action of every gap code.
@@ -709,6 +708,13 @@ def evaluate_acceptance(
             state: CheckState | Literal["missing"]
             baseline_pipeline_id = None
             if not checks:
+                # A rejected MR skips CI discovery. Post-merge requirements still stand.
+                if (
+                    changes_requested and policy.delivery is not None
+                    and policy.delivery.default_branch_push is None and policy.external_decision is None
+                    and not any(isinstance(item, CheckReceipt) for item in selected)
+                ):
+                    continue
                 destination.append(f"check_missing:{name}")
                 state = "missing"
             else:

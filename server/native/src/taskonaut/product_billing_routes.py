@@ -9,15 +9,13 @@ The caller owns engines, identity authority, explicit mappings and migrations.
 This service starts no broker, recovery worker, provider sync, or legacy agent.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import logging
 import re
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -454,7 +452,7 @@ class ProductBillingService:
         )
 
     @asynccontextmanager
-    async def _report_read(self) -> AsyncIterator[_ReportTiming]:
+    async def _report_read(self) -> AsyncGenerator[_ReportTiming]:
         timing = _ReportTiming()
         try:
             yield timing
@@ -467,7 +465,7 @@ class ProductBillingService:
             log.info("Accounting report completed: %s", timing.finish())
 
     @asynccontextmanager
-    async def _reader(self, engine: AsyncEngine, schema: str | None) -> AsyncIterator[BillingReader]:
+    async def _reader(self, engine: AsyncEngine, schema: str | None) -> AsyncGenerator[BillingReader]:
         async with engine.connect() as connection:
             if engine.dialect.name == "postgresql":
                 await connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))

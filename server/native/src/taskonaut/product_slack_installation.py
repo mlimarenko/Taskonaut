@@ -1,7 +1,5 @@
 """Read one installed bot and resolve the signed Slack installation selector."""
 
-from __future__ import annotations
-
 import json
 from typing import Any, TypeGuard, cast
 

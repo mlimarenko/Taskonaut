@@ -10,13 +10,14 @@ from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 
-from .acceptance_contracts import CommitSHA, DeliveryAcceptancePolicy, ResearchReport
+from .acceptance_contracts import COMMIT_SHA, DeliveryAcceptancePolicy, ResearchReport
 from .acceptance_service import AcceptanceService, ReviewOpinion, ReviewReason
 from .contracts import RunScope
 from .goal_contracts import OPERATOR_VERIFICATION_PHASES
 from .input_identity import input_identity
 
 TextReport = Annotated[str, Field(min_length=1, max_length=200000)]
+_TEXT_REPORT = TypeAdapter(TextReport)
 
 
 def candidate_for_model(scope: RunScope, tool: ToolDefinition) -> ToolDefinition:
@@ -32,10 +33,10 @@ def candidate_for_model(scope: RunScope, tool: ToolDefinition) -> ToolDefinition
         description = "Submit a structured research report. Each evidence_index refers to retained text in evidence."
     else:
         schema.pop("$defs", None)
-        fields["report"] = TypeAdapter(TextReport).json_schema()
+        fields["report"] = _TEXT_REPORT.json_schema()
         description = "Submit a plain text report and a list of evidence strings."
         if terms.acceptance_phase != "operation":
-            fields["sha"] = TypeAdapter(CommitSHA).json_schema()
+            fields["sha"] = COMMIT_SHA.json_schema()
         if isinstance(terms.acceptance_policy, DeliveryAcceptancePolicy):
             fields["merge_request_iid"] = {"type": "integer", "minimum": 1}
     schema.update(properties=fields, required=list(fields))

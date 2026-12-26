@@ -8,8 +8,6 @@ and counted tool or computer operations are shown as recorded evidence, never as
 a price the product did not receive.
 """
 
-from __future__ import annotations
-
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime

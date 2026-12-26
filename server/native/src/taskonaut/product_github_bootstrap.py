@@ -1,7 +1,5 @@
 """Scoped Git fetch on the trusted worker; only a credential-free bundle reaches Modal."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import copy

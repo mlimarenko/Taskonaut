@@ -408,17 +408,18 @@ value before the initial `sh taskonaut.sh up`, or add one line to the
 installation's private `.env` and run `sh taskonaut.sh up` to apply the change:
 
 ```
-TASKONAUT_BRANDING={"name":"Acme Operations","mark_png":"<raw base64 of the PNG>","accent":"plum"}
+TASKONAUT_BRANDING={"name":"Acme Operations","mark_png":"<raw base64 of the PNG>","accent":"teal"}
 ```
 
 The value is one JSON object on one line. `name` is 1–48 characters after
 trimming; control and bidirectional formatting characters are rejected.
 `mark_png` contains raw base64 for a square, single-frame PNG, 16–512 pixels on
 each side and at most 64 KiB decoded. The server strips metadata and uses the
-same re-encoded icon for browser tabs and in-app marks. `accent` is `blue`
-(default), `teal` or `plum`. These values are public in the served page. An
-invalid configuration is refused before serving the application; URLs and
-filesystem paths are not accepted.
+same re-encoded icon for browser tabs and in-app marks. `accent` is one of the
+curated presets (`teal`, `amber`, `blue` (default), `violet`, `emerald`, `rose`,
+`cyan`) or a six-digit `#rrggbb` color. Legacy stored `plum` normalizes to `#794079`.
+These values are public in the served page. An invalid configuration is refused
+before serving the application; URLs and filesystem paths are not accepted.
 
 ### One shell slot on Compose
 
@@ -463,6 +464,18 @@ configuration and filesystem images across restarts. To detach storage after
 `docker compose down`, run `bash runner-storage.sh release "$TASKONAUT_RUNNER_STORAGE_ROOT" "$COMPOSE_PROJECT_NAME"`
 with the saved project name. This leaves both data and volume definitions intact.
 
+### Unified warm pool on Compose
+
+`compose.runner.yaml` defines an `x-runner-unified` template running `--mode unified`
+with no `init: true` so the supervisor owns PID 1 in its private PID namespace
+(`mem_limit: 2g`, `pids_limit: 512`). One unified slot serves shell commands
+immediately while starting desktop and local preview (`127.0.0.1:10000-19999`)
+lazily in the same container and network namespace. To run multiple slots, add
+`runner-2`, `runner-3`, … extending `*runner-unified` with dedicated per-slot
+`projects`, `downloads`, `home` and `journal` external volumes, list every slot
+in `TASKONAUT_RUNNER_CAPACITY` with `"unified": true`, and optionally share
+the `runner-cache` volume at `/var/cache/taskonaut` for warm package caches.
+
 ### Choose the topology
 
 Before the first `sh taskonaut.sh up`, leave `TASKONAUT_INSTALL_TOPOLOGY` unset or export
@@ -497,7 +510,7 @@ For the built-in [data source catalog](../../../docs/en/CONNECTORS.md#data-sourc
 before `configure`. Both standalone and split default to `false`.
 An external HTTPS Toolbox needs no local binary.
 
-`toolbox-init` downloads Google MCP Toolbox 1.20.0 from Google Cloud Storage
+`toolbox-init` downloads Google MCP Toolbox 1.21.0 from Google Cloud Storage
 and verifies its SHA-256. Runtime services mount the binary read-only and
 start it over stdio for each request. No extra port or Docker socket is needed.
 To remove the binary, set the flag to `false` and run `sh taskonaut.sh up` again.
@@ -1028,6 +1041,47 @@ public gateway-model snapshot. The protected installation file then shows that
 phase, revision and snapshot. The ordinary paused `resume`, health and ingress
 checks follow; this switch adds no migrator and no second catalog request.
 
+### Keeping conversation reads open
+
+Only use `--keep-api` with a split deployment whose proxy supports the
+`ingress/history` marker and serves the immutable assets of both releases.
+The Compose helper and its proxy use closed maintenance. Changes to the
+schema, authentication keys, runtime protocols, origin or operating grant
+require closed maintenance too.
+
+Run the following commands in the verified target image with the installed
+state and ingress volumes. Keep the four original roles running for both:
+
+```sh
+python -m taskonaut.deployment begin-upgrade --revision TARGET_SHA --source-revision SOURCE_SHA --keep-api
+python -m taskonaut.deployment apply-upgrade --verify-only
+```
+
+Use full commit IDs. For a fresh compatible upgrade, add `--wait-idle SECONDS`
+(1–3600) to wait for active work before taking the installation lock. This
+does not stop new admissions. Allow time for both this wait and the separate
+drain timeout in the Job deadline. A changed generation or worker, or an
+expired wait, stops the command before it requests a pause. Without this option
+the command still requires immediate readiness.
+
+The first command checks the source roles, candidate
+policies, schemas, dependencies and default graph before closing task admission.
+The second requires the same owners and an idle planned pause. It records
+the target revision under shared ownership without migrating either schema.
+Wait for the target API to pass its readiness probe before retiring the old
+API. Replace the other roles without overlapping execution owners. Once only
+the four target roles remain, run `finalize-upgrade-paused`, `check` and
+`resume --upgrade-generation G` with the generation returned by finalization.
+
+After an interruption inspect `status`, the protected upgrade phase and both
+markers. In `requesting_drain` retry the identical begin command only with the
+original roles and intent. In `drained` retry only the verify-only apply after
+checking the source and pause. In `awaiting_resume` complete the target rollout;
+in `resuming` use the recorded generation to reconcile a lost acknowledgement.
+Never recreate a missing marker by hand or change admission mode mid-upgrade.
+
+### Interrupted upgrades
+
 If the controller fails, its last native operation may already have committed.
 In particular, a lost resume acknowledgement can leave execution running while
 browser/webhook ingress remains closed. Inspect the recorded upgrade phase and
@@ -1103,9 +1157,9 @@ Retained guests are historical and terminal. Do not execute, repair, restore or 
 
 From the Taskonaut repository root (use a clean checkout for release artifacts),
 set `TASKONAUT_SOURCE_URL` to the URL of this product repository,
-`TASKONAUT_PYTHON_BASE_IMAGE` to a digest-pinned Python 3.13 image,
-`TASKONAUT_UV_IMAGE` to a digest-pinned uv image and `TASKONAUT_RUST_IMAGE`
-to a digest-pinned Rust image. The [image toolchain](../../../images/toolchain.yml)
+`TASKONAUT_PYTHON_BASE_IMAGE` to a version-tagged Python 3.15.3 image,
+`TASKONAUT_UV_IMAGE` to a version-tagged uv image and `TASKONAUT_RUST_IMAGE`
+to a version-tagged Rust image. The [image toolchain](../../../images/toolchain.yml)
 lists the image pins used for release builds. The frontend dependencies come
 from the public npm registry; the Docker build needs no private registry secret.
 
@@ -1128,11 +1182,12 @@ TASKONAUT_IMAGE=taskonaut-local sh taskonaut.sh up
 
 Release
 images contain the actual Git revision; do not override it to bypass admission.
-The Docker Node stage runs `npm ci` and `npm run build`. The runtime image
+The Docker Node 26.15.1 stage installs npm 12.2.3, then runs `npm ci` and
+`npm run build`. The runtime image
 contains generated assets and the shared, locked Python environment, without
 Node or `node_modules`.
 
-`TASKONAUT_PYTHON_BASE_IMAGE` selects the Python 3.13 build image.
+`TASKONAUT_PYTHON_BASE_IMAGE` selects the Python 3.15.3 build image.
 `TASKONAUT_UV_IMAGE` and `TASKONAUT_RUST_IMAGE` supply the build tools.
 `TASKONAUT_SOURCE_URL` sets the OCI source label to the product repository.
 `TASKONAUT_BUILD_SHA` identifies the source used for the image. `UPSTREAM.toml`

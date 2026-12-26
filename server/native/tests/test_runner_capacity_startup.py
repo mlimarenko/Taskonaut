@@ -404,7 +404,7 @@ class GraphFirstToolCapacityTests(unittest.IsolatedAsyncioTestCase):
         import test_computer_preparation
         import test_gitlab_account_authority
         from pydantic_ai.toolsets import FunctionToolset
-        from pydantic_ai_harness.filesystem._toolset import FileSystemToolset
+        from pydantic_ai_harness.file_system import FileSystemToolset
 
         from taskonaut.agent import Authority
         from taskonaut.agent_graph_contracts import (

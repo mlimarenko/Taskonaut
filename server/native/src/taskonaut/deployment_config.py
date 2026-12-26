@@ -1,7 +1,5 @@
 """Persistent configuration for an isolated Docker installation."""
 
-from __future__ import annotations
-
 import hashlib
 import ipaddress
 import json
@@ -34,11 +32,8 @@ _PROVISIONING = ContextVar("taskonaut_preactivation_provisioning", default=False
 
 @contextmanager
 def preactivation_provisioning():
-    token = _PROVISIONING.set(True)
-    try:
+    with _PROVISIONING.set(True):
         yield
-    finally:
-        _PROVISIONING.reset(token)
 
 
 def state_path(environment: Mapping[str, str]) -> Path:

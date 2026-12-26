@@ -1,19 +1,18 @@
 """Signed Slack answers use the SDK's existing deferred-result/resume protocol."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from typing import Any
 
 from fastapi import HTTPException
-from pydantic import TypeAdapter
-from pydantic_ai import ConversationTypeAdapter, DeferredToolResults
-from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, ask_user_result
+from pydantic_ai import ConversationTypeAdapter
+from pydantic_ai_harness.ask_user import AskUserRequest, ask_user_result
 from sqlalchemy import select
 
+from .contracts import DEFERRED_RESULTS, TOOL_PAYLOAD
 from .models import Event, Session, Turn, User
 from .product_requester import answer_actor
+from .questions import ASK_USER_RESPONSE
 from .slack_questions import SlackQuestions
 
 
@@ -50,7 +49,7 @@ def question_results(pending, value: str | dict[str, Any]) -> dict[str, Any]:
                 raise HTTPException(422, "Choose current option labels or a nonempty written answer.")
             response.append({"header": question.header, **choice})
         try:
-            result[request.id] = ask_user_result(request, TypeAdapter(AskUserResponse).validate_python({"answers": response}))
+            result[request.id] = ask_user_result(request, ASK_USER_RESPONSE.validate_python({"answers": response}))
         except ValueError:
             raise HTTPException(422, "The reply does not match the current question choices.") from None
     return result
@@ -67,7 +66,7 @@ def deferred(runtime, turn: Turn):
 
 async def stored_replies(runtime, db, turn: Turn) -> tuple[dict, dict]:
     pending = deferred(runtime, turn)
-    fingerprint = hashlib.sha256(TypeAdapter(Any).dump_json(pending)).hexdigest()
+    fingerprint = hashlib.sha256(TOOL_PAYLOAD.dump_json(pending)).hexdigest()
     row = await db.scalar(select(Event).where(Event.identity == "product-slack-replies:" + turn.id))
     if row is None:
         return {}, {}
@@ -79,7 +78,7 @@ async def stored_replies(runtime, db, turn: Turn) -> tuple[dict, dict]:
 
 async def record_replies(runtime, actor: User, turn: Turn, *, calls=None, approvals=None) -> None:
     pending = deferred(runtime, turn)
-    fingerprint = hashlib.sha256(TypeAdapter(Any).dump_json(pending)).hexdigest()
+    fingerprint = hashlib.sha256(TOOL_PAYLOAD.dump_json(pending)).hexdigest()
     async with runtime.database.sessions.begin() as db:
         session = await db.scalar(select(Session).where(Session.id == turn.session_id).with_for_update())
         current = await db.get(Turn, turn.id)
@@ -116,7 +115,7 @@ async def resume_replies(runtime, actor: User, turn: Turn) -> bool:
         return False
     await runtime.database.resume(
         actor, turn.session_id, turn.id, "slack-deferred:" + turn.id,
-        TypeAdapter(DeferredToolResults).dump_python(results, mode="json"),
+        DEFERRED_RESULTS.dump_python(results, mode="json"),
     )
     return True
 

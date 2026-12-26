@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from app.context_budget import SourceContextBudget
 from app.context_contracts import ContextRequirements
-from app.gitlab import GitLab
+from app.integrations.gitlab import TOOLS, GitLab
+from pydantic import ValidationError
 
 INSTANCE = "11111111-1111-1111-1111-111111111111"
 
@@ -54,11 +55,13 @@ class GitLabContextCollectionTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, headers={'x-next-page': ''}, json=[{'id': 'c' * 40, 'path': 'readme.txt'}])
             if path.endswith('/repository/commits'):
                 self.assertEqual(request.url.params['ref_name'], 'a' * 40)
+                if request.url.params.get('path') and request.url.params['page'] == '1':
+                    return httpx.Response(200, headers={'x-next-page': '2'}, json=[{'id': 'e' * 40}])
                 return httpx.Response(200, headers={'x-next-page': ''}, json=[{'id': 'd' * 40}])
             raise AssertionError('Unexpected synthetic GitLab request')
 
         self.transport = httpx.MockTransport(respond)
-        patcher = patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: self.original_client(transport=self.transport, **kw))
+        patcher = patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: self.original_client(transport=self.transport, **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -110,6 +113,21 @@ class GitLabContextCollectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.observations[0].coverage.state, 'complete')
                 self.assertEqual(result.observations[0].revisions[0].value, 'a' * 40)
 
+    async def test_commit_history_path_is_pinned_and_forwarded(self):
+        original = self.requirements(['alpha']).model_dump(mode='json')
+        original['facets'][0]['operation'] = 'gitlab_repository_commits'
+        original['facets'][0]['arguments'] = {'project_id': '12', 'ref': 'main', 'path': 'server/app', 'per_page': 1}
+        result = await self.adapter.collect_context(ContextRequirements.model_validate(original),
+                                                    instance_id=INSTANCE, authorize_read=self.authorize)
+        self.assertEqual(result.observations[0].coverage.state, 'complete')
+        self.assertEqual(result.observations[0].revisions[0].value, 'a' * 40)
+        commits = [params for path, params in self.calls if path.endswith('/repository/commits')]
+        self.assertEqual(commits, [
+            {'ref_name': 'a' * 40, 'path': 'server/app', 'page': page, 'per_page': '1'} for page in ('1', '2')
+        ])
+        self.assertEqual(result.observations[0].body, [{'id': 'e' * 40}, {'id': 'd' * 40}])
+        self.assertEqual(self.branches['12'], 2)
+
     async def test_ambiguous_name_and_truncated_pagination_are_not_complete(self):
         self.ambiguous = True
         value = self.requirements(['alpha']).model_dump(mode='json')
@@ -150,7 +168,7 @@ class GitLabContextCollectionTests(unittest.IsolatedAsyncioTestCase):
             if self.calls:
                 clock[0] = 100.0
 
-        with patch('app.gitlab.SourceContextBudget', side_effect=lambda limits: SourceContextBudget(limits, clock=lambda: clock[0])):
+        with patch('app.integrations.gitlab.SourceContextBudget', side_effect=lambda limits: SourceContextBudget(limits, clock=lambda: clock[0])):
             result = await self.adapter.collect_context(self.requirements(['alpha']), instance_id=INSTANCE, authorize_read=authorize_then_expire)
         self.assertEqual(result.observations[0].gaps[0].reason, 'limit_time')
         self.assertEqual(len(self.calls), 1)
@@ -182,3 +200,61 @@ class GitLabContextCollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.observations[0].usage.wire_bytes, expected)
         self.assertEqual(result.observations[1].usage.wire_bytes, 0)
         self.assertEqual([item.gaps[0].reason for item in result.observations], ['limit_bytes', 'limit_bytes'])
+
+
+class RepositoryCommitsPathContractTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        credentials = {"base_url": "https://git.example.test", "token": "fixture-token", "account_scope": "full"}
+        self.adapter = GitLab(SimpleNamespace(credentials=AsyncMock(return_value=credentials)))
+        self.calls = []
+        self.next_page = ''
+        original_client = httpx.AsyncClient
+
+        def respond(request):
+            self.calls.append((request.url.path, dict(request.url.params)))
+            return httpx.Response(200, headers={'x-next-page': self.next_page}, json=[{'id': 'd' * 40}])
+
+        transport = httpx.MockTransport(respond)
+        patcher = patch('app.integrations.gitlab.httpx.AsyncClient',
+                        side_effect=lambda **kw: original_client(transport=transport, **kw))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def commits(self, arguments):
+        return await self.adapter.call('gitlab_repository_commits', arguments, instance_id=INSTANCE)
+
+    async def test_path_is_forwarded_and_kept_in_the_continuation(self):
+        self.next_page = '2'
+        for path in ('server/app', 'server/app/gitlab.py'):
+            with self.subTest(path=path):
+                self.calls.clear()
+                result = await self.commits({'project_id': '12', 'ref': 'main', 'path': path})
+                self.assertEqual(self.calls, [('/api/v4/projects/12/repository/commits', {
+                    'ref_name': 'main', 'path': path, 'page': '1', 'per_page': '50'})])
+                self.assertEqual(result['items'], [{'id': 'd' * 40}])
+                self.assertEqual(result['next_arguments'], {
+                    'project_id': '12', 'ref': 'main', 'path': path, 'page': 2, 'per_page': 50})
+
+    async def test_missing_or_empty_path_leaves_request_and_continuation_unchanged(self):
+        self.next_page = '2'
+        for arguments in ({'project_id': '12', 'ref': 'main'},
+                          {'project_id': '12', 'ref': 'main', 'path': ''}):
+            with self.subTest(arguments=arguments):
+                self.calls.clear()
+                result = await self.commits(arguments)
+                self.assertEqual(self.calls, [('/api/v4/projects/12/repository/commits', {
+                    'ref_name': 'main', 'page': '1', 'per_page': '50'})])
+                self.assertEqual(result['next_arguments'], {
+                    'project_id': '12', 'ref': 'main', 'page': 2, 'per_page': 50})
+
+    async def test_invalid_path_is_rejected_before_provider_dispatch(self):
+        for path in ('../secret', 'server//app.py', 'server/./app.py', 'server/..',
+                     'server\\app.py', '/server', 'server/'):
+            with self.subTest(path=path), self.assertRaises(ValidationError):
+                await self.commits({'project_id': '12', 'ref': 'main', 'path': path})
+        self.assertEqual(self.calls, [])
+
+    def test_capability_description_documents_the_path_filter(self):
+        description = TOOLS['gitlab_repository_commits'].description
+        self.assertIn('path', description)
+        self.assertIn('directory', description)

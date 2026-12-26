@@ -1,7 +1,5 @@
 """Native local-account credential changes shared by Settings and maintenance."""
 
-from __future__ import annotations
-
 import asyncio
 from typing import TYPE_CHECKING, Any
 

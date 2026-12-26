@@ -1,13 +1,11 @@
 """Exhaustive workspace selection; persisted references never change providers."""
-from __future__ import annotations
-
 import asyncio
 import base64
 import hashlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -55,13 +53,10 @@ _DISPATCH: ContextVar[DispatchClaim | None] = ContextVar("taskonaut_command_disp
 @asynccontextmanager
 async def dispatch_claim(
     command_id: str, before_dispatch: Callable[[dict[str, Any], str], Awaitable[None]],
-) -> AsyncIterator[None]:
+) -> AsyncGenerator[None]:
     """Bind the call's identity to its first command; later reads and signals stay plain."""
-    token = _DISPATCH.set(DispatchClaim(command_id, before_dispatch))
-    try:
+    with _DISPATCH.set(DispatchClaim(command_id, before_dispatch)):
         yield
-    finally:
-        _DISPATCH.reset(token)
 
 
 class ProductComputer:
@@ -284,8 +279,13 @@ class WorkspaceProviders(AbstractCapability[RunScope]):
         self.providers = {"runner": RunnerSandbox(settings, database)}
         self.settings = settings
 
-    def get_workspace(self, ctx: RunContext[RunScope], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+    def get_workspace(
+        self, ctx: RunContext[RunScope], *, ref: WorkspaceRef | None, invocation_id: str | None = None,
+    ) -> WorkspaceBackend | None:
         provider = ref.provider if ref else "runner"
         if provider not in self.providers:
             raise WorkspaceUnavailableError("Unsupported workspace provider")
-        return self.providers[provider].get_workspace(ctx, ref=ref)
+        target = self.providers[provider]
+        if invocation_id is not None:
+            return target.get_workspace(ctx, ref=ref, invocation_id=invocation_id)
+        return target.get_workspace(ctx, ref=ref)

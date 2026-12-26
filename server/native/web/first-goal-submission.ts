@@ -12,7 +12,7 @@ type RequiredDeliverableKind = EngineeringGoalTermsInput["required_deliverables"
   ? T extends { kind: infer K } ? K : never : never
 
 export function isFirstGoalMessage(message?: NewMessage): boolean {
-  return Boolean(message?.engineering_contract && message.goal_generation == null)
+  return Boolean((message?.engineering_contract || message?.delivery_intent) && message.goal_generation == null)
 }
 
 export function isAmbiguousSubmissionFailure(reason: unknown): boolean {

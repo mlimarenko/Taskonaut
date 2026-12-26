@@ -3,8 +3,6 @@
 These are the source of the generated frontend types (native/web/generated/api).
 """
 
-from __future__ import annotations
-
 from typing import Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, RootModel

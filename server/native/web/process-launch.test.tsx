@@ -295,3 +295,26 @@ test("launch blocker notice names missing parameter and exposes clickable settin
   )
   assert.match(bodyMarkup, /data-launch-field="param:branch"/)
 })
+
+test("multiline parameters render textarea and large optional sets collapse into details", () => {
+  setLocale("ru")
+  const params: GraphParameterOutput[] = [
+    { key: "issue_key", label: "Задача", type: "string", required: true, default: null, choices: [] },
+    { key: "files", label: "Файлы", type: "string", required: false, multiline: true, default: "", choices: [] },
+    { key: "opt_a", label: "Опция A", type: "string", required: false, default: "a", choices: [] },
+    { key: "opt_b", label: "Опция B", type: "string", required: false, default: "b", choices: [] },
+    { key: "opt_c", label: "Опция C", type: "string", required: false, default: "c", choices: [] },
+    { key: "opt_d", label: "Опция D", type: "string", required: false, default: "d", choices: [] },
+    { key: "opt_e", label: "Опция E", type: "string", required: false, default: "e", choices: [] },
+  ]
+  const markup = renderToStaticMarkup(
+    <ProcessLaunchSettingsBody
+      graph={makeGraphState({ pinned: false, publications: [makePublication("p", "P", 1, params)] })}
+      parameters={makeParameters(params, { files: "a.py\nb.py" })}
+      connections={makeConnections()}
+    />,
+  )
+  assert.match(markup, /<textarea[^>]*data-launch-field="param:files"[^>]*>a\.py\nb\.py<\/textarea>/)
+  assert.match(markup, /class="process-launch-advanced"/)
+  assert.match(markup, /Дополнительные параметры \(5\)/)
+})

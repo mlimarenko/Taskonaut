@@ -1,97 +1,36 @@
 /**
  * Browser RUM for Taskonaut.
  *
- * Collection is denied until the product stores an explicit `granted`
- * decision in localStorage. Do Not Track always wins. Events are batched and
- * sent with navigator.sendBeacon to the same-origin `/api/telemetry/rum`
- * endpoint; a keepalive fetch is the fallback. Only route classes, status
- * codes, durations and error classifications leave the page. Query
- * strings, cookies, request/response bodies and conversation text are never
- * collected.
- *
+ * Collection is controlled by the server flag `telemetry_enabled` returned by
+ * `GET /api/auth/config` (`TASKONAUT_TELEMETRY_ENABLED`, default `true`).
+ * Do Not Track always wins. When the config request fails or omits the flag,
+ * collection stays off. Events are batched and sent with navigator.sendBeacon
+ * to `/api/telemetry/rum`; a keepalive fetch is the fallback.
  */
 
-const CONSENT_KEY = "taskonaut.rum.consent"
+const CONFIG_ENDPOINT = "/api/auth/config"
 const ENDPOINT = "/api/telemetry/rum"
 const FLUSH_INTERVAL_MS = 10_000
 const MAX_BATCH = 40
 const MAX_BODY_BYTES = 12 * 1024
 
-type RumConsent = "granted" | "denied"
-type RumPreference = RumConsent | "blocked" | "read-error" | "enable-error" | "disable-error"
 type VitalMetric = "LCP" | "CLS" | "INP" | "TTFB" | "FCP"
 type VitalRating = "good" | "needs-improvement" | "poor"
 
 type RumEvent =
   | { type: "vital"; metric: VitalMetric; value: number; rating: VitalRating; route: string }
   | { type: "error"; source: "js" | "api"; error_type: "error" | "rejection" | "http" | "network"; route: string; status: number; duration_ms?: number }
-  | { type: "consent"; state: "granted" }
 
-let started = false
-let activeGrant: { since: number } | null = null
 let initialized = false
+let enabled = false
 let queue: RumEvent[] = []
 const sentVitals = new Map<VitalMetric, number>()
 let inp = 0
-let preference: RumPreference = "denied"
-let unconfirmed: RumConsent | null = null
-const listeners = new Set<() => void>()
-let consentSetInPage = false
-
-function deactivate(): void {
-  activeGrant = null
-  queue = []
-  inp = 0
-  sentVitals.clear()
-}
 
 function doNotTrackEnabled(): boolean {
   const navigatorFlag = (navigator as Navigator & { doNotTrack?: string | null }).doNotTrack
   const globalFlag = (globalThis as { doNotTrack?: string }).doNotTrack
   return navigatorFlag === "1" || globalFlag === "1"
-}
-
-export function rumPreference(): RumPreference { return preference }
-
-export function subscribeRum(listener: () => void) {
-  listeners.add(listener)
-  refreshRum()
-  return () => { listeners.delete(listener) }
-}
-
-function readPreference(): RumPreference {
-  if (doNotTrackEnabled()) return "blocked"
-  if (unconfirmed) return unconfirmed === "denied" ? "disable-error" : "enable-error"
-  try {
-    return localStorage.getItem(CONSENT_KEY) === "granted" ? "granted" : "denied"
-  } catch {
-    return "read-error"
-  }
-}
-
-function applyPreference(next: RumPreference, pregranted = false): void {
-  const changed = next !== preference
-  preference = next
-  if (next === "granted") start(pregranted)
-  else deactivate()
-  if (changed) listeners.forEach(listener => listener())
-}
-
-export function refreshRum(): void {
-  applyPreference(readPreference())
-}
-
-export function setRumConsent(state: RumConsent): void {
-  if (state === "granted" && doNotTrackEnabled()) return refreshRum()
-  consentSetInPage = true
-  if (state === "denied") deactivate()
-  // Keep the local stop even if storage still contains the previous grant.
-  unconfirmed = state
-  try {
-    localStorage.setItem(CONSENT_KEY, state)
-    if (localStorage.getItem(CONSENT_KEY) === state) unconfirmed = null
-  } catch { /* The preference stays unconfirmed until an explicit retry. */ }
-  refreshRum()
 }
 
 export function routeTemplate(pathname: string): string {
@@ -111,7 +50,7 @@ function ratingFor(metric: VitalMetric, value: number): VitalRating {
 }
 
 function recordVital(metric: VitalMetric, value: number): void {
-  if (!activeGrant || !consented()) return
+  if (!enabled || doNotTrackEnabled()) return
   if (!Number.isFinite(value) || value < 0) return
   const previous = sentVitals.get(metric)
   if (previous !== undefined && Math.abs(previous - value) < 0.01) return
@@ -120,20 +59,19 @@ function recordVital(metric: VitalMetric, value: number): void {
 }
 
 function enqueue(event: RumEvent): void {
-  if (!activeGrant || !consented()) return
+  if (!enabled || doNotTrackEnabled()) return
   queue.push(event)
   if (queue.length >= MAX_BATCH) flush()
 }
 
 function send(body: string): void {
-  if (!consented()) return
+  if (!enabled || doNotTrackEnabled()) return
   try {
     const blob = new Blob([body], { type: "application/json" })
     if (navigator.sendBeacon(ENDPOINT, blob)) return
   } catch {
     // Fall through to the keepalive request.
   }
-  if (!consented()) return
   try {
     void fetch(ENDPOINT, {
       method: "POST",
@@ -148,7 +86,7 @@ function send(body: string): void {
 }
 
 function flush(): void {
-  if (!activeGrant || !consented() || queue.length === 0) return
+  if (!enabled || doNotTrackEnabled() || queue.length === 0) return
   const batch = queue.splice(0, MAX_BATCH)
   let body = JSON.stringify({ events: batch })
   while (body.length > MAX_BODY_BYTES && batch.length > 1) {
@@ -169,9 +107,8 @@ function observeVitals(): void {
   const observe = (type: string, handler: (entries: PerformanceEntryList) => void) => {
     try {
       new PerformanceObserver((list) => {
-        const grant = activeGrant
-        if (!grant || !consented()) return
-        const entries = list.getEntries().filter((entry) => entry.startTime >= 0 && entry.startTime > grant.since)
+        if (!enabled || doNotTrackEnabled()) return
+        const entries = list.getEntries().filter((entry) => entry.startTime >= 0)
         if (entries.length) handler(entries)
       }).observe({ type, buffered: true })
     } catch {
@@ -200,7 +137,7 @@ function observeVitals(): void {
   })
   try {
     const navigation = performance.getEntriesByType("navigation")[0] as NavigationTiming | undefined
-    if (navigation && activeGrant && navigation.startTime > activeGrant.since) recordVital("TTFB", Math.max(0, navigation.responseStart - navigation.startTime))
+    if (navigation) recordVital("TTFB", Math.max(0, navigation.responseStart - navigation.startTime))
   } catch {
     // Navigation timing unavailable.
   }
@@ -260,15 +197,13 @@ function wrapFetch(): void {
   fetching = true
   const original = globalThis.fetch.bind(globalThis)
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const grant = activeGrant
-    if (!grant) return original(input, init)
+    if (!enabled || doNotTrackEnabled()) return original(input, init)
     const start = performance.now()
     try {
       const response = await original(input, init)
-      if (grant === activeGrant) observeApi(input, response, performance.now() - start)
+      observeApi(input, response, performance.now() - start)
       return response
     } catch (error) {
-      if (grant !== activeGrant) throw error
       const request = apiRequest(input)
       if (request !== null && !(error instanceof DOMException && error.name === "AbortError")) {
         enqueue({
@@ -285,13 +220,9 @@ function wrapFetch(): void {
   }
 }
 
-function start(pregrantedAtInitialization = false): void {
-  if (activeGrant) return
-  // Only an unchanged decision at initialization covers the page from time zero.
-  activeGrant = { since: pregrantedAtInitialization && !started ? -1 : performance.now() }
-  if (started) return
-  started = true
-  queue = [{ type: "consent", state: "granted" }]
+function start(): void {
+  if (enabled || doNotTrackEnabled()) return
+  enabled = true
   observeVitals()
   installErrorHandlers()
   wrapFetch()
@@ -301,29 +232,28 @@ function start(pregrantedAtInitialization = false): void {
   window.addEventListener("pagehide", flush)
 }
 
-export function initializeRum(): void {
-  if (initialized) return
-  initialized = true
-  window.addEventListener("storage", (event) => {
-    if (event.key === CONSENT_KEY || event.key === null) {
-      if (event.newValue !== "granted") deactivate()
-      // An earlier grant event may arrive after an unsuccessful local opt-out.
-      if (unconfirmed === "denied") {
-        try { if (localStorage.getItem(CONSENT_KEY) === "granted") return }
-        catch { return }
-      }
-      unconfirmed = null
-      refreshRum()
-    }
-  })
-  window.addEventListener("focus", refreshRum)
-  document.addEventListener("visibilitychange", refreshRum)
-  applyPreference(readPreference(), !consentSetInPage)
+async function readServerTelemetryEnabled(): Promise<boolean> {
+  if (typeof globalThis.fetch !== "function") return false
+  try {
+    const response = await globalThis.fetch(CONFIG_ENDPOINT, {
+      method: "GET",
+      credentials: "omit",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+    })
+    if (!response.ok) return false
+    const payload = await response.json() as { telemetry_enabled?: unknown }
+    return payload.telemetry_enabled === true
+  } catch {
+    return false
+  }
 }
 
-function consented(): boolean {
-  const current = readPreference()
-  if (current === "granted") return true
-  applyPreference(current)
-  return false
+export function initializeRum(): Promise<void> {
+  if (initialized) return Promise.resolve()
+  initialized = true
+  if (doNotTrackEnabled()) return Promise.resolve()
+  return readServerTelemetryEnabled().then((allowed) => {
+    if (allowed) start()
+  })
 }

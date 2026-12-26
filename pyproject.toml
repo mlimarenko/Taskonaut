@@ -7,6 +7,16 @@ taskonaut-pydantic = { workspace = true }
 [dependency-groups]
 server-dev = [
     "taskonaut-pydantic[postgres-migration]",
-    "ruff>=0.14,<1.0.0",
-    "pyright>=1.1",
+    "ruff>=0.17.8,<1.0.0",
+    "pyright>=1.1.414",
+    "coverage==7.18.0",
 ]
+
+[tool.coverage.run]
+branch = true
+relative_files = true
+source = ["."]
+omit = ["native/tests/*", "scripts/*"]
+
+[tool.coverage.report]
+show_missing = true

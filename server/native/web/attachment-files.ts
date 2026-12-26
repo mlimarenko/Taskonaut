@@ -29,6 +29,28 @@ export function droppedFiles(transfer: Pick<DataTransfer, "files" | "items">): F
   return files
 }
 
+export function pastedImages(clipboard: Pick<DataTransfer, "items" | "files">): File[] {
+  const files = Array.from(clipboard.items ?? [])
+    .filter(item => item.kind === "file" && item.type.startsWith("image/"))
+    .map(item => item.getAsFile()).filter((file): file is File => file !== null)
+  return files.length ? files : Array.from(clipboard.files ?? []).filter(file => file.type.startsWith("image/"))
+}
+
+type PasteEvent = {
+  clipboardData: Pick<DataTransfer, "items" | "files"> & Pick<DataTransfer, "getData">
+  preventDefault(): void
+}
+
+export function receiveImagePaste(event: PasteEvent, add: (files: File[]) => unknown): boolean {
+  const files = pastedImages(event.clipboardData)
+  if (!files.length) return false
+  // Keep mixed clipboard text for the Lexical composer; suppress only a paste
+  // that has no text to insert.
+  if (!event.clipboardData.getData("text/plain")) event.preventDefault()
+  add(files)
+  return true
+}
+
 type DropEvent = {
   dataTransfer: DataTransfer
   preventDefault(): void

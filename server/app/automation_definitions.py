@@ -292,6 +292,13 @@ class Definition(BaseModel):
         webhooks = [t.event for t in self.triggers if t.event and t.event.provider == 'webhook']
         if len(webhooks) > 1 and any(t.webhook_mapping is not None for t in webhooks):
             raise ValueError('A mapped webhook must be the only generic webhook on its receiver.')
+        if any(t.webhook_connector is not None for t in webhooks):
+            first = webhooks[0]
+            if any(
+                t.webhook_connector != first.webhook_connector or t.webhook_auth != first.webhook_auth
+                for t in webhooks[1:]
+            ):
+                raise ValueError('All triggers on one webhook receiver must share one connector and authentication.')
         return self
 
     @field_validator('repo_url')

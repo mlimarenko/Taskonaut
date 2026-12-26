@@ -3,7 +3,6 @@
 No shell commands or model loop. A lost worker invalidates its observations;
 the supervisor never resends a request after dispatch.
 """
-from __future__ import annotations
 
 import base64
 import hashlib

@@ -1,8 +1,18 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Message, Turn } from "./conversation-state"
-import { applyLiveEvent, activityItems, activityJournal, emptyLiveTranscript, liveResponseText, type ActivityEvent } from "./live-transcript"
+import { applyLiveEvent, activityItems, activityJournal, atTranscriptEnd, emptyLiveTranscript, liveResponseText, type ActivityEvent } from "./live-transcript"
 import { liveWorkText, positionWorkSegments, unanchoredWorkSegments, workSegments, type WorkSegment } from "./work-timeline"
+
+test("a short scroll away from the latest response pauses following until the bottom", () => {
+  const view = { scrollHeight: 1400, clientHeight: 600, scrollTop: 752 }
+  assert.equal(atTranscriptEnd(view), false)
+  view.scrollHeight += 120
+  assert.equal(atTranscriptEnd(view), false)
+  view.scrollTop = 919.5
+  assert.equal(atTranscriptEnd(view), true)
+  assert.equal(atTranscriptEnd({ ...view, scrollHeight: 300, scrollTop: 0 }), true)
+})
 
 test("root text grows without replaying deltas and the next graph visit starts clean", () => {
   const at = "2026-11-22T08:30:00Z"
@@ -34,7 +44,7 @@ test("only the current unfinished part of the turn shows a preview", () => {
   const turn: Turn = {
     id: "root", session_id: "session", actor_id: "user", model: "fixture", status: "running",
     mode: "asap", parent_turn: null, enqueue_id: null, connections: [], accepted_at: at,
-    usage: {}, error: null, created_at: at, finished_at: null,
+    usage: {}, error: null, created_at: at, finished_at: null, elapsed_seconds: null,
   }
   const segment: WorkSegment = { id: "root:1", turn, earlier: false, after: null, before: null, hasFinalAnswer: false }
   const state = applyLiveEvent(
@@ -114,6 +124,7 @@ test("only retained completion with a saved answer moves the work log below that
   const input = (id: string, status: string, parent_turn: string | null = null): Turn => ({
     id, parent_turn, session_id: "session", actor_id: "user", model: "fixture", status, mode: "asap",
     enqueue_id: null, connections: [], accepted_at: at, usage: {}, error: null, created_at: at, finished_at: null,
+    elapsed_seconds: null,
   })
   const message = (id: number, turn_id: string, role: "user" | "assistant", source: Message["source"] = null): Message => ({
     id, turn_id, role, source, author_id: "user", created_at: at, content: "Evidence",

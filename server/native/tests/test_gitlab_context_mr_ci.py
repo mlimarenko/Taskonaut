@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from app.context_contracts import ContextRequirements
-from app.gitlab import GitLab
+from app.integrations.gitlab import GitLab
 
 INSTANCE = "11111111-1111-1111-1111-111111111111"
 
@@ -63,7 +63,7 @@ class GitLabMRContextTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(f'Unexpected synthetic GitLab path: {path}')
 
         transport = httpx.MockTransport(respond)
-        patcher = patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw))
+        patcher = patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
 

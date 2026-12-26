@@ -5,8 +5,6 @@ streaming response headers precede generation and are never a final price.
 The decimal/usage rules mirror app.spend, without importing its legacy state.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
@@ -46,7 +44,12 @@ if TYPE_CHECKING:
     from .settings import Settings
 
 log = logging.getLogger(__name__)
+RESPONSES_COMPACT_ENDPOINT = "/responses/compact"
+
 MAX_CAPTURE_BYTES = 256 * 1024
+STREAM_BATCH_TARGET = 64 * 1024
+STREAM_FLUSH_SECONDS = 0.05
+MAX_INLINE_READS = 64
 WRITE_TIMEOUT_SECONDS = 1.0
 MAX_REJECTION_BYTES = 16 * 1024
 FALLBACK_REJECTIONS = {
@@ -54,6 +57,10 @@ FALLBACK_REJECTIONS = {
     429: {"rate_limit_error", "rate_limit_exceeded", "insufficient_quota"},
     503: {"overloaded_error", "model_unavailable", "no_available_deployments"},
 }
+RESPONSES_ENDPOINT = "/responses"
+RESPONSE_COMPLETED = "response.completed"
+RESPONSE_FAILED = "response.failed"
+RESPONSE_INCOMPLETE = "response.incomplete"
 
 
 def _confirmed_rejection(status: int, content: bytes | bytearray) -> bool:
@@ -351,11 +358,11 @@ class UsageCapture:
         # Hash only the gateway endpoint, never a key, user-info, or query string.
         base = request.url.path.rstrip("/")
         operation = "inference"
-        for suffix in ("/responses/compact", "/responses", "/chat/completions", "/decisions"):
+        for suffix in (RESPONSES_COMPACT_ENDPOINT, RESPONSES_ENDPOINT, "/chat/completions", "/decisions"):
             if base.endswith(suffix):
                 # Provider-side conversation compaction is real inference, not a
                 # free mechanical preparation step; record it by name.
-                operation = "context_preparation" if suffix == "/responses/compact" else "inference"
+                operation = "context_preparation" if suffix == RESPONSES_COMPACT_ENDPOINT else "inference"
                 base = base.removesuffix(suffix).removesuffix("/v1")
                 break
         endpoint = f"{request.url.scheme}://{request.url.host}:{request.url.port}{base}"
@@ -413,7 +420,7 @@ class UsageCapture:
             self.values["model"] = route.alias
         self.responses_stream = bool(
             self.request_streaming is True
-            and request.url.path.rstrip("/").endswith("/responses")
+            and request.url.path.rstrip("/").endswith(RESPONSES_ENDPOINT)
             and (route is None or getattr(route, "protocol", "responses") == "responses")
         )
         self.streaming = False
@@ -515,9 +522,9 @@ class UsageCapture:
         if self.included:
             if self.streaming:
                 kind = value.get("type")
-                if kind == "response.completed":
+                if kind == RESPONSE_COMPLETED:
                     self.included_completed = _completed_responses_payload(payload)
-                elif kind in {"response.failed", "response.incomplete", "error"}:
+                elif kind in {RESPONSE_FAILED, RESPONSE_INCOMPLETE, "error"}:
                     self.included_completed = False
             elif final:
                 self.included_completed = _completed_responses_payload(payload)
@@ -614,10 +621,10 @@ class UsageCapture:
             try:
                 value = self.projection.finish()
                 kind = value.get("type")
-                duplicate = self.responses_stream and self.responses_completed and kind == "response.completed"
+                duplicate = self.responses_stream and self.responses_completed and kind == RESPONSE_COMPLETED
                 if self.responses_stream:
                     payload = value.get("response")
-                    if kind == "response.completed":
+                    if kind == RESPONSE_COMPLETED:
                         completed = (
                             isinstance(payload, dict) and payload.get("status") == "completed"
                             and payload.get("error") is None
@@ -626,20 +633,20 @@ class UsageCapture:
                         )
                         self.responses_completed = completed
                         self.responses_invalid |= not completed or self.responses_done or duplicate
-                    elif kind in {"response.failed", "response.incomplete", "error"} or value.get("error") is not None:
+                    elif kind in {RESPONSE_FAILED, RESPONSE_INCOMPLETE, "error"} or value.get("error") is not None:
                         self.responses_invalid = True
-                final = kind in {"response.completed", "response.failed", "response.incomplete"}
+                final = kind in {RESPONSE_COMPLETED, RESPONSE_FAILED, RESPONSE_INCOMPLETE}
                 # Chat Completions' final usage-only chunk is also a receipt.
                 final = final or (
                     kind is None and value.get("choices") == [] and isinstance(value.get("usage"), dict)
                 )
                 if not duplicate:
                     self.consume(value, final=final)
-                if kind in {"response.completed", "response.failed", "response.incomplete"}:
+                if kind in {RESPONSE_COMPLETED, RESPONSE_FAILED, RESPONSE_INCOMPLETE}:
                     self.terminal = True
                     self.values["status"] = {
-                        "response.completed": "completed", "response.failed": "failed",
-                        "response.incomplete": "interrupted",
+                        RESPONSE_COMPLETED: "completed", RESPONSE_FAILED: "failed",
+                        RESPONSE_INCOMPLETE: "interrupted",
                     }[kind]
             except (ValueError, RecursionError, InvalidOperation, OverflowError) as error:
                 self._projection_error(error)
@@ -827,37 +834,31 @@ class UsageCapture:
         If both writes fail, emit a safe operational warning; there is no claim
         of durable accounting while the database itself is unavailable.
         """
+        started = time.monotonic()
         try:
-            if self.admission is not None:
-                async with asyncio.timeout(WRITE_TIMEOUT_SECONDS):
-                    await self.admission.service.observe(self)
-            else:
-                await self._write()
-        except IntegrityError:
-            # A different HTTP attempt reported a receipt already consumed by
-            # another row. Retain this attempt as missing; never double bill it.
-            self.values.update(
-                receipt_key=None, cost_usd=None, cost_status="missing", cost_source=None,
-                coverage_error="duplicate_provider_receipt",
-            )
             try:
-                if self.admission is not None:
-                    async with asyncio.timeout(WRITE_TIMEOUT_SECONDS):
-                        await self.admission.service.observe(self)
-                else:
-                    await self._write()
-            except Exception:  # noqa: BLE001 - analytics must not trigger a paid inference retry
-                self._write_failed()
-        except Exception:  # noqa: BLE001 - analytics must not trigger a paid inference retry
-            self._write_failed()
-
-    def _write_failed(self) -> None:
-        log.warning(
-            "Native inference usage write failed; accounting coverage is incomplete (request %s).",
-            self.values["request_key"],
-        )
+                await self._write()
+            except IntegrityError:
+                # Preserve the missing receipt rather than charging a duplicate.
+                self.values.update(
+                    receipt_key=None, cost_usd=None, cost_status="missing", cost_source=None,
+                    coverage_error="duplicate_provider_receipt",
+                )
+                started = time.monotonic()
+                await self._write()
+        except Exception as error:  # noqa: BLE001 - analytics must not trigger a paid inference retry
+            log.warning(
+                "Native inference usage write failed; accounting coverage is incomplete "
+                "(request %s, error %s, elapsed %.1f ms, timeout %.1f s).",
+                self.values["request_key"], type(error).__name__,
+                (time.monotonic() - started) * 1000, WRITE_TIMEOUT_SECONDS,
+            )
 
     async def _write(self) -> None:
+        if self.admission is not None:
+            async with asyncio.timeout(WRITE_TIMEOUT_SECONDS):
+                await self.admission.service.observe(self)
+            return
         database = self.activity.database
         values = {
             **self.values,
@@ -961,6 +962,9 @@ class ObservedStream(httpx.AsyncByteStream):
         self.output_digest = hashlib.sha256()
         self._upstream_wait_ns = 0
         self._chunk_processing_ns = 0
+        self._authorization_ns = 0
+        self._authorization_checks = 0
+        self._interruption: str | None = None
         self._feed_ns = 0
         self._downstream_pause_ns = 0
         self._yield_started_ns: int | None = None
@@ -986,10 +990,16 @@ class ObservedStream(httpx.AsyncByteStream):
             boundary=boundary, boundary_at=now(), chunks_received=self._chunks_received,
             upstream_wait_ns=self._upstream_wait_ns, chunk_processing_ns=self._chunk_processing_ns,
             downstream_pause_ns=self._downstream_pause_ns,
+            authorization_ns=self._authorization_ns, authorization_checks=self._authorization_checks,
+            interruption=self._interruption,
         )
 
     async def _read(self, iterator: AsyncIterator[bytes]) -> bytes:
-        chunk = await anext(iterator)
+        try:
+            chunk = await anext(iterator)
+        except (httpx.TransportError, OSError):
+            self._interruption = "upstream_transport"
+            raise
         self._chunks_received += 1
         if self.capture.graph_output is not None:
             _, _, hold = self.capture.graph_output
@@ -1035,14 +1045,24 @@ class ObservedStream(httpx.AsyncByteStream):
         # One outstanding read survives a timed flush; never cancel the provider to release a batch.
         batch = bytearray(first)
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + 0.05
-        while len(batch) < 16 * 1024 and (remaining := deadline - loop.time()) > 0:
-            self._reading = asyncio.create_task(self._read(iterator))
-            done, _ = await asyncio.wait((self._reading,), timeout=remaining)
-            if not done or self._reading.exception() is not None:
+        deadline = loop.time() + STREAM_FLUSH_SECONDS
+        inline_reads = 0
+        while len(batch) < STREAM_BATCH_TARGET and loop.time() < deadline:
+            # Buffered fragments can finish inline. Only a blocked read needs a timer.
+            self._reading = asyncio.create_task(self._read(iterator), eager_start=True)
+            if not self._reading.done():
+                await asyncio.wait((self._reading,), timeout=max(0, deadline - loop.time()))
+                inline_reads = 0
+            else:
+                inline_reads += 1
+            if not self._reading.done() or self._reading.exception() is not None:
                 break
             batch.extend(self._reading.result())
             self._reading = None
+            if inline_reads >= MAX_INLINE_READS:
+                # Tiny ready fragments must not starve cancellation or other streams.
+                await asyncio.sleep(0)
+                inline_reads = 0
         return bytes(batch)
 
     def __aiter__(self) -> AsyncIterator[bytes]:
@@ -1075,11 +1095,17 @@ class ObservedStream(httpx.AsyncByteStream):
                         if getattr(self.capture, "responses_stream", False):
                             require_completed_response(self.capture)
                         break
-                    try:
-                        if self.capture.graph_output is not None:
+                    if self.capture.graph_output is not None:
+                        self._authorization_checks += 1
+                        try:
                             await self.capture.activity.database.authorize_scope(self.capture.activity.scope)
-                    finally:
-                        self._chunk_processing_ns += time.monotonic_ns() - received_at
+                        except PermissionError:
+                            self._interruption = "authorization_denied"
+                            raise
+                        finally:
+                            elapsed = time.monotonic_ns() - received_at
+                            self._authorization_ns += elapsed
+                            self._chunk_processing_ns += elapsed
                 if completion:
                     if len(tail) + len(chunk) > MAX_CAPTURE_BYTES:
                         raise RuntimeError("The included response tail exceeds the capture limit.")
@@ -1094,6 +1120,12 @@ class ObservedStream(httpx.AsyncByteStream):
                     yield chunk
                 finally:
                     self._end_downstream_pause()
+        except asyncio.CancelledError:
+            self._interruption = "cancelled"
+            raise
+        except GeneratorExit:
+            self._interruption = "consumer_closed"
+            raise
         finally:
             try:
                 with trace.use_span(self.capture.span, record_exception=False, set_status_on_exception=False):
@@ -1147,7 +1179,7 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
         received_at = now()
         for header in (
             "x-inference-billing", "x-litellm-model-id", "x-litellm-response-cost",
-            "x-inference-dispatch",
+            "x-inference-dispatch", "x-litellm-session-id", "x-litellm-trace-id",
         ):
             request.headers.pop(header, None)
         context = INFERENCE_ACTIVITY.get()
@@ -1171,7 +1203,7 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
             if not isinstance(body, dict) or body.get("model") != route.model:
                 raise PermissionError("The model route changed.")
         generation = request.method == "POST" and request.url.path.rstrip("/").endswith(
-            ("/responses", "/responses/compact", "/chat/completions", "/decisions")
+            (RESPONSES_ENDPOINT, RESPONSES_COMPACT_ENDPOINT, "/chat/completions", "/decisions")
         )
         required = self.require_admission or (route is not None and route.protocol == "decisions") or (
             context is not None and context.database.settings.product_mode == "existing"
@@ -1247,7 +1279,7 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                             logical_identity=context.logical_identity,
                             fingerprint=hashlib.sha256(request.content).hexdigest(),
                             fallback=fallback, request_ordinal=context.requests,
-                            responses=request.url.path.rstrip("/").endswith("/responses"),
+                            responses=request.url.path.rstrip("/").endswith(RESPONSES_ENDPOINT),
                         )
                         standalone_replay_fence = capture.values["request_key"] != physical_key
                         await db.execute(usage_upsert(
@@ -1261,20 +1293,6 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                     raise
             else:
                 await capture.persist()
-        # No await between this observation and the underlying outbound attempt.
-        # The broker supplies its own ingress time; never accept a client clock.
-        dispatch_at = now()
-        if (
-            context.foreground
-            and not request.url.path.rstrip("/").endswith("/responses/compact")
-        ):
-            from .performance import evidence, record_dispatch
-            record_dispatch(context.database, evidence(
-                context.scope.session_id, context.scope.turn_id, "dispatch", dispatch_at,
-                broker_received_at=context.broker_received_at or received_at,
-                route="broker" if context.broker_received_at else "direct",
-                attempt_id=capture.values["id"],
-            ))
         dispatched = False
         fallback_model = None
         try:
@@ -1315,9 +1333,26 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                     raise
             elif (review := selected_review(context.scope)) is not None:
                 fallback_model = review.fallback
+            if capture.included and context.scope.graph is not None:
+                # Group one authorized visit without reusing the physical call ID.
+                scope = context.scope
+                affinity = json.dumps([
+                    scope.conversation_id, scope.authority_id, scope.root_run_id, capture.included_model_name,
+                ])
+                request.headers["x-litellm-session-id"] = hashlib.sha256(affinity.encode()).hexdigest()
             capture.start_attempt(route)
-            dispatched = True
             with trace.use_span(capture.span, record_exception=False, set_status_on_exception=False):
+                # Only transport entry counts as dispatch, not a rejected preflight.
+                if context.foreground and not request.url.path.rstrip("/").endswith(RESPONSES_COMPACT_ENDPOINT):
+                    from .performance import evidence, record_dispatch
+
+                    record_dispatch(context.database, evidence(
+                        context.scope.session_id, context.scope.turn_id, "dispatch", now(),
+                        broker_received_at=context.broker_received_at or received_at,
+                        route="broker" if context.broker_received_at else "direct",
+                        attempt_id=capture.values["id"],
+                    ))
+                dispatched = True
                 response = await self.transport.handle_async_request(request)
         except BaseException as error:
             unsent = not dispatched or isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
@@ -1360,7 +1395,7 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
             fallback is None and fallback_model is not None and route is not None
             and context.logical_identity is not None and settings is not None
             and settings.inference_acceptance is None and route.protocol == "responses"
-            and request.url.path.rstrip("/").endswith("/responses")
+            and request.url.path.rstrip("/").endswith(RESPONSES_ENDPOINT)
         )
         if route is not None and getattr(route, "included_only", False):
             return await self._handle_included_response(
@@ -1416,6 +1451,13 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
         elif primary_included:
             payload["num_retries"] = 0
             payload["disable_fallbacks"] = True
+        if payload.get("tool_choice") == "required":
+            from .inference_routes import ReasoningEffort
+
+            if not target.supports_forced_tool_choice_with_thinking and selection.effort != ReasoningEffort.NONE:
+                # Match the route profile (supports_forced_tool_choice_with_thinking=False).
+                # Specific forced tool dicts (e.g. evidence deciders) remain untouched and fail closed.
+                payload["tool_choice"] = "auto"
         payload["model"] = target.model
         reasoning = dict(payload.get("reasoning") or {})
         if selection.effort is None:

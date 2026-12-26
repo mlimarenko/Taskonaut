@@ -7,6 +7,7 @@ from typing import TypeGuard
 
 from .connector_errors import ConnectorError
 
+GITHUB_INSTALLATION_ID_INVALID = 'GitHub did not provide a valid installation ID.'
 
 def positive_id(value: object) -> TypeGuard[int]:
     return type(value) is int and value > 0
@@ -49,7 +50,7 @@ class GitHubRepositories:
         credentials = credentials if credentials is not None else self.saved_credentials(connection=connection)
         ids = self.connected_ids(credentials)
         if not positive_id(credentials.get('installation_id')):
-            raise ConnectorError('GitHub did not provide a valid installation ID.', dispatched=False)
+            raise ConnectorError(GITHUB_INSTALLATION_ID_INVALID, dispatched=False)
         if repository in ('', None):
             raise ConnectorError('No repository is selected. Use github_repositories, then pass an explicit repository_id.', dispatched=False)
         if positive_id(repository):
@@ -83,7 +84,7 @@ class GitHubRepositories:
             raise ConnectorError('GitHub returned a different repository owner or invalid repository identity.')
         instance_id = self.require_instance()
         if not positive_id(credentials.get('installation_id')):
-            raise ConnectorError('GitHub did not provide a valid installation ID.')
+            raise ConnectorError(GITHUB_INSTALLATION_ID_INVALID)
         with (self.store.connect() if connection is None else nullcontext(connection)) as conn:
             self.fence_instance(conn)
             if expected_revision is not None:
@@ -117,7 +118,7 @@ class GitHubRepositories:
             self.save_app(config)
         identity = credentials.get('installation_id')
         if not positive_id(identity):
-            raise ConnectorError('GitHub did not provide a valid installation ID.')
+            raise ConnectorError(GITHUB_INSTALLATION_ID_INVALID)
         data = await self.request('GET', f'/app/installations/{identity}', token=self.app_jwt())
         owner = data.get('account') or {}
         if (owner.get('type') != 'Organization' or owner.get('id') != config['owner_id']

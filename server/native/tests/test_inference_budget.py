@@ -7,7 +7,7 @@ import os
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -1037,12 +1037,9 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
         wait = patch("taskonaut.product_inference.BUDGET_HOLD_WAIT_SECONDS", 0)
         wait.start()
         self.addCleanup(wait.stop)
-        if self._testMethodName.startswith("test_active_included_"):
-            directory = tempfile.TemporaryDirectory()
-            self.addCleanup(directory.cleanup)
-            self.engine = create_async_engine(f"sqlite+aiosqlite:///{directory.name}/ledger.sqlite")
-        else:
-            self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.engine = create_async_engine(f"sqlite+aiosqlite:///{directory.name}/ledger.sqlite")
         self.addAsyncCleanup(self.engine.dispose)
 
         @event.listens_for(self.engine.sync_engine, "connect")
@@ -1192,8 +1189,7 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
         async def dispatch():
             activity = InferenceActivity(self.database, self.scope, "activity", logical_identity="logical")
-            token = INFERENCE_ACTIVITY.set(activity)
-            try:
+            with INFERENCE_ACTIVITY.set(activity):
                 response = await transport.handle_async_request(httpx.Request(
                     "POST", "https://example.invalid/responses",
                     json={"model": "primary-model", "max_output_tokens": 100,
@@ -1203,8 +1199,6 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 await response.aread()
                 await response.aclose()
                 return response
-            finally:
-                INFERENCE_ACTIVITY.reset(token)
 
         return sent, dispatch
 
@@ -1607,8 +1601,22 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 admit_inference=AsyncMock(), authorize=AsyncMock(),
                 remaining_seconds=AsyncMock(return_value=0.05),
             )
-            with self.assertRaises(InferenceAdmissionError) as caught:
-                await asyncio.wait_for(self.admit("graph-timeout"), 1)
+            entered_wait = asyncio.Event()
+            admit_once = self.service._admit_once
+
+            async def observe_wait(*args):
+                try:
+                    return await admit_once(*args)
+                except InferenceAdmissionError as error:
+                    if error.basis == "budget_holds":
+                        entered_wait.set()
+                    raise
+
+            with patch.object(self.service, "_admit_once", side_effect=observe_wait):
+                waiting = self.admission_task(self.admit("graph-timeout"))
+                await asyncio.wait_for(entered_wait.wait(), 10)
+                with self.assertRaises(InferenceAdmissionError) as caught:
+                    await asyncio.wait_for(waiting, 1)
             self.assertEqual(caught.exception.basis, "budget_holds")
             self.assertFalse(self.service.included_waiters)
             async with self.sessions() as db:
@@ -1684,7 +1692,11 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 included, capture = await self._active_included(f"included-slot-{cancel}")
                 entered = asyncio.Event()
                 try:
-                    self.database.settings.model_timeout_seconds = 0.3
+                    # The admission window covers preparing the fixture at real clock speed;
+                    # the deadline remains a real asyncio timer throughout the scenario.
+                    self.database.settings.model_timeout_seconds = 30
+                    loop = asyncio.get_running_loop()
+                    clock = loop.time
                     releases = self.service.slots.release_async.await_count
                     waiting = self.admission_task(self.admit(f"paid-slot-{cancel}"))
                     await self.wait_for_releases(releases + 1)
@@ -1697,13 +1709,23 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
                         entered.set()
                         await asyncio.Event().wait()
 
-                    with patch.object(self.service.slots, "acquire", new=AsyncMock(side_effect=blocked_slot)) as slot:
+                    with patch.object(self.service.slots, "acquire",
+                                      new=AsyncMock(side_effect=blocked_slot)) as slot:
                         await included.close()
+                        # Real timers stay armed while the retry blocks on its second slot wait.
                         await asyncio.wait_for(entered.wait(), 1)
                         if cancel:
                             waiting.cancel()
-                        with self.assertRaises(asyncio.CancelledError if cancel else InferenceAdmissionError):
-                            await asyncio.wait_for(waiting, 1)
+                            with self.assertRaises(asyncio.CancelledError):
+                                await asyncio.wait_for(waiting, 1)
+                        else:
+                            # Cross the original 30 s deadline once so the real
+                            # asyncio.timeout_at around the blocked slot wait expires on its own.
+                            with (
+                                patch.object(loop, "time", side_effect=lambda current=clock: current() + 31),
+                                self.assertRaisesRegex(InferenceAdmissionError, "admission deadline expired"),
+                            ):
+                                await asyncio.wait_for(waiting, 1)
                         self.assertEqual(slot.await_count, 1)
                     self.assertFalse(self.service.included_waiters)
                     self.assertTrue(self.service.included_gate.is_set())
@@ -1713,6 +1735,9 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
                             ProductInferenceRequest.model == "test",
                         ))
                         self.assertIsNone(paid)
+                        self.assertIsNone(await db.scalar(select(InferenceUsage).where(
+                            InferenceUsage.model == "test",
+                        )))
                 finally:
                     await included.close()
 
@@ -1720,7 +1745,7 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
         included, capture = await self._active_included()
         committed, resume = asyncio.Event(), asyncio.Event()
         try:
-            self.database.settings.model_timeout_seconds = 0.3
+            self.database.settings.model_timeout_seconds = 30
             waiting = self.admission_task(self.admit("paid-slow-commit"))
             await self.wait_for_releases(1)
             capture.values.update(status="completed", finished_at=datetime.now(UTC).isoformat(),
@@ -1751,16 +1776,21 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
             with patch.object(self.sessions, "begin", side_effect=slow_begin):
                 await included.close()
-                await asyncio.wait_for(committed.wait(), 1)
+                await asyncio.wait_for(committed.wait(), 5)
                 async with self.sessions() as db:
                     row = await db.scalar(select(ProductInferenceRequest).where(
                         ProductInferenceRequest.model == "test",
                     ))
                     self.assertEqual(row.status, "dispatching")
-                await asyncio.sleep(0.35)
-                resume.set()
-                with self.assertRaises(InferenceAdmissionError):
-                    await asyncio.wait_for(waiting, 1)
+                loop = asyncio.get_running_loop()
+                clock = loop.time
+                with (
+                    patch.object(loop, "time", side_effect=lambda: clock() + 31),
+                    self.assertRaises(InferenceAdmissionError) as refused,
+                ):
+                    resume.set()
+                    await asyncio.wait_for(waiting, 5)
+                self.assertEqual(refused.exception.basis, "admission_timeout")
             self.assertFalse(self.service.included_waiters)
             self.assertTrue(self.service.included_gate.is_set())
             async with self.sessions() as db:
@@ -1986,15 +2016,12 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
             remote=True, proxy_request=lambda request, capture: request,
         )
         activity = InferenceActivity(self.database, self.scope, "split", logical_identity="split")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             response = await InferenceUsageTransport(
                 DeniedBroker(), require_admission=True,
             ).handle_async_request(httpx.Request(
                 "POST", "https://example.invalid/responses", json={"model": "test"},
             ))
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         self.assertEqual(response.status_code, 409)
         self.assertEqual(activity.admission_error.basis, "standing_budget")
 
@@ -2016,6 +2043,9 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
             remote=True, proxy_request=lambda request, capture: request,
         )
         for header, expected in (
+            ("catalog_unavailable", "catalog_unavailable"),
+            ("admission_timeout", "admission_timeout"),
+            ("access_denied", "access_denied"),
             ("graph_model_steps", "graph_model_steps"),
             ("graph_inference_requests", "graph_inference_requests"),
             ("node_inference_requests", "node_inference_requests"),
@@ -2025,15 +2055,12 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(header=header):
                 activity = InferenceActivity(self.database, self.scope, "split", logical_identity="split")
-                token = INFERENCE_ACTIVITY.set(activity)
-                try:
+                with INFERENCE_ACTIVITY.set(activity):
                     response = await InferenceUsageTransport(
                         DeniedBroker(header), require_admission=True,
                     ).handle_async_request(httpx.Request(
                         "POST", "https://example.invalid/responses", json={"model": "test"},
                     ))
-                finally:
-                    INFERENCE_ACTIVITY.reset(token)
                 self.assertEqual(response.status_code, 409)
                 self.assertEqual(activity.admission_error.basis, expected)
 
@@ -2227,6 +2254,15 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
             await self.admit("third")
 
     async def test_incomplete_coverage_refuses_before_transport_or_new_usage(self):
+        from temporalio.exceptions import ActivityError, ApplicationError
+
+        from taskonaut.product_continuation_errors import (
+            INFERENCE_INCOMPLETE_COVERAGE_MESSAGE,
+            INFERENCE_INCOMPLETE_COVERAGE_TYPE,
+            admission_error_type,
+            public_inference_message,
+        )
+
         first = await self.admit("0")
         await first.close()
         async with self.sessions.begin() as db:
@@ -2245,16 +2281,28 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
         underlying = CountingTransport()
         transport = InferenceUsageTransport(underlying, require_admission=True)
         activity = InferenceActivity(self.database, self.scope, "next", logical_identity="next")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             with self.assertRaisesRegex(InferenceAdmissionError, "incomplete coverage") as caught:
                 await transport.handle_async_request(httpx.Request(
                     "POST", "https://example.invalid/responses", json={"model": "test"},
                 ))
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         self.assertEqual(caught.exception.basis, "incomplete_coverage")
         self.assertEqual(underlying.calls, 0)
+        application = ApplicationError(
+            "sanitized", type=admission_error_type(caught.exception.basis), non_retryable=True,
+        )
+        self.assertEqual(application.type, INFERENCE_INCOMPLETE_COVERAGE_TYPE)
+        wrapper = ActivityError(
+            "activity failed", scheduled_event_id=1, started_event_id=2,
+            identity="worker", activity_type="model", activity_id="1", retry_state=None,
+        )
+        wrapper.__cause__ = application
+        notice = public_inference_message(wrapper)
+        self.assertEqual(notice, INFERENCE_INCOMPLETE_COVERAGE_MESSAGE)
+        self.assertIn("unresolved cost record", notice)
+        self.assertIn("next model request was not sent", notice)
+        self.assertIn("administrator", notice)
+        self.assertNotIn("exhausted", notice)
         async with self.sessions() as db:
             self.assertEqual(len((await db.execute(select(ProductInferenceRequest))).scalars().all()), 1)
             self.assertEqual(len((await db.execute(select(InferenceUsage))).scalars().all()), 1)
@@ -2272,6 +2320,47 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row.reserved_usd for row in rows], ["0.000612", "0.000612"])
         self.assertEqual([row.budget_digest for row in rows], [self.policy.digest] * 2)
 
+    async def test_metered_charge_requires_matching_usage_and_keeps_the_higher_amount(self):
+        first = await self.admit("metered-usage")
+        await first.close()
+        async with self.sessions.begin() as db:
+            request = await db.scalar(select(ProductInferenceRequest))
+            usage = await db.get(InferenceUsage, request.request_key)
+            request.status, request.reserved_usd = "completed", None
+            usage.status, usage.cost_usd, usage.cost_status, usage.cost_source = "completed", "0.0002", "actual", "gateway"
+            for field in ("id", "request_key", "session_id", "turn_id", "actor_id", "model", "provider_scope"):
+                with self.subTest(join=field):
+                    original = getattr(usage, field)
+                    setattr(usage, field, "mismatch")
+                    standing = await read_standing_budget(db, self.policy)
+                    self.assertEqual(
+                        (standing.coverage, standing.settled_usd,
+                         standing.open_reservations_usd, standing.unknown_dispatched_count),
+                        ("incomplete", Decimal(0), Decimal(0), 1),
+                    )
+                    setattr(usage, field, original)
+            for request_cost, usage_cost, expected in (
+                (None, "0.0002", Decimal("0.0002")),
+                ("0", "0.0002", Decimal("0.0002")),
+                ("0.0003", "0.0001", Decimal("0.0003")),
+                ("0.0001", "0.0003", Decimal("0.0003")),
+            ):
+                with self.subTest(request_cost=request_cost, usage_cost=usage_cost):
+                    request.cost_usd, request.cost_source = request_cost, "gateway"
+                    usage.cost_usd = usage_cost
+                    standing = await read_standing_budget(db, self.policy)
+                    self.assertEqual(
+                        (standing.coverage, standing.settled_usd, standing.committed_usd,
+                         standing.unknown_dispatched_count),
+                        ("complete", expected, expected, 0),
+                    )
+            request.cost_usd, usage.cost_status = "0", "missing"
+            standing = await read_standing_budget(db, self.policy)
+            self.assertEqual(
+                (standing.coverage, standing.settled_usd, standing.unknown_dispatched_count),
+                ("incomplete", Decimal(0), 1),
+            )
+
     async def test_projection_requires_valid_amount_and_provenance(self):
         first = await self.admit("0")
         await first.close()
@@ -2283,6 +2372,15 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
             row.cost_source = "gateway"
             projection = await read_standing_budget(db, self.policy)
             self.assertEqual(projection.settled_usd, Decimal("0.0001"))
+            for reserved in ("NaN", "-1", "invalid", " "):
+                row.reserved_usd = reserved
+                projection = await read_standing_budget(db, self.policy)
+                self.assertEqual(
+                    (projection.coverage, projection.settled_usd,
+                     projection.open_reservations_usd, projection.unknown_dispatched_count),
+                    ("complete", Decimal("0.0001"), Decimal(0), 0), reserved,
+                )
+            row.reserved_usd = "0.000612"
             row.cost_usd = "NaN"
             projection = await read_standing_budget(db, self.policy)
             self.assertEqual(projection.open_reservations_usd, Decimal("0.000612"))
@@ -2325,14 +2423,23 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
         first = await self.admit("0")
         await first.close()
         start = (datetime.now(UTC) - timedelta(minutes=1)).replace(microsecond=0)
+        east, west = timezone(timedelta(hours=3)), timezone(timedelta(hours=-5))
         async with self.sessions.begin() as db:
             row = await db.scalar(select(ProductInferenceRequest))
             for offset, expected in ((-1, Decimal(0)), (0, Decimal("0.000612")),
                                      (1, Decimal("0.000612"))):
-                with self.subTest(offset=offset):
-                    row.created_at = (start + timedelta(microseconds=offset)).isoformat()
-                    projection = await read_standing_budget(db, budget(since=start))
-                    self.assertEqual(projection.open_reservations_usd, expected)
+                created = start + timedelta(microseconds=offset)
+                for label, since, created_at in (
+                    ("utc", start, created.isoformat()),
+                    ("east-since", start.astimezone(east), created.isoformat()),
+                    ("east-created", start, created.astimezone(east).isoformat()),
+                    ("west-created", start, created.astimezone(west).isoformat()),
+                ):
+                    with self.subTest(offset=offset, format=label):
+                        row.created_at = created_at
+                        projection = await read_standing_budget(db, budget(since=since))
+                        self.assertEqual(projection.open_reservations_usd, expected)
+                        self.assertEqual(projection.coverage, "complete")
             for invalid in ("invalid", "2020-01-01T00:00:00"):
                 row.created_at = invalid
                 projection = await read_standing_budget(db, budget(since=start))
@@ -2383,12 +2490,9 @@ class BudgetRequestGuardTests(unittest.IsolatedAsyncioTestCase):
                                 turn_id="turn", actor_id="actor", graph=None)
         activity = InferenceActivity(self.service.database, scope, "request-context",
                                      budget_digest=self.policy.digest, budget_verified=True)
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             async with httpx.AsyncClient() as client:
                 request = self.service.upstream_request(client, "responses", self.request().content, scope)
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         capture = activity.capture(request)
         self.assertEqual(capture.values["model"], "test")
         self.assertEqual(capture.budget_digest, self.policy.digest)
@@ -2459,13 +2563,10 @@ class BudgetRequestGuardTests(unittest.IsolatedAsyncioTestCase):
         scope = SimpleNamespace(turn_id="turn", session_id="session", actor_id="actor", model="test",
                                 surface="task", graph=None)
         activity = InferenceActivity(database, scope, "split", logical_identity="split")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             await InferenceUsageTransport(Broker(), require_admission=True).handle_async_request(
                 httpx.Request("POST", "https://example.invalid/responses", json={"model": "test"})
             )
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         self.assertEqual(activity.admission_error.basis, "non_text_input")
         error = ApplicationError("sanitized", type=admission_error_type(activity.admission_error.basis))
         self.assertEqual(public_inference_message(error), INFERENCE_NON_TEXT_INPUT_MESSAGE)
@@ -2537,12 +2638,9 @@ class BudgetRequestGuardTests(unittest.IsolatedAsyncioTestCase):
         underlying = AsyncMock(spec=httpx.AsyncBaseTransport)
         transport = InferenceUsageTransport(underlying, route=route, settings=self.settings)
         request = self.request(model="vendor/deepseek")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             with self.assertRaises(InferenceAdmissionError):
                 await transport.handle_async_request(request)
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         underlying.handle_async_request.assert_not_awaited()
 
     async def test_revoked_gateway_model_is_refused_before_paid_dispatch(self):
@@ -2557,17 +2655,27 @@ class BudgetRequestGuardTests(unittest.IsolatedAsyncioTestCase):
                                   finish=AsyncMock(), end_attempt=lambda: None)
         underlying = AsyncMock(spec=httpx.AsyncBaseTransport)
         transport = InferenceUsageTransport(underlying, route=route, settings=self.settings)
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             with patch.object(activity, "capture", return_value=capture), patch(
                 "taskonaut.gateway_catalog.fetch_gateway_models", new=AsyncMock(return_value=("other",)),
-            ), self.assertRaisesRegex(InferenceAdmissionError, "no longer available"):
+            ), self.assertRaisesRegex(InferenceAdmissionError, "no longer available") as denied:
                 await transport.handle_async_request(self.request())
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
+        self.assertEqual(denied.exception.basis, "access_denied")
+        self.assertIs(activity.admission_error, denied.exception)
         self.assertTrue(admission.unsent)
         admission.close.assert_awaited_once()
         underlying.handle_async_request.assert_not_awaited()
+
+    async def test_unreachable_catalog_is_distinct_from_a_missing_model(self):
+        from taskonaut.gateway_catalog import GatewayCatalogError
+
+        with (
+            patch("taskonaut.gateway_catalog.fetch_gateway_models", side_effect=GatewayCatalogError("private detail")),
+            self.assertRaises(InferenceAdmissionError) as denied,
+        ):
+            await self.service.verify_gateway_model(SimpleNamespace(model="test"))
+        self.assertEqual(denied.exception.basis, "catalog_unavailable")
+        self.assertNotIn("private detail", str(denied.exception))
 
     def test_native_subscription_pin_is_not_reinterpreted_as_gateway(self):
         route = InferenceRoute(alias="test", model="test-model", transport="openai_subscription", account="owner")

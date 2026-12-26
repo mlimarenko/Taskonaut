@@ -1,7 +1,5 @@
 """Slack control syntax shared by the signed product and standalone surfaces."""
 
-from __future__ import annotations
-
 import re
 from dataclasses import dataclass
 

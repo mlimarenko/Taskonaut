@@ -1,7 +1,5 @@
 """Create a release bundle from an explicit deployment-file allowlist."""
 
-from __future__ import annotations
-
 import argparse
 import gzip
 import io

@@ -1,7 +1,5 @@
 """Verified Slack events: route, authorize, prepare once, and admit."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from dataclasses import dataclass

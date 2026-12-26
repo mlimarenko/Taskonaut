@@ -15,7 +15,7 @@ export const automationEventFields = {
   github:[['repository','Repository','BerriAI/litellm',true],['action','Action (optional)','opened, labeled, closed…'],['label','Label (optional)','bug'],['branch','Branch (optional)','main'],['conclusion','CI conclusion (optional)','failure'],['text_contains','Text contains (optional)','investigate']],
   gitlab:[['repository','Project path','group/project',true],['repository_id','GitLab project ID','123',true],['mention','Mention (optional)','@agent'],['action','Action (optional)','open, update, merge…'],['status','Status (optional)','failed'],['branch','Branch (optional)','main'],['text_contains','Text contains (optional)','investigate']],
   planfix:[['account','Planfix account','https://acme.planfix.com/rest',true],['project','Project number','7',true]],
-  youtrack:[['project','Project','0-1',true],['text_contains','Text contains (optional)','investigate']],
+  youtrack:[['project','Project','0-1',true],['mention','Mention (optional)','@agent'],['text_contains','Text contains (optional)','investigate']],
   linear:[['team_id','Team ID','Linear team UUID',true],['assignee_id','Assignee ID (optional)','Linear user UUID'],['label_id','Label ID (optional)','Linear label UUID'],['status','Status ID (optional)','Linear state UUID'],['priority','Priority (optional)','0–4']],
   jira:[['project','Project key (optional)','ENG'],['assignee_id','Assignee account ID (optional)','Account ID'],['label','Label (optional)','taskonaut'],['status','Status (optional)','In Progress'],['epic','Epic / parent key (optional)','ENG-123'],['text_contains','Text contains (optional)','investigate']],
   pylon:[['label','Tag (optional)','bug'],['status','Status (optional)','open']],
@@ -23,6 +23,46 @@ export const automationEventFields = {
   slack:[['channel_id','Channel ID (optional with another filter)','C0123456789'],['text_contains','Message contains (optional)','investigate'],['text_starts_with','Message starts with (optional)','!taskonaut'],['reaction','Reaction name (required for reactions)','rotating_light']],
   webhook:[['payload_pattern','Payload matches regex (optional)','"priority":\\s*"high"']]
 };
+export const automationUniversalFilterFields = [
+  ['mention_handles', 'automation.filterMentionHandles', '@agent, @reviewer'],
+  ['mention_fields', 'automation.filterMentionFields', 'title, description, comment, body, note, text'],
+  ['labels_any', 'automation.filterLabelsAny', 'bug, urgent'],
+  ['labels_all', 'automation.filterLabelsAll', 'triage, ready'],
+  ['states', 'automation.filterStates', 'open, opened'],
+  ['exclude_authors', 'automation.filterExcludeAuthors', 'dependabot, renovate'],
+  ['branches', 'automation.filterBranches', 'main, release/*'],
+  ['target_branches', 'automation.filterTargetBranches', 'main, release/*'],
+  ['path_globs', 'automation.filterPathGlobs', 'server/**, docs/*.md'],
+  ['regex_match', 'automation.filterRegexMatch', 'hotfix|incident'],
+];
+export const automationWebhookAuthModes = [
+  ['auto', 'automation.webhookAuthAuto'],
+  ['bearer', 'automation.webhookAuthBearer'],
+  ['hmac_sha256', 'automation.webhookAuthHmac'],
+  ['taskonaut_hmac', 'automation.webhookAuthTaskonaut'],
+];
+export const automationEnvelopeFields = [
+  ['event_type', 'automation.envEventType', 'event'],
+  ['action', 'automation.envAction', 'action'],
+  ['resource_type', 'automation.envResourceType', 'resource.type'],
+  ['resource_id', 'automation.envResourceId', 'resource.id'],
+  ['url', 'automation.envUrl', 'resource.url'],
+  ['actor_username', 'automation.envActorUsername', 'sender.username'],
+  ['actor_id', 'automation.envActorId', 'sender.id'],
+  ['actor_is_bot', 'automation.envActorIsBot', 'sender.is_bot'],
+  ['actor_is_system', 'automation.envActorIsSystem', 'sender.is_system'],
+  ['title', 'automation.envTitle', 'data.title'],
+  ['description', 'automation.envDescription', 'data.description'],
+  ['comment', 'automation.envComment', 'comment.body'],
+  ['body', 'automation.envBody', 'data.body'],
+  ['labels', 'automation.envLabels', 'data.labels'],
+  ['state', 'automation.envState', 'data.state'],
+  ['conclusion', 'automation.envConclusion', 'data.conclusion'],
+  ['branch', 'automation.envBranch', 'ref.branch'],
+  ['target_branch', 'automation.envTargetBranch', 'ref.target_branch'],
+  ['sha', 'automation.envSha', 'ref.sha'],
+  ['paths', 'automation.envPaths', 'changed_files'],
+];
 export function automationFieldLabel(label) {
   const labels={
     'Session ID (optional)':tTranslate('automation.fieldSessionId'), 'Message contains (optional)':tTranslate('automation.fieldMessageContains'),
@@ -41,6 +81,40 @@ export function automationFieldLabel(label) {
     'Service ID (optional)':tTranslate('automation.fieldServiceId'), 'Urgency (optional)':tTranslate('automation.fieldUrgency'),
     'Channel ID (optional with another filter)':tTranslate('automation.fieldChannelId'),
     'Reaction name (required for reactions)':tTranslate('automation.fieldReaction'), 'Payload matches regex (optional)':tTranslate('automation.fieldPayloadRegex'),
+    'automation.filterMentionHandles':tTranslate('automation.filterMentionHandles'),
+    'automation.filterMentionFields':tTranslate('automation.filterMentionFields'),
+    'automation.filterLabelsAny':tTranslate('automation.filterLabelsAny'),
+    'automation.filterLabelsAll':tTranslate('automation.filterLabelsAll'),
+    'automation.filterStates':tTranslate('automation.filterStates'),
+    'automation.filterExcludeAuthors':tTranslate('automation.filterExcludeAuthors'),
+    'automation.filterBranches':tTranslate('automation.filterBranches'),
+    'automation.filterTargetBranches':tTranslate('automation.filterTargetBranches'),
+    'automation.filterPathGlobs':tTranslate('automation.filterPathGlobs'),
+    'automation.filterRegexMatch':tTranslate('automation.filterRegexMatch'),
+    'automation.webhookAuthAuto':tTranslate('automation.webhookAuthAuto'),
+    'automation.webhookAuthBearer':tTranslate('automation.webhookAuthBearer'),
+    'automation.webhookAuthHmac':tTranslate('automation.webhookAuthHmac'),
+    'automation.webhookAuthTaskonaut':tTranslate('automation.webhookAuthTaskonaut'),
+    'automation.envEventType':tTranslate('automation.envEventType'),
+    'automation.envAction':tTranslate('automation.envAction'),
+    'automation.envResourceType':tTranslate('automation.envResourceType'),
+    'automation.envResourceId':tTranslate('automation.envResourceId'),
+    'automation.envUrl':tTranslate('automation.envUrl'),
+    'automation.envActorUsername':tTranslate('automation.envActorUsername'),
+    'automation.envActorId':tTranslate('automation.envActorId'),
+    'automation.envActorIsBot':tTranslate('automation.envActorIsBot'),
+    'automation.envActorIsSystem':tTranslate('automation.envActorIsSystem'),
+    'automation.envTitle':tTranslate('automation.envTitle'),
+    'automation.envDescription':tTranslate('automation.envDescription'),
+    'automation.envComment':tTranslate('automation.envComment'),
+    'automation.envBody':tTranslate('automation.envBody'),
+    'automation.envLabels':tTranslate('automation.envLabels'),
+    'automation.envState':tTranslate('automation.envState'),
+    'automation.envConclusion':tTranslate('automation.envConclusion'),
+    'automation.envBranch':tTranslate('automation.envBranch'),
+    'automation.envTargetBranch':tTranslate('automation.envTargetBranch'),
+    'automation.envSha':tTranslate('automation.envSha'),
+    'automation.envPaths':tTranslate('automation.envPaths'),
   };
   return Object.hasOwn(labels,label)?labels[label]:label;
 }
@@ -85,6 +159,6 @@ export function automationHistoryMerge(first, second) {
 }
 export const automationRunStatus = r => {
   const status=r.status||r.outcome;
-  const labels={idle:()=>tTranslate('automation.runCompleted'),completed:()=>tTranslate('automation.runCompleted'),pending:()=>tTranslate('automation.pending'),running:()=>tTranslate('automation.runRunning'),started:()=>tTranslate('automation.started'),failed:()=>tTranslate('automation.runFailed'),blocked:()=>tTranslate('automation.blocked'),denied:()=>tTranslate('automation.denied'),skipped:()=>tTranslate('automation.runSkipped'),paused:()=>tTranslate('automation.paused'),ready:()=>tTranslate('automation.ready'),unbound:()=>tTranslate('automation.runUnbound'),already_recorded:()=>tTranslate('automation.runAlreadyRecorded')};
+  const labels={idle:()=>tTranslate('automation.runCompleted'),completed:()=>tTranslate('automation.runCompleted'),included:()=>tTranslate('automation.runCompleted'),pending:()=>tTranslate('automation.pending'),queued:()=>tTranslate('automation.runQueued'),running:()=>tTranslate('automation.runRunning'),starting:()=>tTranslate('automation.runRunning'),saving:()=>tTranslate('automation.runRunning'),resumed:()=>tTranslate('automation.runRunning'),started:()=>tTranslate('automation.started'),admitted:()=>tTranslate('automation.admitted'),accepted:()=>tTranslate('automation.admitted'),waiting:()=>tTranslate('automation.runWaiting'),failed:()=>tTranslate('automation.runFailed'),blocked:()=>tTranslate('automation.blocked'),denied:()=>tTranslate('automation.denied'),interrupted:()=>tTranslate('automation.runInterrupted'),skipped:()=>tTranslate('automation.runSkipped'),stopped:()=>tTranslate('automation.runStopped'),cancelled:()=>tTranslate('automation.runCancelled'),paused:()=>tTranslate('automation.paused'),ready:()=>tTranslate('automation.ready'),unbound:()=>tTranslate('automation.runUnbound'),already_recorded:()=>tTranslate('automation.runAlreadyRecorded')};
   return Object.hasOwn(labels,status)?labels[status]():status;
 };

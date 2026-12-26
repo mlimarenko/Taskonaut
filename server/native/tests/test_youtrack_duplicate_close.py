@@ -1,5 +1,6 @@
 """Narrow duplicate closure through WorkClient.close and its refusal boundaries."""
 
+import asyncio
 import copy
 import json
 import secrets
@@ -12,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from app.connector_errors import ConnectorError
 from app.db import Store
 from cryptography.fernet import Fernet
 from native.tests.connection_instances import catalog_grants, connect, seed_instance
@@ -42,7 +44,7 @@ from taskonaut.product_connections import ProductConnections
 from taskonaut.product_connector_execution import HostInvocation
 from taskonaut.security import Security
 from taskonaut.settings import Settings
-from taskonaut.youtrack_duplicate import (
+from taskonaut.integrations.youtrack_duplicate import (
     check_close_duplicate_dispatch,
     validate_close_duplicate_node,
 )
@@ -811,6 +813,239 @@ class DuplicateCloseRefusalTests(DuplicateCloseFixture):
                     fresh, self.grant, args, action="youtrack_issue_close_duplicate",
                 )
         self.assertEqual(self.provider_calls.count(("POST", f"/api/issues/{ISSUE}/comments")), 1)
+
+
+@unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+class DuplicateReadbackRetryTests(DuplicateCloseFixture):
+    def _effect(self, *, authorize=None):
+        return SimpleNamespace(
+            binding=SimpleNamespace(scope=self.scope, operation="youtrack_issue_close_duplicate"),
+            database=self.database, loop=asyncio.get_running_loop(),
+            authorize=authorize or AsyncMock(), claim=AsyncMock(), prepare=AsyncMock(),
+            acknowledge=AsyncMock(), observe=AsyncMock(),
+        )
+
+    def _target(self):
+        return {
+            "issue_id": ISSUE,
+            "id_readable": READABLE,
+            "project": {"id": PROJECT},
+            "canonical_issue_id": CANONICAL,
+            "original_session_id": ORIGINAL,
+            "original_host": HOST,
+            "claim_comment_id": CLAIM_COMMENT,
+            "release_comment_id": RELEASE_COMMENT,
+            "created_summary": "Duplicate",
+            "created_description": "Body",
+        }
+
+    def _credentials(self):
+        return {
+            "base_url": "https://youtrack.example.test", "token": secrets.token_urlsafe(32),
+            "project_ids": [PROJECT], "write": True, "kind": "personal",
+        }
+
+    async def _run_direct(self, request, effect):
+        from taskonaut.integrations.youtrack_duplicate import run_duplicate_close_operation
+
+        with (
+            patch("agent_workspace.youtrack.transport.http_transport", return_value=request),
+            patch("taskonaut.integrations.youtrack_duplicate.time.sleep") as sleep,
+        ):
+            try:
+                result = await run_duplicate_close_operation(
+                    effect, self._target(), self._credentials(), shared_account=False,
+                )
+            except (ConnectorError, PermissionError) as error:
+                return None, error, sleep
+        return result, None, sleep
+
+    async def test_post_write_transient_get_readback_retries_without_repeating_writes(self):
+        from agent_workspace.youtrack.transport import TrackerError
+
+        attempted = []
+        failures = [
+            TrackerError(f"GET /api/issues/{ISSUE}/comments/{CLOSE_COMMENT}: HTTP 503", http_status=503),
+            TimeoutError("read-back timed out"),
+        ]
+        readback = f"/api/issues/{ISSUE}/comments/{CLOSE_COMMENT}"
+
+        def request(method, url, params, body):
+            attempted.append((method, url))
+            if method == "GET" and url == readback and failures:
+                raise failures.pop(0)
+            return self.request(method, url, params, body)
+
+        effect = self._effect()
+        result, error, sleep = await self._run_direct(request, effect)
+        self.assertIsNone(error)
+        self.assertEqual(result["state"], "Closed")
+        self.assertEqual(result["comment_id"], CLOSE_COMMENT)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1.5])
+        self.assertEqual(effect.authorize.await_count, len(attempted))
+        self.assertEqual(self.provider_calls.count(("POST", f"/api/issues/{ISSUE}/comments")), 1)
+        self.assertEqual(self.provider_calls.count(("POST", "/api/commands")), 1)
+        self.assertEqual(self.provider_calls.count(("POST", f"/api/issues/{ISSUE}")), 1)
+
+    async def test_post_write_error_is_never_retried(self):
+        from agent_workspace.youtrack.transport import TrackerError
+
+        writes = []
+
+        def request(method, url, params, body):
+            if method == "POST" and url == f"/api/issues/{ISSUE}/comments":
+                writes.append((method, url))
+                raise TrackerError(f"POST {url}: HTTP 503", http_status=503)
+            return self.request(method, url, params, body)
+
+        effect = self._effect()
+        result, error, sleep = await self._run_direct(request, effect)
+        self.assertIsNone(result)
+        self.assertIsInstance(error, ConnectorError)
+        self.assertEqual(writes, [("POST", f"/api/issues/{ISSUE}/comments")])
+        self.assertEqual(effect.claim.await_count, 1)
+        sleep.assert_not_called()
+        self.assertEqual(
+            (error.dispatched, error.status_code, error.transient_category),
+            (True, 503, "server_error"),
+        )
+
+    async def test_post_write_non_transient_get_fails_immediately_without_retry(self):
+        from agent_workspace.youtrack.transport import TrackerError
+
+        readback = f"/api/issues/{ISSUE}/comments/{CLOSE_COMMENT}"
+        gets_after_write = 0
+
+        def request(method, url, params, body):
+            nonlocal gets_after_write
+            if method == "GET" and url == readback:
+                gets_after_write += 1
+                raise TrackerError(f"GET {url}: HTTP 404", http_status=404)
+            return self.request(method, url, params, body)
+
+        effect = self._effect()
+        result, error, sleep = await self._run_direct(request, effect)
+        self.assertIsNone(result)
+        self.assertIsInstance(error, ConnectorError)
+        self.assertEqual(gets_after_write, 1)
+        sleep.assert_not_called()
+        self.assertEqual(
+            (error.dispatched, error.status_code, error.transient_category),
+            (True, 404, None),
+        )
+
+    async def test_authorize_revocation_between_get_attempts_fails_closed(self):
+        from agent_workspace.youtrack.transport import TrackerError
+
+        readback = f"/api/issues/{ISSUE}/comments/{CLOSE_COMMENT}"
+        state = {"failed": False, "gets_after_write": 0}
+
+        async def authorize():
+            if state["failed"]:
+                raise PermissionError("The requester authority changed.")
+
+        def request(method, url, params, body):
+            if method == "GET" and url == readback:
+                state["gets_after_write"] += 1
+                state["failed"] = True
+                raise TrackerError(f"GET {url}: HTTP 503", http_status=503)
+            return self.request(method, url, params, body)
+
+        effect = self._effect(authorize=authorize)
+        result, error, sleep = await self._run_direct(request, effect)
+        self.assertIsNone(result)
+        self.assertIsInstance(error, PermissionError)
+        self.assertEqual(state["gets_after_write"], 1)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5])
+
+    async def test_pre_dispatch_get_failure_preserves_not_dispatched_and_metadata(self):
+        from agent_workspace.youtrack.transport import TrackerError
+
+        for error, expected in (
+            (
+                TrackerError(f"GET /api/issues/{ISSUE}/comments: HTTP 503", http_status=503),
+                (False, 503, None, "server_error"),
+            ),
+            (
+                TrackerError(f"GET /api/issues/{ISSUE}/comments: deadline exceeded"),
+                (False, None, None, "timeout"),
+            ),
+            (
+                TrackerError(f"GET /api/issues/{ISSUE}/comments: transport failed"),
+                (False, None, None, "network"),
+            ),
+        ):
+            with self.subTest(expected=expected):
+                calls = []
+
+                def request(method, url, params, body, err=error, log=calls):
+                    log.append((method, url))
+                    raise err
+
+                effect = self._effect()
+                result, caught, sleep = await self._run_direct(request, effect)
+                self.assertIsNone(result)
+                self.assertIsInstance(caught, ConnectorError)
+                self.assertEqual(calls, [("GET", f"/api/issues/{ISSUE}/comments")])
+                sleep.assert_not_called()
+                self.assertEqual(
+                    (caught.dispatched, caught.status_code,
+                     caught.retry_after, caught.transient_category),
+                    expected,
+                )
+
+    async def test_post_write_get_exhaustion_is_bounded_and_fails_closed(self):
+        from agent_workspace.youtrack.transport import TrackerError
+
+        readback = f"/api/issues/{ISSUE}/comments/{CLOSE_COMMENT}"
+        gets_after_write = 0
+
+        def request(method, url, params, body):
+            nonlocal gets_after_write
+            if method == "GET" and url == readback:
+                gets_after_write += 1
+                raise TrackerError(f"GET {url}: HTTP 503", http_status=503)
+            return self.request(method, url, params, body)
+
+        effect = self._effect()
+        result, error, sleep = await self._run_direct(request, effect)
+        self.assertIsNone(result)
+        self.assertIsInstance(error, ConnectorError)
+        self.assertEqual(gets_after_write, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1.5])
+        self.assertEqual(self.provider_calls.count(("POST", f"/api/issues/{ISSUE}/comments")), 1)
+        self.assertEqual(self.provider_calls.count(("POST", "/api/commands")), 1)
+        self.assertEqual(self.provider_calls.count(("POST", f"/api/issues/{ISSUE}")), 1)
+        self.assertEqual(
+            (error.dispatched, error.status_code, error.retry_after, error.transient_category),
+            (True, 503, None, "server_error"),
+        )
+
+    async def test_post_write_retry_after_beyond_sleep_cap_is_not_retried(self):
+        from agent_workspace.youtrack.transport import TrackerError
+
+        readback = f"/api/issues/{ISSUE}/comments/{CLOSE_COMMENT}"
+        gets_after_write = 0
+
+        def request(method, url, params, body):
+            nonlocal gets_after_write
+            if method == "GET" and url == readback:
+                gets_after_write += 1
+                error = TrackerError(f"GET {url}: HTTP 429", http_status=429)
+                error.retry_after = 10
+                raise error
+            return self.request(method, url, params, body)
+
+        effect = self._effect()
+        result, error, sleep = await self._run_direct(request, effect)
+        self.assertIsNone(result)
+        self.assertIsInstance(error, ConnectorError)
+        self.assertEqual(gets_after_write, 1)
+        sleep.assert_not_called()
+        self.assertEqual(
+            (error.dispatched, error.status_code, error.retry_after, error.transient_category),
+            (True, 429, 10, "rate_limit"),
+        )
 
 
 if __name__ == "__main__":

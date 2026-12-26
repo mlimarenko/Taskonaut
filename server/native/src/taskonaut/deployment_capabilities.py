@@ -6,8 +6,6 @@ operators, migrations, reconnect overlap, other clients and platform surge.
 Changing resource construction requires reviewing this protocol and its bounds.
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 from typing import TYPE_CHECKING

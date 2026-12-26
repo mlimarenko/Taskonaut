@@ -1,6 +1,4 @@
 """Explicit preparation and one-time assignment of a virgin shell slot."""
-from __future__ import annotations
-
 import argparse
 import fcntl
 import hashlib
@@ -687,6 +685,62 @@ def prepare(slot: PreparedRunnerSlot, projects: Path, home: Path, journal: Path,
         _create(desktop_journal / "preparation.json", _encoded(receipt))
 
 
+def _remove_entry(dir_fd: int, name: str) -> None:
+    """Delete a file, symlink, socket or directory tree without following symlinks."""
+    info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if stat.S_ISDIR(info.st_mode):
+        child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            for child in list(os.listdir(child_fd)):
+                _remove_entry(child_fd, child)
+        finally:
+            os.close(child_fd)
+        os.rmdir(name, dir_fd=dir_fd)
+    else:
+        os.unlink(name, dir_fd=dir_fd)
+
+
+def _wipe_root_preserving_marker(root: Path) -> None:
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(root_fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise PermissionError("Storage root is not a directory")
+        for name in list(os.listdir(root_fd)):
+            if name == MARKER:
+                continue
+            _remove_entry(root_fd, name)
+        os.fsync(root_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _clean_runtime_tmp(tmp_root: Path) -> None:
+    try:
+        tmp_fd = os.open(tmp_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    try:
+        for name in ("taskonaut-xdg", "taskonaut-dbus", ".X99-lock", "taskonaut-native-desktop"):
+            try:
+                _remove_entry(tmp_fd, name)
+            except FileNotFoundError:
+                continue
+        try:
+            x11_fd = os.open(".X11-unix", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=tmp_fd)
+        except FileNotFoundError:
+            return
+        try:
+            try:
+                _remove_entry(x11_fd, "X99")
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(x11_fd)
+    finally:
+        os.close(tmp_fd)
+
+
 def validate(slot: PreparedRunnerSlot, projects: Path, home: Path, journal: Path, downloads: Path,
              *, mode: str = "shell") -> None:
     recovery = journal / "recovery.json"
@@ -705,10 +759,16 @@ def validate(slot: PreparedRunnerSlot, projects: Path, home: Path, journal: Path
     barrier_raw = _private(barrier) if os.path.lexists(barrier) else None
     if getattr(slot, "desktop", None) is not None and barrier_raw != recovery_raw:
         raise PermissionError("Incomplete paired recovery")
-    if mode not in {"shell", "desktop"} or (mode == "desktop" and getattr(slot, "desktop", None) is None):
+    is_unified = bool(getattr(slot, "unified", False))
+    if mode not in {"shell", "desktop", "unified"}:
         raise ValueError("Slot does not support mode")
+    if mode == "unified" and not is_unified:
+        raise ValueError("Slot does not support mode")
+    if mode == "desktop" and getattr(slot, "desktop", None) is None and not is_unified:
+        raise ValueError("Slot does not support mode")
+    desktop_layout = mode == "desktop" and not is_unified
     physical = _roots(projects, home, journal, downloads)
-    if mode == "desktop":
+    if desktop_layout:
         physical["desktop_home"] = physical.pop("home")
         physical["desktop_journal"] = physical.pop("journal")
     raw = _private(journal / "preparation.json")
@@ -731,7 +791,7 @@ def validate(slot: PreparedRunnerSlot, projects: Path, home: Path, journal: Path
         raise PermissionError("Preparation receipt mismatch")
     if _private(journal / "storage-id") != (slot.storage_id + "\n").encode("ascii"):
         raise PermissionError("Storage identity mismatch")
-    home_name = "home" if mode == "shell" else "desktop_home"
+    home_name = "desktop_home" if desktop_layout else "home"
     for name, path in (("projects", projects), (home_name, home), ("downloads", downloads)):
         marker = path / MARKER
         _directory(marker, 0, True)
@@ -740,11 +800,11 @@ def validate(slot: PreparedRunnerSlot, projects: Path, home: Path, journal: Path
     if recovery_raw is not None:
         if state is None:
             raise PermissionError("Incomplete or invalid recovery")
-        prep_name = "desktop_preparation" if mode == "desktop" else "preparation"
+        prep_name = "desktop_preparation" if desktop_layout else "preparation"
         expected = {prep_name: _sha(raw), **{
             name: _sha(_encoded({"component": name, **receipt}))
             for name in ("projects", home_name, "downloads")}}
-        if mode == "desktop":
+        if desktop_layout:
             profile_path = journal / "desktop-profile.json"
             if "desktop_profile" in state["new_receipt_sha256"]:
                 expected["desktop_profile"] = _sha(_private(profile_path))
@@ -828,6 +888,54 @@ class Assignment:
         if result["status"] != "ready":
             raise ValueError("Invalid retained assignment")
         return RunnerIdentity.model_validate(data["identity"])
+
+    def reset(self, *, tmp_root: Path = Path("/tmp")) -> dict:
+        """Inode-preserving reset back to an unassigned, virgin prepared slot."""
+        lock = os.open(self.journal / "assignment.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(lock)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+                raise PermissionError("Invalid assignment lock")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for root in (self.projects, self.home, self.downloads):
+                _wipe_root_preserving_marker(root)
+            _clean_runtime_tmp(tmp_root)
+            journal_fd = os.open(self.journal, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                removable_dirs = ("commands", "shell-commands", "desktop-commands")
+                removable_files = {
+                    "desktop-start.json",
+                    "desktop-generation.json",
+                    "desktop-clean-stop.json",
+                    "desktop-profile.json",
+                    "desktop-profile-intent.json",
+                    "desktop-launch.pending",
+                    "desktop-start.next",
+                    "desktop-start.ready",
+                    "desktop-generation.next",
+                    "assignment.pending",
+                }
+                for name in list(os.listdir(journal_fd)):
+                    if (
+                        name in removable_dirs
+                        or name in removable_files
+                        or (name.startswith("desktop-history-") and name.endswith(".json"))
+                    ):
+                        try:
+                            _remove_entry(journal_fd, name)
+                        except FileNotFoundError:
+                            continue
+                try:
+                    os.unlink("assignment.json", dir_fd=journal_fd)
+                except FileNotFoundError:
+                    pass
+                os.fsync(journal_fd)
+            finally:
+                os.close(journal_fd)
+            validate(self.slot, self.projects, self.home, self.journal, self.downloads, mode=self.mode)
+            return {"status": "unassigned", "mode": self.mode, "protocol": 2}
+        finally:
+            os.close(lock)
 
 
 def main() -> None:

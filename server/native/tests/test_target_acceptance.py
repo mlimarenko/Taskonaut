@@ -4,15 +4,13 @@ import hashlib
 import json
 import tempfile
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from cryptography.fernet import Fernet
 from pydantic import ValidationError
-from sqlalchemy import select
 
 from taskonaut.acceptance import (
     Candidate,
@@ -31,7 +29,13 @@ from taskonaut.acceptance_contracts import (
     ResearchSubject,
 )
 from taskonaut.acceptance_models import AcceptanceDispatch, AcceptanceRecord, AcceptanceSubmission
-from taskonaut.acceptance_service import AcceptanceService, ReviewOpinion, Submission, identity
+from taskonaut.acceptance_service import (
+    AcceptanceService,
+    ReviewOpinion,
+    Submission,
+    identity,
+    settlement_summary,
+)
 from taskonaut.contracts import RunScope
 from taskonaut.database import Database
 from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
@@ -215,8 +219,361 @@ class DeliveryPolicyTests(unittest.TestCase):
             grant_id="grant", project_id="77", target_branch="main",
         ).model_dump())
 
+    def test_review_return_is_optional_and_byte_stable(self):
+        policy = DeliveryAcceptancePolicy(
+            grant_id="grant", project_id="77", target_branch="main",
+            tracker_completion_stage="review", review_return="once",
+        )
+        self.assertEqual(policy.review_return, "once")
+        self.assertEqual(policy.model_dump(mode="json")["review_return"], "once")
+        # Absent keeps pre-existing serialized bytes unchanged.
+        self.assertNotIn("review_return", DeliveryAcceptancePolicy(
+            grant_id="grant", project_id="77", target_branch="main",
+            tracker_completion_stage="review",
+        ).model_dump(mode="json"))
+
+    def test_review_return_only_allows_direct_protected_host_merge(self):
+        base = {
+            "grant_id": "grant", "project_id": "77", "target_branch": "main",
+            "tracker_completion_stage": "review", "review_return": "once",
+        }
+        for bad in (
+            {"pipeline_source": "push"},
+            {"expected_target_protected": False},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                DeliveryAcceptancePolicy(**{**base, **bad})
+
+    def test_review_return_requires_review_stage_and_no_competing_terms(self):
+        base = {
+            "grant_id": "grant", "project_id": "77", "target_branch": "main",
+            "tracker_completion_stage": "review", "review_return": "once",
+        }
+        without_stage = {key: value for key, value in base.items()
+                         if key != "tracker_completion_stage"}
+        with self.assertRaises(ValidationError):
+            DeliveryAcceptancePolicy(**without_stage)
+        for bad in (
+            {"tracker_completion_stage": None},
+            {"pinned_candidate": {
+                "iid": 1, "mr_id": 1, "sha": "a" * 40, "pipeline_id": 1,
+            }},
+            {"external_decision": {
+                "approvers": [{"user_id": 1, "username": "reviewer"}],
+            }},
+            {"stand": {"grant_id": "api", "result_sha256": "b" * 64}},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                DeliveryAcceptancePolicy(**{**base, **bad})
+
+    def test_review_return_accepts_once_or_repeated_only(self):
+        for value in ("once", "repeated"):
+            with self.subTest(value=value):
+                policy = DeliveryAcceptancePolicy(
+                    grant_id="grant", project_id="77", target_branch="main",
+                    tracker_completion_stage="review", review_return=value,
+                )
+                self.assertEqual(policy.review_return, value)
+        with self.assertRaises(ValidationError):
+            DeliveryAcceptancePolicy(
+                grant_id="grant", project_id="77", target_branch="main",
+                tracker_completion_stage="review", review_return="twice",
+            )
+
+    def test_review_return_requires_finite_deadline_and_read_write_publish(self):
+        policy = DeliveryAcceptancePolicy(
+            grant_id="grant", project_id="77", target_branch="main",
+            tracker_completion_stage="review", review_return="once",
+        )
+        shared = {
+            "version": 1, "allowed_targets": ("grant:grant",),
+            "allowed_effects": ("read", "write", "publish"),
+            "deadline": datetime(2027, 1, 1, tzinfo=UTC),
+            "acceptance_phase": "source", "acceptance_policy": policy,
+        }
+        terms = EngineeringGoalTerms(**shared)
+        self.assertEqual(terms.acceptance_policy.review_return, "once")
+        for bad in (
+            {"deadline": None},
+            {"allowed_effects": ("read", "write")},
+            {"allowed_effects": ("read", "publish")},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                EngineeringGoalTerms(**{**shared, **bad})
+
 
 class DeploymentAcceptanceTests(TargetHarness):
+    async def reviewed_deployment(self):
+        deployment = self.terms().deployment.model_dump()
+        deployment["review_completion"] = {"submission_id": "c" * 64, "checks": ["save", "retry"]}
+        submission_id, _ = await self.deployment(terms={
+            "deployment": deployment, "deadline": "2030-01-01T00:00:00Z",
+            "allowed_effects": ["read", "write"], "allowed_targets": ["grant:grant", "grant:tracker"],
+        })
+        return submission_id, self.deployment_observation(
+            submission_id, behavior=[{"check": "save", "satisfied": True}, {"check": "retry", "satisfied": True}],
+        )
+
+    async def completed_deployment(self):
+        submission_id, observation = await self.reviewed_deployment()
+        await self.verify(observation)
+        await self.read_material()
+        return await self.finish_deployment(submission_id)
+
+    async def finish_deployment(self, submission_id):
+        decision, pending = await self.settle(submission_id, provider_observation())
+        self.assertTrue(decision.accepted)
+        self.assertFalse(pending)
+        final = settlement_summary(submission_id=submission_id, candidate=self.candidate,
+                                   decision=decision, pending=False, recorded=True)
+        async with self.database.sessions.begin() as db:
+            await self.service.record(db, submission_id, "decision", "final", final.model_dump(mode="json"))
+            row, value = await self.service.load(db, submission_id)
+            await self.service.runtime_fence(db, row, value, settlement=final)
+            (await db.get(AcceptanceDispatch, submission_id)).state = "accepted"
+            (await db.get(Goal, "session")).status = "complete"
+        return submission_id, final
+
+    async def completed_proof(self, submission_id, final):
+        from taskonaut.runtime_verification import require_completed_deployment
+
+        async with self.database.sessions() as db:
+            row, value = await self.service.load(db, submission_id)
+            owner = await db.get(User, "owner")
+            dispatch = await db.get(AcceptanceDispatch, submission_id)
+            with (patch.object(self.service, "check", new=AsyncMock(side_effect=AssertionError("active admission"))),
+                  patch.object(self.service, "record", new=AsyncMock(side_effect=AssertionError("proof wrote")))):
+                await require_completed_deployment(self.service, db, row, value, final, owner, dispatch)
+
+    async def test_completed_deployment_proves_read_only_after_final(self):
+        submission_id, final = await self.completed_deployment()
+        await self.completed_proof(submission_id, final)
+
+    async def test_fresh_confirmation_preserves_original_material_during_long_review(self):
+        submission_id, observation = await self.reviewed_deployment()
+        instant = datetime.now(UTC)
+
+        class Earlier(datetime):
+            seconds = 40
+
+            @classmethod
+            def now(cls, tz=None):
+                return instant - timedelta(seconds=cls.seconds)
+
+        observation["collected_at"] = (instant - timedelta(seconds=80)).isoformat()
+        with patch("taskonaut.runtime_verification.datetime", Earlier):
+            original = await self.verify(observation)
+            material = await self.read_material()
+            Earlier.seconds = 28
+            later = {**observation, "observation_id": "later",
+                     "collected_at": (instant - timedelta(seconds=30)).isoformat()}
+            confirmation = await self.verify(later)
+        self.assertNotEqual(confirmation["receipt_id"], original["receipt_id"])
+        self.assertTrue((await self.verify(later))["duplicate"])
+        self.assertNotIn("evidence_object", material)
+        self.assertEqual(await self.read_material(), material)
+        _, final = await self.finish_deployment(submission_id)
+        await self.completed_proof(submission_id, final)
+
+    async def test_confirmation_cannot_bridge_expired_review(self):
+        _, observation = await self.reviewed_deployment()
+        await self.verify(observation)
+        instant = datetime.now(UTC) + timedelta(seconds=70)
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return instant
+
+        with patch("taskonaut.runtime_verification.datetime", Later), self.assertRaisesRegex(PermissionError, "stale"):
+            await self.verify({**observation, "observation_id": "later", "collected_at": instant.isoformat()})
+
+    async def test_observation_expires_during_tracker_proof(self):
+        submission_id, final = await self.completed_deployment()
+        async with self.database.sessions() as db:
+            execution = await db.get(AcceptanceRecord, identity(submission_id, "runtime", "executed"))
+        get = self.service.objects.get
+
+        class Clock(datetime):
+            elapsed = 0
+
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(seconds=cls.elapsed)
+
+        async def late_read(reference):
+            if reference == execution.object_id:
+                Clock.elapsed = 61
+            return await get(reference)
+
+        with (patch("taskonaut.runtime_verification.datetime", Clock),
+              patch.object(self.service.objects, "get", side_effect=late_read),
+              self.assertRaisesRegex(PermissionError, "stale")):
+            await self.completed_proof(submission_id, final)
+        self.assertEqual(Clock.elapsed, 61)
+
+    async def test_conflict_after_reviewer_read_permanently_fences_settlement(self):
+        submission_id, observation = await self.reviewed_deployment()
+        await self.verify(observation)
+        await self.read_material()
+        conflict = {**observation, "observation_id": "failure", "collected_at": datetime.now(UTC).isoformat(),
+                    "behavior": [{"check": "save", "satisfied": True}, {"check": "retry", "satisfied": False}]}
+        self.assertEqual((await self.verify(conflict))["outcome"], "failed")
+        with self.assertRaises(PermissionError):
+            await self.verify({**observation, "observation_id": "another", "collected_at": datetime.now(UTC).isoformat()})
+        with self.assertRaises(PermissionError):
+            await self.finish_deployment(submission_id)
+
+    async def test_operator_file_is_private_and_byte_exact_through_completion(self):
+        submission_id, final = await self.completed_deployment()
+        async with self.database.sessions() as db:
+            row = await db.get(AcceptanceRecord, identity(submission_id, "operator_runtime", "verification"))
+            record = json.loads(await self.service.objects.get(row.object_id))
+        get = self.service.objects.get
+        original = await get(record["evidence_object"])
+        self.assertEqual(hashlib.sha256(original).hexdigest(), record["evidence_sha256"])
+        self.assertEqual(original, next(self.evidence_directory.glob("*.json")).read_bytes())
+
+        async def changed(reference):
+            if reference == record["evidence_object"]:
+                return original + b"\n"
+            return await get(reference)
+
+        with (patch.object(self.service.objects, "get", side_effect=changed),
+              self.assertRaisesRegex(PermissionError, "original operator evidence")):
+            await self.completed_proof(submission_id, final)
+
+    async def test_reviewer_does_not_receive_a_private_file_reference(self):
+        submission_id, _ = await self.deployment()
+        path, digest = self.evidence(self.deployment_observation(submission_id))
+        result = await self.service.verify_runtime_operator(path, digest)
+        path.unlink()
+        material = json.loads(await self.read_material())
+        self.assertNotIn("evidence_object", material)
+        self.assertEqual(material["evidence_sha256"], digest)
+        async with self.database.sessions() as db:
+            row = await db.get(AcceptanceRecord, result["receipt_id"])
+            record = json.loads(await self.service.objects.get(row.object_id))
+        get = self.service.objects.get
+
+        async def missing(reference):
+            if reference == record["evidence_object"]:
+                raise FileNotFoundError
+            return await get(reference)
+
+        with (patch.object(self.service.objects, "get", side_effect=missing),
+              self.assertRaisesRegex(PermissionError, "original operator evidence")):
+            await self.read_material()
+
+    async def test_completed_deployment_refuses_missing_or_changed_receipts(self):
+        submission_id, final = await self.completed_deployment()
+        for key in ("verified", "executed"):
+            record_id = identity(submission_id, "runtime", key)
+            async with self.database.sessions() as db:
+                row = await db.get(AcceptanceRecord, record_id)
+                object_id = row.object_id
+            get = self.service.objects.get
+
+            async def missing(reference, object_id=object_id, get=get):
+                if reference == object_id:
+                    raise OSError("missing")
+                return await get(reference)
+
+            with (self.subTest(key=key), patch.object(self.service.objects, "get", side_effect=missing),
+                  self.assertRaises(PermissionError)):
+                await self.completed_proof(submission_id, final)
+        changed = final.model_copy(update={"receipt_references": tuple(
+            ref for ref in final.receipt_references if ref != identity(submission_id, "runtime", "executed")
+        )})
+        with self.assertRaises(PermissionError):
+            await self.completed_proof(submission_id, changed)
+
+    async def test_completed_deployment_refuses_foreign_read_and_changed_receipt(self):
+        submission_id, final = await self.completed_deployment()
+        async with self.database.sessions() as db:
+            operator = await db.get(AcceptanceRecord, identity(submission_id, "operator_runtime", "verification"))
+            read_id = identity(submission_id, "material_read", identity("review-turn", operator.object_id))
+            read = await db.get(AcceptanceRecord, read_id)
+            target = await db.get(AcceptanceRecord, identity(submission_id, "runtime", "verified"))
+            changes = ((read.object_id, "turn_id", "foreign-turn"),
+                       (target.object_id, "generation", 999))
+        get = self.service.objects.get
+        for object_id, key, replacement in changes:
+            async def changed(reference, object_id=object_id, key=key, replacement=replacement):
+                raw = await get(reference)
+                if reference != object_id:
+                    return raw
+                data = json.loads(raw)
+                data[key] = replacement
+                return json.dumps(data).encode()
+
+            with (self.subTest(key=key), patch.object(self.service.objects, "get", side_effect=changed),
+                  self.assertRaises(PermissionError)):
+                await self.completed_proof(submission_id, final)
+
+    async def test_completed_deployment_refuses_changed_operator_evidence(self):
+        submission_id, final = await self.completed_deployment()
+        async with self.database.sessions() as db:
+            record = await db.get(AcceptanceRecord, identity(submission_id, "operator_runtime", "verification"))
+            object_id = record.object_id
+        get = self.service.objects.get
+        for path, replacement in (
+            (("observation", "owner_id"), "other"),
+            (("observation", "reviewer_turn_id"), "other"),
+            (("observation", "artifact_digest"), "f" * 64),
+            (("observation", "behavior"), [{"check": "save", "satisfied": True}]),
+            (("observation", "behavior"), [{"check": "save", "satisfied": True},
+                                           {"check": "retry", "satisfied": False}]),
+            (("binding", "operator_principal_id"), "other"),
+            (("probe", "outcome"), "failed"),
+        ):
+            async def changed(reference, path=path, replacement=replacement):
+                raw = await get(reference)
+                if reference != object_id:
+                    return raw
+                data = json.loads(raw)
+                data[path[0]][path[1]] = replacement
+                return json.dumps(data).encode()
+
+            with (self.subTest(path=path, replacement=replacement),
+                  patch.object(self.service.objects, "get", side_effect=changed),
+                  self.assertRaises(PermissionError)):
+                await self.completed_proof(submission_id, final)
+
+    async def test_completed_deployment_refuses_stale_observation(self):
+        submission_id, final = await self.completed_deployment()
+        real_datetime = datetime
+
+        class FutureDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime.now(tz) + timedelta(seconds=61)
+
+        with (patch("taskonaut.runtime_verification.datetime", FutureDatetime),
+              self.assertRaisesRegex(PermissionError, "stale")):
+            await self.completed_proof(submission_id, final)
+
+    async def test_completion_requires_owner_named_checks_before_runtime_review(self):
+        deployment = self.terms().deployment.model_dump()
+        self.assertNotIn("review_completion", deployment)
+        completion = {"submission_id": "c" * 64, "checks": ["save", "retry"]}
+        deployment["review_completion"] = completion
+        terms = {"deployment": deployment, "deadline": "2030-01-01T00:00:00Z",
+                 "allowed_effects": ["read", "write"], "allowed_targets": ["grant:grant", "grant:tracker"]}
+        for change in (
+            {"deadline": None}, {"allowed_effects": ["read"]}, {"allowed_effects": ["read", "write", "deploy"]},
+            {"acceptance_phase": "runnable"}, {"acceptance_policy": None},
+            {"deployment": {**deployment, "review_completion": {**completion, "checks": ["save", "save"]}}},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValidationError):
+                self.terms(**{**terms, **change})
+        submission_id, _ = await self.deployment(terms=terms)
+        with self.assertRaisesRegex(PermissionError, "omits required"):
+            await self.verify(self.deployment_observation(submission_id))
+        observed = [{"check": "retry", "satisfied": False}, {"check": "save", "satisfied": True}]
+        result = await self.verify(self.deployment_observation(submission_id, behavior=observed))
+        self.assertEqual(result["outcome"], "failed")
+
     async def deployment(self, **overrides) -> tuple[str, dict]:
         terms = self.terms(**overrides.pop("terms", {}))
         subject = DeploymentSubject(target="staging", source_sha=SHA, manifest_digest=MANIFEST,

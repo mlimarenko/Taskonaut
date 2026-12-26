@@ -13,8 +13,9 @@ behavior. The Temporal patch marker preserves recorded completion decisions
 when replaying workflows that started before this change.
 
 Public root commentary is saved through a native `durable_operation` into the
-existing encrypted application event table. Its turn/step/part identity makes
-retries idempotent. This small presentation record survives model-context
+existing encrypted application event table. Its run/step/part identity—the
+canonical run identity (turn plus visit)—makes retries idempotent. This small
+presentation record survives model-context
 compaction without reading every historical snapshot. Older turns fall back to
 the commentary still present in their latest native snapshot.
 

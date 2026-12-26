@@ -1,6 +1,6 @@
 # Architecture and execution
 
-Taskonaut composes Pydantic AI **2.59.0**, Harness **0.59.0**, Temporal, isolated workspaces and
+Taskonaut composes Pydantic AI, Harness, Temporal, isolated workspaces and
 LiteLLM. Versions are pinned in the root `uv.lock`. The application supplies
 identity, authorization, admission, presentation, accounting and storage policy.
 

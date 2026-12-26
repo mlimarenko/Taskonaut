@@ -1,28 +1,26 @@
 """Prepare immutable manifests and bounded packages from authorized captures."""
 
-from __future__ import annotations
-
 import hashlib
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
 from app.context_contracts import (
     ContextCollection,
-    ContextLimits,
     ContextRequirements,
     ContextUsage,
     FacetReceipt,
 )
+from app.context_policy import ContextLimits
 from botocore.exceptions import BotoCoreError, ClientError
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 from sqlalchemy import func, select, update
 
 from ..agent_graph_contracts import DeterministicNode
 from ..agent_graph_models import AgentGraphAdmission, AgentGraphReservation, AgentGraphVisit
 from ..artifacts import SOURCE_CAPTURE_PREFIX, retained_artifact
-from ..contracts import RunScope
+from ..contracts import RUN_SCOPE, RunScope
 from ..models import Artifact, Turn, User
 from ..presentation import redact
 from ..source_captures import encoded
@@ -73,11 +71,10 @@ class ContextPreparation:
             await self._authorize_in(db, scope, input_id)
 
     def _scope_fingerprint(self, scope: RunScope) -> str:
-        value = TypeAdapter(RunScope).dump_python(scope, mode="json")
-        for grant in value["grants"]:
-            grant.pop("credential", None)
-        # The receipt a visit carries is an outcome of the manifest, not its input.
-        value.pop("context", None)
+        # A receipt is an outcome of the manifest. Credentials never enter its projection.
+        value = RUN_SCOPE.dump_python(
+            scope, mode="json", exclude={"grants": {"__all__": {"credential"}}, "context": True},
+        )
         return self.database.security.object_id(encoded(value))
 
     async def _secrets(self, scope: RunScope, input_id: str) -> list[str]:

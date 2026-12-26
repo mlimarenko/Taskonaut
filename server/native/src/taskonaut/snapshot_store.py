@@ -7,10 +7,8 @@ operation, including 0.59's content-addressed message rows, keeping the SDK's
 savepoints, serialization and idempotency unchanged.
 """
 
-from __future__ import annotations
-
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -35,7 +33,7 @@ class _SnapshotPool:
         )
 
     @asynccontextmanager
-    async def acquire(self) -> AsyncIterator[PostgresConnection]:
+    async def acquire(self) -> AsyncGenerator[PostgresConnection]:
         current = self.current.get()
         if current is not None and current.active:
             # ContextVars propagate into child tasks; asyncpg connections cannot
@@ -49,7 +47,7 @@ class _SnapshotPool:
                 yield connection
 
     @asynccontextmanager
-    async def snapshot(self) -> AsyncIterator[None]:
+    async def snapshot(self) -> AsyncGenerator[None]:
         owner = asyncio.current_task()
         if owner is None:
             raise RuntimeError("Snapshot persistence requires an asyncio task.")

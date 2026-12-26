@@ -19,12 +19,18 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
-from sqlalchemy import update
+from sqlalchemy import select, update
 
+from taskonaut.acceptance_contracts import (
+    BrowserAcceptancePolicy,
+    BrowserAssertion,
+    BrowserTargetBinding,
+    BrowserViewport,
+)
 from taskonaut.browser import agent_request, browser_capability
 from taskonaut.browser_login import BrowserLogin, login_result
 from taskonaut.browser_outcomes import BROWSER_OUTCOME, BrowserNotDispatched
-from taskonaut.browser_policy import task_identity
+from taskonaut.browser_policy import BrowserKeyboardStep, task_identity
 from taskonaut.computer import (
     DESKTOP_VERSION,
     GUEST,
@@ -46,11 +52,14 @@ from taskonaut.computer_stream import (
 )
 from taskonaut.contracts import RunScope
 from taskonaut.database import Database
+from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
+from taskonaut.goal_models import Goal, GoalTurn
 from taskonaut.models import (
     Base,
     ComputerDesktop,
     ComputerLease,
     ComputerOperation,
+    Event,
     Session,
     SessionLink,
     Turn,
@@ -105,6 +114,221 @@ class GuestDiagnosticTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ComputerSurfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_focus_geometry_dispatch_and_missing_measurement_refusal(self):
+        policy = BrowserAcceptancePolicy(
+            target_url="https://test.invalid/report", allowed_origins=("https://test.invalid",),
+            scenario="Inspect focus.", viewport=BrowserViewport(width=320, height=800),
+            assertions=(BrowserAssertion(kind="focus_geometry_in_view", role="button", expected="Retry"),),
+        )
+        self.scope.goal_contract = SimpleNamespace(terms=SimpleNamespace(acceptance_policy=policy))
+        ctx = SimpleNamespace(deps=self.scope, workspace=self.workspace)
+        tool = next(t for t in browser_capability(self.database).tools if t.name == "browser_assert")
+        observed = {"url": policy.target_url, "url_truncated": False, "viewport": policy.viewport.model_dump(),
+                    "focused": True, "focus_geometry_in_view": True}
+        with patch("taskonaut.browser.agent_request", new=AsyncMock(return_value=observed)) as inspect:
+            self.assertTrue((await tool.function(ctx)).return_value["passed"])
+            self.assertTrue(inspect.await_args.args[3]["focus_geometry"])
+            inspect.return_value = {**observed, "focus_geometry_in_view": False}
+            self.assertFalse((await tool.function(ctx)).return_value["passed"])
+            inspect.return_value = {**observed, "focus_geometry_in_view": None}
+            with self.assertRaisesRegex(ToolFailed, "did not measure"):
+                await tool.function(ctx)
+
+    async def test_assertions_observe_the_owner_target_and_refuse_missing_measurements(self):
+        policy = BrowserAcceptancePolicy(
+            target_url="https://test.invalid/report", allowed_origins=("https://test.invalid",),
+            scenario="Tab to the retry button.", viewport=BrowserViewport(width=320, height=800),
+            assertions=(BrowserAssertion(kind="focused", role="button", expected="Retry"),
+                        BrowserAssertion(kind="horizontal_overflow", expected="0")),
+        )
+        self.scope.goal_contract = SimpleNamespace(terms=SimpleNamespace(acceptance_policy=policy))
+        ctx = SimpleNamespace(deps=self.scope, workspace=self.workspace)
+        tool = next(t for t in browser_capability(self.database).tools if t.name == "browser_assert")
+        observed = {"url": policy.target_url, "url_truncated": False, "viewport": policy.viewport.model_dump(),
+                    "focused": True, "horizontal_overflow": 0}
+        with patch("taskonaut.browser.agent_request", new=AsyncMock(return_value=observed)) as inspect:
+            result = await tool.function(ctx, tab_id="tab")
+            self.assertTrue(result.return_value["passed"])
+            inspect.assert_awaited_once_with(self.database, self.scope, self.workspace, {
+                "action": "inspect", "tab_id": "tab", "focus_target": {"role": "button", "name": "Retry"},
+            }, writing=False)
+            for change in (None, {"url": "https://test.invalid/unrelated"}, {"url_truncated": True}, {"viewport": None},
+                           {"focused": None}, {"horizontal_overflow": False},
+                           {"viewport": {"width": 1440, "height": 800}}):
+                inspect.side_effect = ToolFailed("Inspection interrupted") if change is None else None
+                inspect.return_value = {**observed, **(change or {})}
+                with self.subTest(change=change), self.assertRaises(ToolFailed):
+                    await tool.function(ctx, tab_id="tab")
+                async with self.database.sessions() as db:
+                    row = await db.scalar(select(Event).where(Event.kind == "browser_assertion"))
+                    receipt = json.loads(self.security.unseal(row.content))
+                    self.assertFalse(receipt["passed"])
+                    self.assertTrue(receipt["refusal"])
+            prefix = policy.target_url.ljust(2048, "a")
+            self.scope.goal_contract.terms.acceptance_policy = policy.model_copy(update={"target_url": prefix})
+            inspect.return_value = {"url": prefix, "viewport": policy.viewport.model_dump(),
+                                    "focused": True, "horizontal_overflow": 0}
+            with self.assertRaisesRegex(ToolFailed, "complete page URL"):
+                await tool.function(ctx, tab_id="tab")
+
+    async def test_keyboard_sequence_and_multi_viewport_receipts_stay_distinct(self):
+        desktop = BrowserViewport(width=1280, height=720)
+        narrow = BrowserViewport(width=320, height=800)
+        binding = BrowserTargetBinding(
+            source_sha="a" * 40, deployment_target="staging-web", deployment_generation=2,
+        )
+        step = BrowserKeyboardStep(key="Tab", role="button", expected="Retry", require_in_view=True)
+        policy = BrowserAcceptancePolicy(
+            target_url="https://test.invalid/report", allowed_origins=("https://test.invalid",),
+            scenario="Verify desktop and narrow keyboard focus.",
+            viewports=(desktop, narrow),
+            target_binding=binding,
+            # A sealed keyboard acceptance declares mutation authority; the
+            # read-only boundary refuses keyboard sequences in its own test.
+            allow_mutations=True,
+            assertions=(
+                BrowserAssertion(kind="keyboard_sequence", steps=(step,)),
+                BrowserAssertion(kind="horizontal_overflow", expected="0"),
+            ),
+        )
+        self.scope.goal_contract = SimpleNamespace(terms=SimpleNamespace(acceptance_policy=policy))
+        ctx = SimpleNamespace(deps=self.scope, workspace=self.workspace)
+        tool = next(t for t in browser_capability(self.database).tools if t.name == "browser_assert")
+        good_keyboard = [{
+            "key": "Tab", "focused": True, "role": "button", "name": "Retry", "focus_geometry_in_view": True,
+        }]
+        observed_desktop = {
+            "url": policy.target_url, "url_truncated": False, "viewport": desktop.model_dump(),
+            "horizontal_overflow": 0, "keyboard_results": good_keyboard,
+        }
+        observed_narrow = {
+            "url": policy.target_url, "url_truncated": False, "viewport": narrow.model_dump(),
+            "horizontal_overflow": 0, "keyboard_results": good_keyboard,
+        }
+        with patch("taskonaut.browser.agent_request", new=AsyncMock(return_value=observed_desktop)) as inspect:
+            first = await tool.function(ctx, tab_id="tab")
+            self.assertTrue(first.return_value["passed"])
+            self.assertTrue(inspect.await_args.kwargs["writing"])
+            self.assertEqual(inspect.await_args.args[3]["keyboard_sequence"], [step.model_dump(mode="json")])
+
+            inspect.return_value = observed_narrow
+            second = await tool.function(ctx, tab_id="tab")
+            self.assertTrue(second.return_value["passed"])
+
+            inspect.return_value = {**observed_narrow, "keyboard_results": None}
+            with self.assertRaisesRegex(ToolFailed, "keyboard sequence"):
+                await tool.function(ctx, tab_id="tab")
+
+            inspect.return_value = observed_narrow
+            self.assertTrue((await tool.function(ctx, tab_id="tab")).return_value["passed"])
+
+            inspect.return_value = {**observed_narrow, "viewport": {"width": 800, "height": 600}}
+            with self.assertRaisesRegex(ToolFailed, "required size"):
+                await tool.function(ctx, tab_id="tab")
+
+        async with self.database.sessions() as db:
+            rows = (await db.scalars(select(Event).where(Event.kind == "browser_assertion"))).all()
+        receipts = [json.loads(self.security.unseal(row.content)) for row in rows]
+        by_viewport = {
+            (r["viewport"]["width"], r["viewport"]["height"]): r
+            for r in receipts if isinstance(r.get("viewport"), dict)
+        }
+        self.assertIn((1280, 720), by_viewport)
+        self.assertIn((320, 800), by_viewport)
+        self.assertTrue(by_viewport[(1280, 720)]["passed"])
+        self.assertTrue(by_viewport[(320, 800)]["passed"])
+        self.assertEqual(by_viewport[(1280, 720)]["target_binding"], binding.model_dump(mode="json"))
+        self.assertEqual(by_viewport[(320, 800)]["target_binding"], binding.model_dump(mode="json"))
+
+    async def test_sealed_read_only_policy_refuses_keyboard_sequence_before_dispatch(self):
+        step = BrowserKeyboardStep(key="Tab", role="button", expected="Retry")
+        acceptance = BrowserAcceptancePolicy(
+            target_url="https://test.invalid/report", allowed_origins=("https://test.invalid",),
+            scenario="Tab to the retry button.",
+            assertions=(BrowserAssertion(kind="keyboard_sequence", steps=(step,)),),
+        )
+        terms = EngineeringGoalTerms(
+            version=1, allowed_targets=("workspace:session",), allowed_effects=("read",),
+            deadline=None, acceptance_phase="research", acceptance_policy=acceptance,
+        )
+        snapshot = GoalContractSnapshot(
+            generation=1, session_id="session", objective="Verify the form", terms=terms,
+        )
+        async with self.database.sessions.begin() as db:
+            db.add(Goal(
+                session_id="session", owner_id="actor", auth_version=1, source_turn_id="turn",
+                objective=self.security.seal("Verify the form"), status="active", generation=1,
+                model="test", grants_key=RunScope("session", "turn", "actor", "test").grants_key,
+                contract_terms=self.security.seal(terms.model_dump_json()),
+            ))
+            db.add(GoalTurn(
+                turn_id="turn", session_id="session", generation=1,
+                contract_snapshot=self.security.seal(snapshot.model_dump_json()), settled=False,
+            ))
+        self.scope.goal_generation = 1
+        self.scope.goal_contract = snapshot
+        ctx = SimpleNamespace(deps=self.scope, workspace=self.workspace)
+        tool = next(t for t in browser_capability(self.database).tools if t.name == "browser_assert")
+        with self.assertRaises(ToolFailed):
+            await tool.function(ctx)
+        # The refusal precedes any guest dispatch, so no key is ever pressed.
+        self.assertEqual(self.commands, [])
+        async with self.database.sessions() as db:
+            row = await db.scalar(select(Event).where(Event.kind == "browser_assertion"))
+            receipt = json.loads(self.security.unseal(row.content))
+        self.assertFalse(receipt["passed"])
+        self.assertIn("keyboard input", receipt["refusal"])
+
+    async def test_explicit_keyboard_assertions_are_not_blocked_without_a_sealed_contract(self):
+        step = BrowserKeyboardStep(key="Tab", role="button", expected="Retry")
+        ctx = SimpleNamespace(deps=self.scope, workspace=self.workspace)
+        tool = next(t for t in browser_capability(self.database).tools if t.name == "browser_assert")
+        observed = {
+            "url": "https://test.invalid/report", "url_truncated": False,
+            "viewport": {"width": 1280, "height": 720},
+            "keyboard_results": [{
+                "key": "Tab", "focused": True, "role": "button", "name": "Retry",
+                "focus_geometry_in_view": False,
+            }],
+        }
+        with patch("taskonaut.browser.agent_request", new=AsyncMock(return_value=observed)) as inspect:
+            result = await tool.function(ctx, assertions=[
+                BrowserAssertion(kind="keyboard_sequence", steps=(step,)),
+            ])
+        self.assertTrue(result.return_value["passed"])
+        self.assertTrue(inspect.await_args.kwargs["writing"])
+        self.assertEqual(inspect.await_args.args[3]["keyboard_sequence"], [step.model_dump(mode="json")])
+
+    async def test_keyboard_sequence_verdict_uses_the_final_post_navigation_url(self):
+        step = BrowserKeyboardStep(key="Enter", role="button", expected="Submit")
+        policy = BrowserAcceptancePolicy(
+            target_url="https://test.invalid/report", allowed_origins=("https://test.invalid",),
+            scenario="Submit the form.",
+            assertions=(BrowserAssertion(kind="keyboard_sequence", steps=(step,)),),
+            allow_mutations=True,
+        )
+        self.scope.goal_contract = SimpleNamespace(terms=SimpleNamespace(acceptance_policy=policy))
+        ctx = SimpleNamespace(deps=self.scope, workspace=self.workspace)
+        tool = next(t for t in browser_capability(self.database).tools if t.name == "browser_assert")
+        observed = {
+            "url": "https://test.invalid/after-submit", "url_truncated": False,
+            "viewport": policy.viewport.model_dump(),
+            "keyboard_results": [{
+                "key": "Enter", "focused": True, "role": "button", "name": "Submit",
+                "focus_geometry_in_view": False,
+            }],
+        }
+        with (
+            patch("taskonaut.browser.agent_request", new=AsyncMock(return_value=observed)),
+            self.assertRaisesRegex(ToolFailed, "not the owner's target"),
+        ):
+            await tool.function(ctx)
+        async with self.database.sessions() as db:
+            row = await db.scalar(select(Event).where(Event.kind == "browser_assertion"))
+            receipt = json.loads(self.security.unseal(row.content))
+        self.assertFalse(receipt["passed"])
+        self.assertEqual(receipt["url"], "https://test.invalid/after-submit")
+
     async def test_unknown_tool_failure_logs_only_class_and_opaque_effect_reference(self):
         secret = "private-exception-url-and-environment-value"
         ctx = SimpleNamespace(deps=self.scope, run_id="run", tool_call_id="call", workspace=self.workspace)

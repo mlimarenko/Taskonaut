@@ -1,7 +1,5 @@
 """A repeated shell delivery observes the original command; it never sends it again."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import hashlib
@@ -165,7 +163,7 @@ class ShellRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_dispatch_persists_the_identity_before_the_command_runs(self):
         await self.reserve()
         result = await self.toolset.call_tool("shell", self.args, self.ctx, self.tool)
-        self.assertIn("PID: 12345", result)
+        self.assertIn("PID: 12345", result.return_value)
         state, receipt = await self.receipt()
         self.assertEqual(state, "pending")
         self.assertEqual(receipt["shell_phase"], "dispatched")

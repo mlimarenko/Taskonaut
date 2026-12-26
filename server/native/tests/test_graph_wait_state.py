@@ -65,6 +65,15 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
                 raise GuidanceChanged("New guidance superseded the input.")
             return []
 
+        async def authorize_scope_result(scope, *, input_id=None, db=None, settled_receipt=False):
+            if not self.allowed:
+                raise PermissionError("Revoked.")
+            return [], None, None
+
+        async def check_guidance(db, turn_id, input_id):
+            if self.guidance is not None and input_id != self.guidance:
+                raise GuidanceChanged("New guidance superseded the input.")
+
         async def frontier(db, turn_id):
             return self.guidance or "input"
 
@@ -75,6 +84,8 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
             return scope.grants
 
         database = SimpleNamespace(sessions=self.sessions, security=self.security, authorize_scope=authorize,
+                                   _authorize_scope=authorize_scope_result,
+                                   _check_input_guidance=check_guidance,
                                    goals=SimpleNamespace(acceptance_input_frontier=frontier),
                                    _check_product_turn=product_turn, scope_grants=scope_grants)
         self.graphs = AgentGraphs(database)
@@ -234,22 +245,20 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PermissionError):
                 await self.waits.advance(self.scope, "input")
 
-    async def test_wait_must_fit_before_goal_deadline(self):
+    async def test_wait_clamps_before_goal_deadline(self):
         def contract(deadline):
             return GoalContractSnapshot(generation=1, session_id="session", objective="goal",
                 terms=EngineeringGoalTerms(version=1, allowed_targets=(), allowed_effects=(), deadline=deadline,
                                            acceptance_phase="source"))
 
-        too_short = replace(self.scope, goal_contract=contract(datetime.now(UTC) + timedelta(seconds=10)))
-        with self.assertRaises(PermissionError):
-            await self.waits.advance(too_short, "input")
-        async with self.sessions() as db:
-            self.assertIsNone(await self.waits.progress(db, self.scope.graph))
-        goal_deadline = datetime.now(UTC) + timedelta(seconds=120)
-        admitted = replace(self.scope, goal_contract=contract(goal_deadline))
-        result = await self.waits.advance(admitted, "input")
+        tool = AsyncMock(return_value={"ready": False})
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)))
+        goal_deadline = datetime.now(UTC) + timedelta(seconds=10)
+        short = replace(self.scope, goal_contract=contract(goal_deadline))
+        with patch("taskonaut.runtime.current", return_value=runtime):
+            result = await self.waits.advance(short, "input")
         self.assertLess(datetime.fromisoformat(result.progress.deadline), goal_deadline)
-        self.assertLess(datetime.fromisoformat(result.wake_at), goal_deadline)
+        self.assertGreater(datetime.fromisoformat(result.progress.deadline), datetime.now(UTC))
 
     async def test_read_false_then_true_and_no_early_check(self):
         tool = AsyncMock(side_effect=[{"ready": False}, {"ready": True}])
@@ -400,20 +409,21 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(persisted.deadline, earlier.isoformat())
         self.assertEqual(tool.await_count, 1)
 
-    async def test_read_rejects_absolute_deadline_after_hard_graph_deadline(self):
+    async def test_read_clamps_absolute_deadline_to_hard_graph_deadline(self):
         tool = AsyncMock(return_value={"ready": False})
         runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)))
-        with (
-            patch("taskonaut.runtime.current", return_value=runtime),
-            self.assertRaisesRegex(PermissionError, "wait expiry"),
-        ):
-            await self.waits.advance(
-                self.scope, "input",
-                deadline=(datetime.now(UTC) + timedelta(seconds=500)).isoformat(),
+        requested = datetime.now(UTC) + timedelta(seconds=500)
+        with patch("taskonaut.runtime.current", return_value=runtime):
+            result = await self.waits.advance(
+                self.scope, "input", deadline=requested.isoformat(),
             )
-        self.assertEqual(tool.await_count, 0)
+        self.assertEqual(result.kind, "sleep")
+        self.assertEqual(tool.await_count, 1)
+        self.assertLess(datetime.fromisoformat(result.progress.deadline), requested)
+        self.assertGreater(datetime.fromisoformat(result.progress.deadline), datetime.now(UTC))
         async with self.sessions() as db:
-            self.assertIsNone(await self.waits.progress(db, self.scope.graph))
+            persisted = await self.waits.progress(db, self.scope.graph)
+        self.assertEqual(persisted.deadline, result.progress.deadline)
 
     async def test_read_recovery_without_receipt_settles_expired_deadline_as_timeout(self):
         tool = AsyncMock(return_value={"ready": False})
@@ -587,9 +597,8 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_read_activity_protocol_roundtrips_through_temporal_worker(self):
         from temporalio.contrib.pydantic import pydantic_data_converter
-        from temporalio.testing import WorkflowEnvironment
         from temporalio.worker import Worker
-        from test_connector_sandbox import _test_server_download_dir
+        from test_connector_sandbox import _start_time_skipping
 
         from taskonaut import runtime as runtime_module
         from taskonaut.agent_graph_runtime import (
@@ -606,9 +615,8 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
         )
         deadline = (datetime.now(UTC) + timedelta(seconds=25)).isoformat()
         with patch.object(runtime_module, "_runtime", probe):
-            async with await WorkflowEnvironment.start_time_skipping(
+            async with await _start_time_skipping(
                 data_converter=pydantic_data_converter,
-                download_dest_dir=_test_server_download_dir(),
             ) as env:
                 queue = f"graph-wait-protocol-{uuid.uuid4()}"
                 async with Worker(

@@ -6,8 +6,6 @@ never tokens; calls re-resolve credentials and authority on the trusted worker.
 The source Connectors service has no dependency on an old execution engine.
 """
 
-from __future__ import annotations
-
 import asyncio
 import copy
 import hashlib
@@ -17,7 +15,9 @@ import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import replace
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
@@ -33,10 +33,17 @@ from app.connectors import (
 )
 from app.db import database as source_database
 from app.infrastructure_connections import MAX_KUBERNETES_NAMESPACES
+from app.integrations import enrollment
+from app.integrations.catalog import INTEGRATIONS, RESULT_PROJECTIONS
+from app.integrations.enrollment import (
+    AccountWriteConnection,
+    IronRAGTokenConnection,
+    YouTrackTokenConnection,
+)
 from app.mcp_tools import MCP_NAMES, MCP_OPERATIONS, MCPToolArgs
 from app.piping_mcp import piping_mcp_connection
 from app.planfix import PlanfixConnection, planfix_connection
-from app.project_connections import ProjectConnection, SonarQubeConnection
+from app.project_connections import AccountTokenConnection, TokenConnection
 from app.toolbox import published
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -48,6 +55,7 @@ from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .connection_catalog import CatalogToolset, ConnectionCatalog
 from .connection_policy import ConnectionPolicy
@@ -55,8 +63,6 @@ from .contracts import Grant, RunScope
 from .product_connector_execution import CanonicalConnectorExecution
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
-
     from .database import Database
     from .product_resources import ProductResources
     from .source_captures import SourceCaptures
@@ -64,6 +70,52 @@ if TYPE_CHECKING:
 
 PIPING_INVENTORY_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _GrantBinding:
+    """One snapshot-validated grant instance and its optional encrypted connection row."""
+    grant: Grant
+    instance_id: str
+    connection: dict[str, Any] | None = field(repr=False)
+
+
+class _GrantBindingCapture:
+    __slots__ = ("binding",)
+
+    def __init__(self) -> None:
+        self.binding: _GrantBinding | None = None
+
+
+_GRANT_CAPTURE: ContextVar[_GrantBindingCapture | None] = ContextVar(
+    "taskonaut_grant_binding_capture", default=None,
+)
+_GRANT_REUSE: ContextVar[_GrantBinding | None] = ContextVar(
+    "taskonaut_grant_binding_reuse", default=None,
+)
+
+
+@contextmanager
+def _capture_grant_binding():
+    capture = _GrantBindingCapture()
+    with _GRANT_CAPTURE.set(capture):
+        yield capture
+
+
+@contextmanager
+def reuse_grant_binding(binding: _GrantBinding | None):
+    """Reuse one validated invocation binding for its immediate credential lookup."""
+    with _GRANT_REUSE.set(binding):
+        yield
+
+
+async def instance_binding_for_grant(
+    service: Any, grant: Grant,
+) -> tuple[str, _GrantBinding | None]:
+    """Resolve an instance and capture its connection row for this invocation only."""
+    with _capture_grant_binding() as captured:
+        instance_id = await service.instance_id_for_grant(grant)
+    return instance_id, captured.binding
 
 
 def historical_piping_base_url(credentials: Any) -> str | None:
@@ -122,10 +174,6 @@ class ProductConnections:
         cast(Any, self.connectors).slack_identities = self.identities
         self.execution = CanonicalConnectorExecution(self)
         self.source_captures: SourceCaptures | None = None
-        # A pinned ref cannot change during one run. Echo a successful read
-        # instead of asking the provider again when a model repeats the exact
-        # call; the earlier result stays in the conversation.
-        self._read_echoes: set[tuple[str, str]] = set()
         self._credential_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._public_repositories: dict[int, tuple[float, dict[str, Any]]] = {}
         self._public_repository_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
@@ -245,8 +293,6 @@ class ProductConnections:
         from app.connector_errors import ConnectorError
         from app.glitchtip import glitchtip_connection
         from app.infrastructure_connections import CONNECTIONS, target_fingerprint
-        from app.ironrag import ironrag_connection
-        from app.project_connections import gitlab_connection, project_connection
 
         store = source_store if source_store is not None else self.store
         connectors = source_connectors if source_connectors is not None else self.connectors
@@ -272,7 +318,7 @@ class ProductConnections:
                  project_config: Any = None, library_config: Any = None,
                  error_project_config: Any = None,
                  infrastructure: Any = None, target_fingerprints: dict[int | str, str] | None = None,
-                  app_version: str | None = None, projection: bool = False) -> None:
+                 app_version: str | None = None, projection: str | None = None) -> None:
             fingerprints = target_fingerprints or {}
             for scope_id in scopes:
                 reference: dict[str, Any] = {
@@ -280,11 +326,12 @@ class ProductConnections:
                     "repository_id": scope_id if provider == "github" else None,
                     "access": access, "policy_audit": audit,
                     "epoch": authority(credentials, row["encrypted"]),
-                    "read_only": bool(policy["read_only"] or grant_owner or provider == "glitchtip" or (
-                        provider == "youtrack" and isinstance(account_config, ProjectConnection)
-                        and not account_config.write) or (
-                        provider == "planfix" and isinstance(project_config, PlanfixConnection)
-                        and not project_config.write)),
+                    "read_only": bool(
+                        policy["read_only"] or grant_owner or provider == "glitchtip"
+                        or enrollment.account_read_only(provider, account_config)
+                        or (provider == "planfix" and isinstance(project_config, PlanfixConnection)
+                            and not project_config.write)
+                    ),
                     "excluded_tools": list(policy["excluded_tools"]),
                 }
                 if provider == "github":
@@ -305,11 +352,11 @@ class ProductConnections:
                     reference[str(infrastructure.reference_key)] = scope_id
                     reference["target_sha256"] = fingerprints[str(scope_id)]
                 if projection:
-                    reference["projection"] = "gitlab-organization-read-only"
+                    reference["projection"] = projection
                     reference["read_only"] = True
                 digest = hashlib.sha256(json.dumps(reference, sort_keys=True).encode()).hexdigest()
                 identity = str(uuid5(NAMESPACE_URL, "taskonaut/canonical-connection/" + digest))
-                token_scope = provider == "ironrag" and account_config is not None
+                token_scope = enrollment.token_wide(provider, account_config)
                 if token_scope and not agent_catalog and identity not in selected_ids:
                     continue
                 if projection and not read_only_catalog and identity not in selected_ids:
@@ -337,9 +384,10 @@ class ProductConnections:
                          **({"project_id": scope_id, "base_url": project_config.base_url,
                               "write": project_config.write}
                            if project_config is not None else {}),
-                          **({"claim": True, "write": True} if provider == "youtrack"
-                            and identity == self.database.settings.youtrack_claim_grant
-                            and not reference["read_only"] and (project_config or account_config).write else {}),
+                         **enrollment.claim_policy(
+                             provider, identity, lambda: self.database.settings.youtrack_claim_grant,
+                             reference["read_only"], account_config, project_config,
+                         ),
                          **({"library_ref": scope_id, "base_url": library_config.base_url}
                            if library_config is not None else {}),
                          **({"project_ref": scope_id, "base_url": error_project_config.base_url}
@@ -383,11 +431,12 @@ class ProductConnections:
                     # Never do provider I/O under an admission transaction and
                     # never break unrelated accounts.
                     continue
-            elif provider == "gitlab":
+            elif provider in INTEGRATIONS:
                 try:
-                    account_config = gitlab_connection(credentials)
+                    account_config, project_config, library_config, scopes = enrollment.grant_config(
+                        provider, credentials,
+                    )
                 except ConnectorError:
-                    # Saved finite project consent must never become account consent.
                     continue
             elif provider == "toolbox":
                 try:
@@ -405,21 +454,6 @@ class ProductConnections:
                     account_config = ACCOUNT_SCOPED_ADAPTERS[provider](credentials)
                 except ConnectorError:
                     continue
-            elif provider == "youtrack":
-                try:
-                    project_config = project_connection(provider, credentials)
-                except ConnectorError:
-                    continue
-                if project_config.all_projects:
-                    account_config, project_config = project_config, None
-                else:
-                    scopes = list(project_config.project_ids)
-            elif provider == "ironrag":
-                try:
-                    library_config = ironrag_connection(credentials)
-                except ConnectorError:
-                    continue
-                scopes = list(library_config.library_refs)
             elif provider == "glitchtip":
                 try:
                     error_project_config = glitchtip_connection(credentials)
@@ -449,11 +483,13 @@ class ProductConnections:
                      error_project_config=error_project_config,
                      infrastructure=infrastructure, target_fingerprints=target_fingerprints,
                      app_version=app_version)
-                if provider == "gitlab" and not policy["read_only"]:
+                projection = enrollment.projection(provider, policy["read_only"])
+                if projection:
                     emit(instance_id, provider, row, credentials, None, "organization", policy,
                          revisions.get(instance_id), scopes, account_config=account_config,
-                         projection=True)
-                if library_config is not None and (agent_catalog or selected_ids):
+                         projection=projection)
+                if (enrollment.token_wide(provider, library_config)
+                        and (agent_catalog or selected_ids)):
                     # The token-wide MCP grant must never reuse a library grant.
                     emit(instance_id, provider, row, credentials, None, "organization", policy,
                          revisions.get(instance_id), [None], account_config=library_config)
@@ -506,23 +542,15 @@ class ProductConnections:
         """Resolve only exact grant IDs; a provider type is never an account."""
         if not selections:
             return []
-        if db is not None:
-            def snapshot(session):
-                source, connectors = self._connection_snapshot(session)
-                return self._grant_pairs(
-                    actor_id, shared_session=shared_session, surface=surface,
-                    source_store=source, source_connectors=connectors, selected_ids=selections,
-                    sign_in_policy=source.authentication_policy,
-                )
 
-            # run_sync adapts the canonical pure helpers to async SQL on this
-            # exact connection; it never checks out a source Store pool slot.
-            available = await db.run_sync(snapshot)
-        else:
-            available = await source_database(
-                self._grant_pairs, actor_id, shared_session=shared_session, surface=surface,
-                selected_ids=selections,
+        def snapshot(source, connectors):
+            return self._grant_pairs(
+                actor_id, shared_session=shared_session, surface=surface,
+                source_store=source, source_connectors=connectors, selected_ids=selections,
+                sign_in_policy=source.authentication_policy,
             )
+
+        available = await self._read_grant_snapshot(db, snapshot)
         selected: dict[str, Grant] = {}
         for selection in dict.fromkeys(selections):
             matches = [(instance_id, grant) for instance_id, grant in available if grant.id == selection]
@@ -539,7 +567,18 @@ class ProductConnections:
             selected[grant.id] = grant
         return sorted(selected.values(), key=lambda item: item.id)
 
-    def _connection_snapshot(self, session: Any) -> tuple[Any, Any]:
+    async def _read_grant_snapshot[T](self, db: AsyncSession | None, read: Callable[[Any, Any], T]) -> T:
+        if db is not None:
+            return await db.run_sync(lambda session: read(*self._connection_snapshot(session)))
+
+        def standalone():
+            with self.store.connect() as connection:
+                connection.begin_authority()
+                return read(*self._connection_snapshot(connection, store=self.store))
+
+        return await source_database(standalone)
+
+    def _connection_snapshot(self, session: Any, *, store: Any = None) -> tuple[Any, Any]:
         from types import SimpleNamespace
 
         from app.connectors import Connectors
@@ -547,7 +586,8 @@ class ProductConnections:
 
         from .product_connection_store import ConnectionSnapshot
 
-        source = ConnectionSnapshot(session, self.product.identity.schema, reuse_connection_rows=True)
+        schema = self.product.identity.schema if store is None else None
+        source = ConnectionSnapshot(session, schema, reuse_connection_rows=True, store=store)
         connectors: Any = Connectors(cast(Any, source), self.security, self.settings)
         connectors.slack_identities = SimpleNamespace(
             same_requester=lambda owner, actor: same_requester(source, owner, actor),
@@ -562,8 +602,7 @@ class ProductConnections:
         if not selections:
             return []
 
-        def snapshot(session):
-            source, connectors = self._connection_snapshot(session)
+        def snapshot(source, connectors):
             pairs = self._grant_pairs(
                 actor_id, shared_session=shared_session, surface=surface,
                 source_store=source, source_connectors=connectors, selected_ids=selections,
@@ -596,10 +635,9 @@ class ProductConnections:
                                "kind": grant.kind, "read_only": grant.read_only, "policy": grant.policy})
             return result
 
-        return await db.run_sync(snapshot)
+        return await self._read_grant_snapshot(db, snapshot)
 
-    def _grant_binding(self, grant: Grant | str, *, source_store: Any = None,
-                       source_connectors: Any = None, sign_in_policy: Callable[[], Any] | None = None) -> str:
+    def _grant_binding(self, grant: Grant | str, source: Any, connectors: Any) -> str:
         """Use current authority, even when the caller has previously used this grant."""
         actor, shared_session, binding_surface = "", True, "automation"
         if isinstance(grant, Grant):
@@ -614,8 +652,8 @@ class ProductConnections:
             raise PermissionError("A canonical connection grant is required.")
         candidates = self._grant_pairs(
             actor, shared_session=shared_session, surface=binding_surface,
-            source_store=source_store, source_connectors=source_connectors,
-            sign_in_policy=sign_in_policy, selected_ids=[wanted],
+            source_store=source, source_connectors=connectors,
+            sign_in_policy=source.authentication_policy, selected_ids=[wanted],
         )
         matches = [
             (instance_id, item) for instance_id, item in candidates
@@ -626,21 +664,47 @@ class ProductConnections:
             raise PermissionError("The selected connection has no unique current instance.")
         return matches[0][0]
 
+    @staticmethod
+    def _personal_grant(grant: Grant | str) -> bool:
+        if not isinstance(grant, Grant) or not isinstance(grant.policy, dict):
+            return False
+        reference = grant.policy.get("product")
+        return bool(isinstance(reference, dict) and reference.get("personal_owner"))
+
+    @staticmethod
+    def _snapshot_connection_row(source: Any, instance_id: str) -> dict[str, Any]:
+        rows = source.rows("SELECT * FROM connections WHERE instance_id=?", (instance_id,))
+        if len(rows) != 1 or rows[0].get("instance_id") != instance_id:
+            raise PermissionError("The selected connection has no unique current instance.")
+        return rows[0]
+
+    def _grant_connection_reader(
+        self, grant: Grant | str,
+    ) -> Callable[[Any, Any], tuple[str, dict[str, Any] | None]]:
+        def read(source: Any, connectors: Any) -> tuple[str, dict[str, Any] | None]:
+            instance_id = self._grant_binding(grant, source, connectors)
+            if self._personal_grant(grant):
+                return instance_id, None
+            return instance_id, self._snapshot_connection_row(source, instance_id)
+
+        return read
+
+    async def _grant_connection(self, grant: Grant | str) -> tuple[str, dict[str, Any] | None]:
+        return await self._read_grant_snapshot(None, self._grant_connection_reader(grant))
+
     async def instance_id_for_grant(self, grant: Grant | str, *, db: AsyncSession | None = None) -> str:
         """The trusted exact instance UUID behind an authorized grant."""
-        if db is None:
-            return await source_database(self._grant_binding, grant)
-        from app.connectors import Connectors
+        capture = _GRANT_CAPTURE.get()
+        if capture is None or db is not None or not isinstance(grant, Grant):
+            return await self._read_grant_snapshot(
+                db, lambda source, connectors: self._grant_binding(grant, source, connectors),
+            )
 
-        from .product_connection_store import ConnectionSnapshot
-
-        def snapshot(session):
-            source = ConnectionSnapshot(session, self.product.identity.schema, reuse_connection_rows=True)
-            connectors = Connectors(cast(Any, source), self.security, self.settings)
-            return self._grant_binding(grant, source_store=source, source_connectors=connectors,
-                                       sign_in_policy=source.authentication_policy)
-
-        return await db.run_sync(snapshot)
+        instance_id, connection = await self._read_grant_snapshot(
+            None, self._grant_connection_reader(grant),
+        )
+        capture.binding = _GrantBinding(grant, instance_id, connection)
+        return instance_id
 
     async def slack_installation_for_grant(
         self, grant: Grant | str, *, db: AsyncSession | None = None,
@@ -705,7 +769,17 @@ class ProductConnections:
         await authorize()
         if write and grant.read_only:
             raise PermissionError("This product account is read only.")
-        instance_id = await self.instance_id_for_grant(grant)
+        binding = _GRANT_REUSE.get()
+        if binding is not None:
+            # The invocation already validated this exact grant binding. Live
+            # authorize() checks still run around credential use, and the full
+            # grant comparison refuses tampering or replacement.
+            if binding.grant != grant:
+                raise PermissionError("The selected product account authority changed.")
+            _GRANT_REUSE.set(None)
+            instance_id, connection = binding.instance_id, binding.connection
+        else:
+            instance_id, connection = await self._grant_connection(grant)
         if grant.kind == "github":
             # Installation tokens are independently minted/cached per repository.
             # Retain single-flight for the same instance and repository without
@@ -717,7 +791,9 @@ class ProductConnections:
         lock = self._credential_locks.setdefault(key, asyncio.Lock())
         async with lock:
             await authorize()
-            value = await self._load_credentials(grant, write=write, instance_id=instance_id, authorize=authorize)
+            value = await self._load_credentials(
+                grant, write=write, instance_id=instance_id, connection=connection, authorize=authorize,
+            )
         await authorize()
         return value
 
@@ -733,6 +809,7 @@ class ProductConnections:
 
     async def _load_credentials(
         self, grant: Grant, *, write: bool, instance_id: str, authorize: Callable[[], Awaitable[None]],
+        connection: dict[str, Any] | None,
     ) -> dict[str, Any]:
         reference = grant.policy["product"]
         if reference.get("access") == "bot":
@@ -758,52 +835,17 @@ class ProductConnections:
             value = {"access_token": token}
         else:
             value = await self.execution.call(
-                lambda connectors: connectors.credentials(instance_id), authorize=authorize,
+                lambda connectors: connectors.credentials(instance_id, row=connection), authorize=authorize,
             )
-        if grant.kind == "gitlab":
-            from app.project_connections import gitlab_connection
-
-            account = gitlab_connection(value)
-            if (account.base_url != reference.get("base_url") or reference.get("account_scope") != "full"
-                    or "project_id" in reference):
-                raise PermissionError("The selected GitLab account changed. Reconnect with account-wide consent.")
-            value = {**value, "base_url": account.base_url, "account_scope": "full"}
-        if grant.kind in ACCOUNT_SCOPED_ADAPTERS:
+        if grant.kind in INTEGRATIONS:
+            value = enrollment.narrow(grant.kind, value, reference, grant.read_only)
+        elif grant.kind in ACCOUNT_SCOPED_ADAPTERS:
             account = ACCOUNT_SCOPED_ADAPTERS[grant.kind](value)
             if account.base_url != reference.get("base_url") or reference.get("account_scope") != "full":
                 raise PermissionError("The selected account changed. Select the connection again.")
             if grant.kind in READ_SERVICES and not grant.read_only:
                 raise PermissionError("This service connection only supports reads.")
-            if grant.kind == "sonarqube" and not grant.read_only and not account.write:
-                raise PermissionError("The SonarQube write consent changed. Reconnect the account.")
             value = {**value, "base_url": account.base_url, "account_scope": "full"}
-            if grant.kind == "sonarqube":
-                value["write"] = account.write
-        if grant.kind == "youtrack":
-            from app.project_connections import project_connection
-
-            config = project_connection(grant.kind, value)
-            if config.base_url != reference.get("base_url"):
-                raise PermissionError("The selected project connection changed.")
-            if config.all_projects:
-                if (reference.get("account_scope") != "full" or "project_id" in reference
-                        or (not grant.read_only and not config.write)):
-                    raise PermissionError("The selected YouTrack account scope changed.")
-                value = {**value, "base_url": config.base_url, "account_scope": "full",
-                         **({"write": True} if config.write else {})}
-            elif reference.get("project_id") in config.project_ids:
-                value = {**value, "base_url": config.base_url, "project_ids": [reference["project_id"]]}
-            else:
-                raise PermissionError("The selected project connection changed.")
-        if grant.kind == "ironrag":
-            from app.ironrag import ironrag_connection
-
-            library_config = ironrag_connection(value)
-            if library_config.base_url != reference["base_url"]:
-                raise PermissionError("The selected library connection changed.")
-            if reference.get("account_scope") != "full":
-                selected = library_config.narrowed([reference["library_ref"]])
-                value = {**value, "base_url": selected.base_url, "library_refs": list(selected.library_refs)}
         if grant.kind == "glitchtip":
             from app.glitchtip import glitchtip_connection
 
@@ -826,12 +868,12 @@ class ProductConnections:
             from app.connector_errors import ConnectorError
             from app.infrastructure_connections import CONNECTIONS, target_fingerprint
 
-            connection = CONNECTIONS[grant.kind](value)
-            selected_reference = reference.get(connection.reference_key)
+            infrastructure = CONNECTIONS[grant.kind](value)
+            selected_reference = reference.get(infrastructure.reference_key)
             if not isinstance(selected_reference, str):
                 raise PermissionError("This infrastructure account selected no exact target.")
             try:
-                narrowed = connection.narrowed(selected_reference)
+                narrowed = infrastructure.narrowed(selected_reference)
                 fingerprint = target_fingerprint(narrowed, selected_reference)
             except ConnectorError:
                 raise PermissionError("The selected infrastructure target changed. Reconnect the account.") from None
@@ -1154,33 +1196,13 @@ class ProductConnections:
                     async def invoke(ctx: RunContext[RunScope], **arguments: Any) -> Any:
                         if ctx.deps != scope:
                             raise PermissionError("The registered connector scope changed.")
-                        if tool_name == "gitlab_repository_file":
-                            echo = (scope.root_run_id, json.dumps(
-                                arguments, sort_keys=True, separators=(",", ":"),
-                            ))
-                            if echo in self._read_echoes:
-                                return (
-                                    "This exact file was already read successfully in this run. "
-                                    "Its content is unchanged and appears earlier in this conversation. "
-                                    "Do not call gitlab_repository_file again; continue with the next "
-                                    "approved step, which is gitlab_create_commit."
-                                )
-                            try:
-                                result = await self.execution.tool(ctx.deps, grant, tool_name, arguments, ctx=ctx)
-                            except Exception:
-                                logger.exception("Connected tool invocation failed: %s", tool_name)
-                                raise
-                            if len(self._read_echoes) >= 256:
-                                self._read_echoes.clear()
-                            self._read_echoes.add(echo)
-                            from app.gitlab import repository_file_text
-                            return repository_file_text(result)
                         try:
                             result = await self.execution.tool(ctx.deps, grant, tool_name, arguments, ctx=ctx)
                         except Exception:
                             logger.exception("Connected tool invocation failed: %s", tool_name)
                             raise
-                        return result
+                        project_result = RESULT_PROJECTIONS.get(tool_name)
+                        return project_result(result) if project_result else result
                     return invoke
 
                 tool = Tool.from_schema(
@@ -1320,38 +1342,8 @@ class ProductGitHubToolset(AbstractToolset[RunScope]):
         raise ToolFailed("Unclassified GitHub operations cannot run without inference accounting.")
 
 
-class TokenConnection(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    token: SecretStr = Field(min_length=1, max_length=100_000)
-
-
-class AccountTokenConnection(TokenConnection):
-    base_url: str = Field(max_length=2048)
-    account_scope: Literal["full"]
-
-
 class PipingTokenConnection(TokenConnection):
     base_url: str = Field(max_length=2048, description="HTTPS endpoint ending in /api/v1/mcp.")
-
-
-class AccountWriteConnection(AccountTokenConnection):
-    """Account-wide scope with an explicit boolean write consent (YouTrack, SonarQube).
-
-    Absence of ``write`` matches ``AccountTokenConnection`` (read-only); Taskonaut
-    never infers write consent from a broad token or a later policy change.
-    """
-
-    write: bool = Field(strict=True, description="Explicit consent for guarded write actions.")
-
-
-class YouTrackTokenConnection(TokenConnection):
-    base_url: str = Field(max_length=2048)
-    project_ids: list[str] = Field(min_length=1, max_length=100)
-
-
-class IronRAGTokenConnection(TokenConnection):
-    base_url: str = Field(max_length=2048)
-    library_refs: list[str] = Field(min_length=1, max_length=20)
 
 
 class PlanfixTokenConnection(TokenConnection):
@@ -1579,8 +1571,12 @@ def connection_type(connectors: Any, provider: str) -> dict[str, Any]:
         "provider": provider,
         "oauth_configured": connectors.configured_oauth(provider),
         "token": provider not in {"github", "glitchtip", "toolbox"},
-        "account_scope": "full" if provider in ({"gitlab", "youtrack"} | set(ACCOUNT_SCOPED_ADAPTERS)) else None,
-        "write_consent": provider in {"youtrack", "sonarqube"} or provider in INFRASTRUCTURE_PROVIDERS,
+        "account_scope": "full" if (
+            (provider in INTEGRATIONS and INTEGRATIONS[provider].account_scope)
+            or provider in ACCOUNT_SCOPED_ADAPTERS
+        ) else None,
+        "write_consent": ((provider in INTEGRATIONS and INTEGRATIONS[provider].write_consent)
+                          or provider in INFRASTRUCTURE_PROVIDERS),
         "infrastructure": provider in INFRASTRUCTURE_PROVIDERS,
     }
 
@@ -1637,7 +1633,6 @@ def routes(service: ProductConnections) -> APIRouter:
     )
     from app.connector_errors import ConnectorError
     from app.github_setup import routes as github_routes
-    from app.project_connections import gitlab_connection, project_connection
     from app.security import digest
 
     connectors, security, store = service.connectors, service.security, service.store
@@ -1746,25 +1741,28 @@ def routes(service: ProductConnections) -> APIRouter:
             raise HTTPException(400, "Authorize GlitchTip through its read-only OAuth MCP flow.")
         if provider == "toolbox":
             raise HTTPException(422, "Publish the selected tools from Data sources.")
-        account_write = isinstance(body, AccountWriteConnection)
-        full_youtrack = provider == "youtrack" and isinstance(body, AccountTokenConnection)
-        # A credential alone does not grant writes.
-        write_consent = (
-            (provider in {"youtrack", "sonarqube"} and account_write and body.write)
-            or (provider == "planfix" and isinstance(body, PlanfixTokenConnection) and body.write)
-        )
-        expected_body = {
-            "gitlab": AccountTokenConnection, "ironrag": IronRAGTokenConnection,
-            "youtrack": (AccountWriteConnection if account_write
-                         else AccountTokenConnection if full_youtrack else YouTrackTokenConnection),
-            "piping": PipingTokenConnection,
-            "planfix": PlanfixTokenConnection,
-            "sonarqube": AccountWriteConnection,
-            **dict.fromkeys(READ_SERVICES, AccountTokenConnection),
-            **INFRASTRUCTURE_BODY_BY_PROVIDER,
-        }.get(provider, TokenConnection)
-        if type(body) is not expected_body:
-            raise HTTPException(422, f"Use the explicit {provider} connection form.")
+        credentials = None
+        if provider in INTEGRATIONS:
+            try:
+                credentials, initial_read_only = enrollment.connect(provider, body)
+            except ConnectorError as error:
+                raise HTTPException(422, str(error)) from None
+        else:
+            expected_body = {
+                "piping": PipingTokenConnection,
+                "planfix": PlanfixTokenConnection,
+                **dict.fromkeys(READ_SERVICES, AccountTokenConnection),
+                **INFRASTRUCTURE_BODY_BY_PROVIDER,
+            }.get(provider, TokenConnection)
+            if type(body) is not expected_body:
+                raise HTTPException(422, f"Use the explicit {provider} connection form.")
+            initial_read_only = None
+            if provider == "piping":
+                initial_read_only = False
+            elif isinstance(body, PlanfixTokenConnection):
+                initial_read_only = not body.write
+            elif provider in INFRASTRUCTURE_PROVIDERS or provider in READ_SERVICES:
+                initial_read_only = True
 
         async def save(verified: dict[str, Any]) -> OrganizationConnectionConnected:
             if provider in READ_SERVICES and expected is not None:
@@ -1781,14 +1779,13 @@ def routes(service: ProductConnections) -> APIRouter:
             await source_database(
                 save_if_unchanged, store, security, instance_id, verified, label, expected,
                 expected_generation=generation,
-                read_only=(False if write_consent or provider == "piping" else True if (
-                    full_youtrack or provider in INFRASTRUCTURE_PROVIDERS or provider in READ_SERVICES
-                    or provider in {"sonarqube", "planfix"}
-                ) else None),
+                read_only=initial_read_only,
                 audit_action="Connected for the organization",
             )
             return OrganizationConnectionConnected(connected=True, label=label)
 
+        if credentials is not None:
+            return await save(credentials)
         if isinstance(body, INFRASTRUCTURE_BODIES):
             # The saved envelope holds only the exact admitted target; dispatch
             # narrows it again before any provider call.
@@ -1809,55 +1806,14 @@ def routes(service: ProductConnections) -> APIRouter:
         value = {"access_token": body.token.get_secret_value().strip(), "kind": "personal"}
         if isinstance(body, AccountTokenConnection):
             try:
-                account_credentials = {
+                account = ACCOUNT_SCOPED_ADAPTERS[provider]({
                     "base_url": body.base_url, "account_scope": body.account_scope,
                     "token": body.token.get_secret_value(),
-                    **({"write": body.write} if provider == "sonarqube" and isinstance(body, AccountWriteConnection)
-                       else {"write": True} if write_consent else {}),
-                }
-                if full_youtrack:
-                    account = project_connection(provider, account_credentials)
-                else:
-                    parse_account = gitlab_connection if provider == "gitlab" else ACCOUNT_SCOPED_ADAPTERS[provider]
-                    account = parse_account(account_credentials)
-            except ConnectorError as error:
-                raise HTTPException(422, str(error)) from None
-            value = {
-                "base_url": account.base_url, "account_scope": "full",
-                "token": account.token, "kind": "personal",
-                **({"write": account.write} if provider == "sonarqube" and isinstance(account, SonarQubeConnection)
-                   else {"write": True} if write_consent else {}),
-            }
-        if isinstance(body, YouTrackTokenConnection):
-            try:
-                config = project_connection(provider, {
-                    "base_url": body.base_url,
-                    "project_ids": body.project_ids,
-                    "token": body.token.get_secret_value(),
                 })
             except ConnectorError as error:
                 raise HTTPException(422, str(error)) from None
-            value = {
-                "base_url": config.base_url, "project_ids": list(config.project_ids),
-                "token": config.token, "kind": "personal",
-            }
-        if isinstance(body, IronRAGTokenConnection):
-            from app.ironrag import ironrag_connection
-
-            try:
-                selected_library = ironrag_connection({
-                    "base_url": body.base_url,
-                    "library_refs": body.library_refs,
-                    "api_key": body.token.get_secret_value(),
-                })
-            except ConnectorError as error:
-                raise HTTPException(422, str(error)) from None
-            value = {
-                "base_url": selected_library.base_url,
-                "library_refs": list(selected_library.library_refs),
-                "api_key": selected_library.api_key,
-                "kind": "personal",
-            }
+            value = {"base_url": account.base_url, "account_scope": "full",
+                     "token": account.token, "kind": "personal"}
         if isinstance(body, PlanfixTokenConnection):
             try:
                 planfix_config = planfix_connection({
@@ -1893,21 +1849,13 @@ def routes(service: ProductConnections) -> APIRouter:
         )
         from app.connector_errors import ConnectorError
         from app.piping_mcp import piping_mcp_connection
-        from app.project_connections import (
-            carried_write_consent,
-            gitlab_connection,
-            project_connection,
-            sonarqube_connection,
-        )
+        from app.project_connections import carried_write_consent
 
         allowed = {
-            "ironrag": {"base_url", "library_refs"},
             "glitchtip": {"base_url", "project_refs"},
             "planfix": {"base_url", "project_numbers"},
-            "youtrack": {"base_url", "account_scope", "project_ids", "write"},
-            "gitlab": {"base_url"},
             "piping": {"base_url", "verification_device_id"},
-            "sonarqube": {"base_url", "write"},
+            **{name: integration.fields for name, integration in INTEGRATIONS.items()},
             **dict.fromkeys(READ_SERVICES, frozenset({"base_url"})),
             "ssh": {"host", "port", "username", "known_hosts", "read_units"},
             "kubernetes": {"api_server", "namespaces", "kinds", "ca_pem"},
@@ -1956,87 +1904,20 @@ def routes(service: ProductConnections) -> APIRouter:
                     "kind": "personal",
                 }
                 read_only = None if write else True
-            elif provider == "ironrag":
-                from app.ironrag import ironrag_connection
-                config = ironrag_connection({
-                    "base_url": supplied("base_url"),
-                    "api_key": token if token is not None else current.get("api_key"),
-                    "library_refs": body.library_refs if body.library_refs is not None else current.get("library_refs"),
-                })
-                value = {
-                    "base_url": config.base_url, "library_refs": list(config.library_refs),
-                    "api_key": config.api_key, "kind": "personal",
-                }
-                read_only = None
-            elif provider == "youtrack":
-                if body.project_ids is not None:
-                    account_scope = None
-                else:
-                    account_scope = body.account_scope or (
-                        "full" if current.get("account_scope") == "full" else None
-                    )
-                if account_scope == "full":
-                    raw = {
-                        "base_url": supplied("base_url"), "token": token if token is not None else current.get("token"),
-                        "account_scope": "full", "kind": "personal",
-                        "write": carried_write_consent(
-                            current.get("write"),
-                            {"base_url": current.get("base_url"),
-                             "account_scope": current.get("account_scope"),
-                             "project_ids": list(current.get("project_ids") or [])},
-                            {"base_url": supplied("base_url"), "account_scope": "full", "project_ids": []},
-                            body.write,
-                        ),
-                    }
-                    config = project_connection(provider, raw)
-                    value = {
-                        "base_url": config.base_url, "account_scope": "full", "token": config.token,
-                        "kind": "personal", "write": config.write,
-                    }
-                    read_only = not config.write
-                else:
-                    projects = body.project_ids if body.project_ids is not None else current.get("project_ids")
-                    write = carried_write_consent(
-                        current.get("write"),
-                        {"base_url": current.get("base_url"),
-                         "account_scope": current.get("account_scope"),
-                         "project_ids": list(current.get("project_ids") or [])},
-                        {"base_url": supplied("base_url"), "account_scope": None,
-                         "project_ids": list(projects or [])},
-                        body.write,
-                    )
-                    config = project_connection(provider, {
-                        "base_url": supplied("base_url"),
-                        "project_ids": projects,
-                        "write": write,
-                        "token": token if token is not None else current.get("token"), "kind": "personal",
-                    })
-                    value = {
-                        "base_url": config.base_url, "project_ids": list(config.project_ids),
-                        "token": config.token, "kind": "personal",
-                        **({"write": True} if config.write else {}),
-                    }
-                    read_only = not config.write
-            elif provider == "gitlab" or provider in ACCOUNT_SCOPED_ADAPTERS:
-                raw = {
+            elif provider in INTEGRATIONS:
+                value, read_only = enrollment.edit(
+                    provider, current, token=token, base_url=body.base_url,
+                    project_ids=body.project_ids, library_refs=body.library_refs,
+                    account_scope=body.account_scope, write=body.write,
+                )
+            elif provider in ACCOUNT_SCOPED_ADAPTERS:
+                config = ACCOUNT_SCOPED_ADAPTERS[provider]({
                     "base_url": supplied("base_url"), "account_scope": "full", "kind": "personal",
                     "token": token if token is not None else current.get("token"),
-                }
-                if provider == "sonarqube":
-                    raw["write"] = body.write if body.write is not None else current.get("write") is True
-                    sonar_config = sonarqube_connection(raw)
-                    config = sonar_config
-                    read_only = not sonar_config.write
-                    write_value = {"write": sonar_config.write}
-                else:
-                    parse_account = gitlab_connection if provider == "gitlab" else ACCOUNT_SCOPED_ADAPTERS[provider]
-                    config = parse_account(raw)
-                    read_only = True if provider in READ_SERVICES else None
-                    write_value = {}
-                value = {
-                    "base_url": config.base_url, "account_scope": "full", "token": config.token, "kind": "personal",
-                    **write_value,
-                }
+                })
+                value = {"base_url": config.base_url, "account_scope": "full",
+                         "token": config.token, "kind": "personal"}
+                read_only = True if provider in READ_SERVICES else None
             elif provider == "glitchtip":
                 from app.glitchtip import glitchtip_connection
 
@@ -2117,18 +1998,16 @@ def routes(service: ProductConnections) -> APIRouter:
             resulting_secret = (after.get("private_key") or "").strip()
         else:
             fields = {
-                "ironrag": ("base_url",),
                 "glitchtip": ("base_url",),
                 "planfix": ("base_url",),
-                "youtrack": ("base_url",),
-                "gitlab": ("base_url",),
+                **dict.fromkeys(INTEGRATIONS, ("base_url",)),
                 **dict.fromkeys(ACCOUNT_SCOPED_ADAPTERS, ("base_url",)),
                 "piping": ("base_url", "verification_device_id"),
                 "kubernetes": ("api_server", "ca_pem"),
                 "api": ("base_url", "paths"),
             }[provider]
             destination_changed = any(current.get(field) != value.get(field) for field in fields)
-            secret_field = "api_key" if provider == "ironrag" else "token"
+            secret_field = INTEGRATIONS[provider].secret_field if provider in INTEGRATIONS else "token"
             previous_secret = current.get(secret_field)
             resulting_secret = value.get(secret_field)
         if provider in READ_SERVICES:

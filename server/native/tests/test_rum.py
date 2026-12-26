@@ -1,9 +1,11 @@
 import unittest
 from unittest.mock import patch
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from starlette.requests import Request
 
-from taskonaut.rum import _emit, same_origin
+from taskonaut.rum import _emit, routes, same_origin
 
 
 def make_request(host: str = "api-server:8787", headers: dict[str, str] | None = None) -> Request:
@@ -37,6 +39,32 @@ class SameOriginTests(unittest.TestCase):
                    "error_message": secret, "route": "/" + secret, "status": 0})
         self.assertTrue(log.called)
         self.assertNotIn(secret, str(log.call_args))
+
+    def test_disabled_routes_ignore_events_without_logging(self) -> None:
+        app = FastAPI()
+        app.include_router(routes("https://taskonaut.example", enabled=False))
+        client = TestClient(app)
+        with patch("taskonaut.rum.log_event") as log:
+            response = client.post(
+                "/api/telemetry/rum",
+                json={"events": [{"type": "error", "source": "js", "error_type": "error", "route": "/"}]},
+                headers={"origin": "https://taskonaut.example"},
+            )
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(log.called)
+
+    def test_enabled_routes_log_valid_events(self) -> None:
+        app = FastAPI()
+        app.include_router(routes("https://taskonaut.example", enabled=True))
+        client = TestClient(app)
+        with patch("taskonaut.rum.log_event") as log:
+            response = client.post(
+                "/api/telemetry/rum",
+                json={"events": [{"type": "error", "source": "js", "error_type": "error", "route": "/"}]},
+                headers={"origin": "https://taskonaut.example"},
+            )
+        self.assertEqual(response.status_code, 204)
+        self.assertTrue(log.called)
 
 
 if __name__ == "__main__":

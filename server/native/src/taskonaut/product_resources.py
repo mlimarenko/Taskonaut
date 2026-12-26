@@ -1,7 +1,5 @@
 """Reuse product services without importing or starting an old agent runtime."""
 
-from __future__ import annotations
-
 import asyncio
 from typing import TYPE_CHECKING, Any
 
@@ -9,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .postgres import create_engine
 from .product_files import ProductFilesAdapter
-from .product_history import ProductHistoryAdapter
+from .product_history import ProductHistoryAdapter, ProfileReadMarkers
 from .product_identity import ProductIdentityAdapter
 
 if TYPE_CHECKING:
@@ -95,6 +93,7 @@ class ProductResources:
         )
         self.history = ProductHistoryAdapter(
             self.identity, self.engine, schema=settings.taskonaut_database_schema,
+            read_markers=ProfileReadMarkers(self.native_engine, self.identity.native_schema or None),
         )
         self.files = ProductFilesAdapter(self.history, objects=self.objects)
 

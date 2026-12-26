@@ -8,7 +8,8 @@ from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from typing import Awaitable, Callable, Literal, get_args
+from typing import Literal, get_args
+from collections.abc import Awaitable, Callable
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -41,16 +42,11 @@ from .db import Store, database
 from .github import TOOLS as GITHUB_TOOLS
 from .github import GitHub
 from .github_coding import READS as GITHUB_CODING_READS
-from .gitlab import READS as GITLAB_READS
-from .gitlab import TOOLS as GITLAB_TOOLS
-from .gitlab import GitLab
 from .glitchtip import READS as GLITCHTIP_READS
 from .glitchtip import SCOPE as GLITCHTIP_SCOPE
 from .glitchtip import TOOLS as GLITCHTIP_TOOLS
 from .glitchtip import GlitchTip, glitchtip_connection, pkce_challenge, pkce_verifier
-from .ironrag import READS as IRONRAG_READS
-from .ironrag import TOOLS as IRONRAG_TOOLS
-from .ironrag import IronRAG
+from .integrations import catalog
 from .knowledge_pages import BookStack, Confluence
 from .kubernetes_operations import TOOLS as KUBERNETES_TOOLS
 from .kubernetes_operations import Kubernetes
@@ -62,46 +58,40 @@ from .piping_mcp import PipingMCP, piping_mcp_connection
 from .planfix import READS as PLANFIX_READS
 from .planfix import TOOLS as PLANFIX_TOOLS
 from .planfix import Planfix, planfix_connection
-from .project_connections import project_connection, sonarqube_connection
 from .promql import Prometheus, VictoriaMetrics
 from .slack_origin import metadata as slack_metadata
 from .slack_origin import verify_organization_installation
-from .sonarqube import READS as SONARQUBE_READS
-from .sonarqube import TOOLS as SONARQUBE_TOOLS
-from .sonarqube import SonarQube
 from .ssh_operations import SSH
 from .ssh_operations import TOOLS as SSH_TOOLS
 from .toolbox import TOOLS as TOOLBOX_TOOLS
 from .toolbox import Toolbox
-from .youtrack_tools import ACCOUNT_WRITE_OPERATIONS as YOUTRACK_ACCOUNT_WRITES
-from .youtrack_tools import READS as YOUTRACK_READS
-from .youtrack_tools import TOOLS as YOUTRACK_TOOLS
-from .youtrack_tools import YouTrack
+from .wazuh import Wazuh
 
 Provider = Literal["github", "linear", "notion", "slack", "gitlab", "youtrack", "ironrag", "glitchtip",
                    "ssh", "kubernetes", "api", "piping", "toolbox", "sonarqube", "planfix",
-                   "sentry", "grafana", "victoriametrics", "prometheus", "zabbix", "bookstack", "confluence"]
+                   "sentry", "grafana", "victoriametrics", "prometheus", "zabbix", "bookstack", "confluence", "wazuh"]
+SLACK_CONNECTION_CHANGED = "The Slack connection changed."
+
 PROVIDERS = get_args(Provider)
 OAUTH_PROVIDERS = frozenset({"linear", "notion", "slack", "glitchtip"})
 READ_SERVICES = {
-    service.provider: service for service in (Sentry, Grafana, VictoriaMetrics, Prometheus, Zabbix, BookStack, Confluence)
+    service.provider: service for service in (Sentry, Grafana, VictoriaMetrics, Prometheus, Zabbix, BookStack, Confluence, Wazuh)
 }
 SERVICE_TOOLS = {name: tool for service in READ_SERVICES.values() for name, tool in service.tools().items()}
-SCOPED_ADAPTERS = {"gitlab": GitLab, "youtrack": YouTrack, "ironrag": IronRAG,
-                    "ssh": SSH, "kubernetes": Kubernetes, "api": API,
-                    "piping": PipingMCP, "sonarqube": SonarQube, "glitchtip": GlitchTip,
-                    "planfix": Planfix, "toolbox": Toolbox, **READ_SERVICES}
-ACCOUNT_SCOPED_ADAPTERS = {
-    "sonarqube": sonarqube_connection,
-    **{name: service.configuration for name, service in READ_SERVICES.items()},
+SCOPED_ADAPTERS = {
+    **{name: spec.adapter for name, spec in catalog.INTEGRATIONS.items()},
+    "ssh": SSH, "kubernetes": Kubernetes, "api": API,
+    "piping": PipingMCP, "glitchtip": GlitchTip,
+    "planfix": Planfix, "toolbox": Toolbox, **READ_SERVICES,
 }
+ACCOUNT_SCOPED_ADAPTERS = {name: service.configuration for name, service in READ_SERVICES.items()}
 INFRASTRUCTURE_PROVIDERS = ("ssh", "kubernetes", "api")
 
 
 def connection_settings(provider: str, credentials: dict[str, object]) -> dict[str, object] | None:
     """Non-secret provider settings for the connection editor. Never the credential."""
-    if provider == "ironrag":
-        return {"base_url": credentials.get("base_url"), "library_refs": list(credentials.get("library_refs") or ())}
+    if provider in catalog.INTEGRATIONS:
+        return catalog.public_settings(provider, credentials)
     if provider == "glitchtip":
         return {"base_url": credentials.get("base_url"),
                 "project_refs": list(credentials.get("project_refs") or ())}
@@ -110,20 +100,10 @@ def connection_settings(provider: str, credentials: dict[str, object]) -> dict[s
         return {"base_url": credentials.get("base_url"),
                 "project_numbers": list(projects) if isinstance(projects, list) else None,
                 **({"write": True} if credentials.get("write") is True else {})}
-    if provider == "youtrack":
-        projects = credentials.get("project_ids")
-        return {
-            "base_url": credentials.get("base_url"),
-            "account_scope": credentials.get("account_scope") if credentials.get("account_scope") == "full" else None,
-            "project_ids": list(projects) if isinstance(projects, list) else None,
-            "write": credentials.get("write") is True,
-        }
-    if provider in {"gitlab", "piping"} or provider in ACCOUNT_SCOPED_ADAPTERS:
+    if provider == "piping" or provider in ACCOUNT_SCOPED_ADAPTERS:
         settings: dict[str, object] = {"base_url": credentials.get("base_url"), "account_scope": "full"}
         if provider == "piping":
             settings["verification_device_id"] = credentials.get("verification_device_id")
-        if provider == "sonarqube":
-            settings["write"] = credentials.get("write") is True
         return settings
     if provider == "ssh":
         hosts = credentials.get("hosts")
@@ -223,14 +203,11 @@ class NotionAppend(NotionPage):
 
 TOOLS = {
     **GITHUB_TOOLS,
-    **GITLAB_TOOLS,
-    **YOUTRACK_TOOLS,
-    **IRONRAG_TOOLS,
+    **catalog.TOOLS,
     **GLITCHTIP_TOOLS,
     **PIPING_TOOLS,
     **TOOLBOX_TOOLS,
     **PLANFIX_TOOLS,
-    **SONARQUBE_TOOLS,
     **SERVICE_TOOLS,
     **SSH_TOOLS,
     **KUBERNETES_TOOLS,
@@ -254,7 +231,7 @@ TOOLS = {
     "notion_page": CapabilityDescriptor("notion", False, NotionRead, "Read children of a Notion page or block. Follow next_arguments through all pages. For every has_children block, call again with its ID as page_id; descendant reads are explicit and have independent cursors.", operation="notion_page", remote_inference=False),
     "notion_append": ("notion", True, NotionAppend, "Append a paragraph to a Notion page directly. No administrator approval step is required."),
 }
-CONTEXT_OPERATIONS = {f'{provider}_context_read': provider for provider in ('gitlab', 'github', 'youtrack')}
+CONTEXT_OPERATIONS = {f'{provider}_context_read': provider for provider in ('github', *catalog.CONTEXT_PROVIDERS)}
 TOOLS.update({
     name: CapabilityDescriptor(provider, False, ContextRequirements,
                                'Collect selected context facets with explicit bounds, source identities and gaps.',
@@ -267,8 +244,7 @@ TOOLS = {name: build_descriptor(name, spec) for name, spec in TOOLS.items()}
 # Metadata/identity caches may refresh; no action or context selection is replayed.
 # github_checkout here only resolves metadata, before the sandbox changes files.
 RETRY_SAFE_READS = frozenset({
-    *GITLAB_READS, *YOUTRACK_READS,
-    *IRONRAG_READS, *GLITCHTIP_READS, *SONARQUBE_READS, *PLANFIX_READS,
+    *catalog.RETRY_SAFE_READS, *GLITCHTIP_READS, *PLANFIX_READS,
     *SERVICE_TOOLS,
     *notion_tools.READS, *slack_tools.READS, 'linear_options',
     *GITHUB_CODING_READS,
@@ -341,11 +317,8 @@ _DISPATCH_AUTHORIZATION: ContextVar[Callable[[], Awaitable[None]] | None] = Cont
 @contextmanager
 def dispatch_authorization(authorize):
     """Publish this invocation's authorization to a fenced credential rotation."""
-    marker = _DISPATCH_AUTHORIZATION.set(authorize)
-    try:
+    with _DISPATCH_AUTHORIZATION.set(authorize):
         yield
-    finally:
-        _DISPATCH_AUTHORIZATION.reset(marker)
 
 
 def published_dispatch_authorization() -> Callable[[], Awaitable[None]] | None:
@@ -356,11 +329,8 @@ def published_dispatch_authorization() -> Callable[[], Awaitable[None]] | None:
 @contextmanager
 def fenced_credential_transport():
     """Mark one credential-rotation transport as authorized before its fence."""
-    marker = _FENCED_TRANSPORT.set(True)
-    try:
+    with _FENCED_TRANSPORT.set(True):
         yield
-    finally:
-        _FENCED_TRANSPORT.reset(marker)
 
 
 def fenced_transport() -> bool:
@@ -466,16 +436,8 @@ class Connectors:
                 except ConnectorError:
                     reconnect_required = True
                     identity = 'Reconnect Planfix with an explicit project scope'
-            elif provider == 'gitlab' and connected:
-                from .project_connections import gitlab_connection
-
-                try:
-                    gitlab_connection(credentials)
-                    account_scope = 'full'
-                    identity = 'Connected GitLab account · all accessible projects and account operations'
-                except ConnectorError:
-                    reconnect_required = True
-                    identity = 'Reconnect with explicit account-wide consent'
+            elif provider in catalog.INTEGRATIONS and connected:
+                identity, account_scope, reconnect_required = catalog.identity(provider, credentials, policy["read_only"])
             elif provider in ACCOUNT_SCOPED_ADAPTERS and connected:
                 try:
                     account = ACCOUNT_SCOPED_ADAPTERS[provider](credentials)
@@ -485,21 +447,6 @@ class Connectors:
                 except ConnectorError:
                     reconnect_required = True
                     identity = 'Reconnect with a dedicated account token'
-            if provider == "youtrack" and connected:
-                # Scope text follows the stored credential, not the policy row:
-                # an account-wide enrollment is one grant whether or not its
-                # explicit write consent is present.
-                try:
-                    account = project_connection(provider, credentials)
-                except ConnectorError:
-                    reconnect_required = True
-                    identity = 'Reconnect YouTrack with an explicit project scope'
-                else:
-                    if account.all_projects:
-                        account_scope = "full"
-                        identity = ("All projects visible to this token · read and write"
-                                    if account.write and not policy["read_only"]
-                                    else "All projects visible to this token · read only")
             details = {}
             if provider == "github":
                 github = self.github.for_instance(instance_id)
@@ -549,17 +496,12 @@ class Connectors:
                 return True
         if row["encrypted"] is None:
             return False
-        if provider == "sonarqube":
+        integration = catalog.INTEGRATIONS.get(provider)
+        if integration is not None and integration.write_consent:
             try:
-                return not sonarqube_connection(self._decrypt(row)).write
+                return catalog.read_only_enforced(provider, self._decrypt(row))
             except ConnectorError:
                 return True
-        if provider == "youtrack":
-            try:
-                config = project_connection(provider, self._decrypt(row))
-            except ConnectorError:
-                return True
-            return config.all_projects and not config.write
         return provider == "glitchtip"
 
     def allowed(self, name, run=None, *, instance_id, as_bot=False):
@@ -580,9 +522,9 @@ class Connectors:
                 or (write and policy["read_only"])
                 or (row["provider"] == "toolbox" and name != toolbox_operation(policy["read_only"]))):
             return False
-        if name in YOUTRACK_ACCOUNT_WRITES:
+        if name in catalog.ACCOUNT_WRITES:
             try:
-                return project_connection(row["provider"], self._decrypt(row)).write
+                return catalog.account_write_allowed(row["provider"], self._decrypt(row))
             except ConnectorError:
                 return False
         return True
@@ -606,8 +548,13 @@ class Connectors:
                                  code="connection_disconnected", dispatched=False)
         return self._decrypt(row)
 
-    async def credentials(self, instance_id):
-        row = await database(connection_row, self.store, instance_id)
+    async def credentials(self, instance_id, *, row=None):
+        """Decrypt one admitted instance; a validated snapshot row avoids a second read."""
+        if row is None:
+            row = await database(connection_row, self.store, instance_id)
+        elif row.get("instance_id") != instance_id:
+            raise ConnectorError("The connection changed. Start again from Connections.",
+                                 code="access_changed", dispatched=False)
         credentials = self._require_credentials(row)
         if not _expires_soon(credentials):
             return credentials
@@ -645,16 +592,16 @@ class Connectors:
         before decryption, and an epoch mismatch before any token use or refresh.
         """
         if (expected_generation is None) != (expected_epoch is None):
-            raise ConnectorError("The Slack connection changed.", code="access_changed", dispatched=False)
+            raise ConnectorError(SLACK_CONNECTION_CHANGED, code="access_changed", dispatched=False)
         row = await database(self._for_provider, instance_id, "slack")
         if expected_generation is not None and row["generation"] != expected_generation:
-            raise ConnectorError("The Slack connection changed.", code="access_changed", dispatched=False)
+            raise ConnectorError(SLACK_CONNECTION_CHANGED, code="access_changed", dispatched=False)
         credentials = self._decrypt(row) if row["encrypted"] is not None else {}
         if expected_generation is not None:
             from .connection_authority import authority
 
             if row["encrypted"] is None or authority(credentials, row["encrypted"]) != expected_epoch:
-                raise ConnectorError("The Slack connection changed.", code="access_changed", dispatched=False)
+                raise ConnectorError(SLACK_CONNECTION_CHANGED, code="access_changed", dispatched=False)
         bot = credentials.get("bot", {})
         if not bot.get("access_token"):
             raise ConnectorError("Reconnect Slack to install the workspace bot.", dispatched=False)
@@ -791,7 +738,7 @@ class Connectors:
             if not selection.personal or selection.owner != personal_owner or selection.instance != instance_id:
                 raise ConnectorError('The personal Slack grant changed.', code='access_changed', dispatched=False)
         else:
-            generation = self._for_provider(instance_id, provider)["generation"]
+            generation = (await database(self._for_provider, instance_id, provider))["generation"]
 
         def check():
             if selection is None:
@@ -800,7 +747,10 @@ class Connectors:
             self.personal_slack.recheck(selection)
             check_personal_policy()
 
-        check()
+        if selection is None:
+            await database(check)
+        else:
+            check()
         if provider in SCOPED_ADAPTERS:
             adapter = copy(getattr(self, provider))
             request = adapter.request

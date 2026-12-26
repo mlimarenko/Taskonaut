@@ -13,8 +13,6 @@ same transaction. Only an explicit offline upgrade can replace a verified v2
 receipt. The SDK owns its schema independently.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re
@@ -97,13 +95,7 @@ LEGACY_RELATIONS = frozenset({
     "moyai_users",
 })
 MIGRATIONS = ((PRODUCT_SCHEMA_VERSION, LEGACY_RELATIONS),)
-COLUMN_MIGRATIONS: dict[str, frozenset[tuple[str, str]]] = {}
 IDENTITY_COLUMNS = {"actor_id", "owner_id", "author_id", "user_id", "last_actor_id", "scope_key"}
-
-
-def current_column_migrations() -> dict[str, frozenset[tuple[str, str]]]:
-    """The fresh baseline already contains every current column."""
-    return {}
 
 
 class ProductSchemaError(RuntimeError):

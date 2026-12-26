@@ -4,8 +4,6 @@ Adapters retain signature, identity, audience and provider-context checks. This
 contract carries their result; constructing one never grants access by itself.
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field

@@ -1,7 +1,5 @@
 """Account-scoped HTTPS reads for monitoring services and knowledge bases."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import json
@@ -81,7 +79,7 @@ class ReadService:
         if (credentials.get("account_scope") != "full" or credentials.get("write", False) is not False
                 or any(key in credentials for key in ("project_id", "project_ids", "library_refs", "project_refs"))):
             raise ConnectorError("Connect a read-only service account with explicit scope.", dispatched=False)
-        base_url, token = installation_endpoint(cls.provider, credentials)
+        base_url, token = installation_endpoint(credentials)
         if (len(token) > 8192 or not token.isascii() or any(c in str(credentials["base_url"]) for c in "?#\\%")
                 or not re.fullmatch(r"https://[^/]+(?:/[A-Za-z0-9._~-]+)*", base_url)
                 or re.search(r"/(?:api(?:/.*)?|api_jsonrpc\.php)$", base_url, re.IGNORECASE)):

@@ -4,8 +4,6 @@ It never starts an agent or reads a home directory/checkpoint/credential store.
 Legacy recovery packages remain intact; extraction refuses escapes and links.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import os

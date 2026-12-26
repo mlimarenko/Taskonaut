@@ -1,13 +1,20 @@
 import React, { useId, useState } from "react"
 import { Button } from "@/components/ui"
-import type { AgentGraphDefinitionOutput, ConnectionView, GraphStep, ModelDescriptor } from "./generated/api"
+import type { AgentGraphDefinitionOutput, ConnectionView, GraphStep, ModelDescriptor, ReasoningEffort } from "./generated/api"
 import { graphToolLabel, toolRefKey } from "./agent-graph-fields-model"
 import { formatNumber, useI18n } from "./i18n"
 import { effortLabel } from "./model-selection"
 import { inputSources } from "./agent-graph-run-presentation"
+import { toolAccountCaption } from "./connection-instances"
 
 type Step = AgentGraphDefinitionOutput["nodes"][number]
 type Binding = Step["inputs"][string]
+
+export type AgentEscalationFields = {
+  escalation_model?: string | null
+  escalation_effort?: ReasoningEffort | null
+  escalate_after_failures?: number | null
+}
 
 function SavedText({ value, label, code = false }: { value: string; label: string; code?: boolean }) {
   const { t } = useI18n()
@@ -46,20 +53,20 @@ function InputSource({ binding, definition, name, source, delegated, sources }: 
   binding: Binding; definition: AgentGraphDefinitionOutput; name: string; source?: GraphStep; delegated?: boolean; sources?: Map<string, GraphStep>
 }) {
   const { t } = useI18n()
+  const stepLabel = (nodeId: string) =>
+    definition.nodes.find(item => item.id === nodeId)?.label?.trim() || t("graphRun.unknownStep")
   switch (binding.kind) {
     case "literal":
       return <SavedText value={JSON.stringify(binding.value, null, 2) ?? "null"} label={name} code />
-    case "reference": {
-      const step = definition.nodes.find(item => item.id === binding.node_id)
-      return <OutputSource source={source} name={name} field={binding.field} label={step?.label || binding.node_id} />
-    }
+    case "reference":
+      return <OutputSource source={source} name={name} field={binding.field} label={stepLabel(binding.node_id)} />
     case "exclusive_reference": {
       const visited = binding.sources.filter(ref => sources?.has(ref.node_id))
       if (visited.length === 1) {
         const ref = visited[0]
-        return <OutputSource source={sources?.get(ref.node_id)} name={name} field={ref.field} label={definition.nodes.find(item => item.id === ref.node_id)?.label || ref.node_id} />
+        return <OutputSource source={sources?.get(ref.node_id)} name={name} field={ref.field} label={stepLabel(ref.node_id)} />
       }
-      return <>{t("graphFields.exclusiveReference")} · {binding.sources.map(ref => `${definition.nodes.find(item => item.id === ref.node_id)?.label || ref.node_id} · ${ref.field}`).join(", ")}</>
+      return <>{t("graphFields.exclusiveReference")} · {binding.sources.map(ref => `${stepLabel(ref.node_id)} · ${ref.field}`).join(", ")}</>
     }
     case "input": {
       if (delegated) return <>{t("graphs.parentInput")} · <code>{binding.key}</code></>
@@ -109,7 +116,7 @@ export function GraphStepSettings({ step, definition, models, grants }: {
 }) {
   const { t } = useI18n()
   const instructions = "instructions" in step ? step.instructions : null
-  const nameOf = (id: string) => definition.nodes.find(item => item.id === id)?.label ?? id
+  const nameOf = (id: string) => definition.nodes.find(item => item.id === id)?.label?.trim() || t("graphRun.unknownStep")
   const accountName = (id?: string | null) => id ? grants.find(grant => grant.id === id)?.name : undefined
   const model = "selection" in step ? step.selection : null
   const operationAccount = step.kind === "deterministic" ? accountName(step.grant_id) : undefined
@@ -130,15 +137,32 @@ export function GraphStepSettings({ step, definition, models, grants }: {
           {step.fallback_effort && <span className="agent-graph-step-secondary"> · {effortLabel(step.fallback_effort)}</span>}
         </dd>
       </div>}
+      {step.kind === "agent" && (() => {
+        const escalation = step as Step & AgentEscalationFields
+        if (!escalation.escalation_model && escalation.escalate_after_failures == null) return null
+        return <>
+          {escalation.escalation_model && <div>
+            <dt>{t("graphFields.escalation")}</dt>
+            <dd>{models.find(item => item.alias === escalation.escalation_model)?.label ?? t("graphFields.escalationUnavailable", { alias: escalation.escalation_model })}
+              {escalation.escalation_effort && <span className="agent-graph-step-secondary"> · {effortLabel(escalation.escalation_effort)}</span>}
+            </dd>
+          </div>}
+          {escalation.escalate_after_failures != null && <div>
+            <dt>{t("graphFields.escalationAfterFailures")}</dt>
+            <dd>{formatNumber(escalation.escalate_after_failures)}</dd>
+          </div>}
+        </>
+      })()}
       {step.kind === "agent" && <div>
         <dt>{t("graphFields.tools")}</dt>
         <dd>
           {step.tools.length > 0 && <ul aria-label={t("graphFields.tools")}>
             {step.tools.map(tool => {
-              const account = tool.kind === "connector" ? accountName(tool.grant_id) : undefined
-              return <li key={toolRefKey(tool)}>{tool.kind === "connector" && tool.mcp_tools ? tool.mcp_tools.join(", ") : graphToolLabel(tool)}
-                {account && <span className="agent-graph-step-secondary"> · {account}</span>}
-              </li>
+              const explicit = tool.kind === "connector" ? tool.mcp_tools : undefined
+              const label = explicit ? explicit.join(", ") : graphToolLabel(tool)
+              const name = tool.kind === "connector" ? accountName(tool.grant_id) : undefined
+              const account = explicit ? name : toolAccountCaption(label, name)
+              return <li key={toolRefKey(tool)}>{label}{account && <span className="agent-graph-step-secondary"> · {account}</span>}</li>
             })}
           </ul>}
           {step.connector_tools_default

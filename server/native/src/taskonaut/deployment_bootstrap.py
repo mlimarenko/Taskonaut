@@ -1,7 +1,5 @@
 """Explicit fresh-install schema preparation; no application or worker startup."""
 
-from __future__ import annotations
-
 import asyncio
 import hmac
 import json
@@ -166,14 +164,14 @@ async def transfer_external_grants(db, settings, previous: Mapping[str, str]) ->
             row.authority_version = actor.authority_version
 
 
-async def verify(values: Mapping[str, str]) -> dict:
+async def verify(values: Mapping[str, str], *, upgrade_harness: bool = False) -> dict:
     from .product_config import load_product_config
     from .product_start import prepare_native_schema
 
     if values["TASKONAUT_PRODUCT_MODE"] == "existing":
         config = load_product_config(values)
         assert config is not None
-        return await prepare_native_schema(config, apply=False)
+        return await prepare_native_schema(config, apply=False, upgrade_harness=upgrade_harness)
     from .product_schema import verify_product_schema
     from .stores import NativeStores
 
@@ -182,7 +180,7 @@ async def verify(values: Mapping[str, str]) -> dict:
     stores = NativeStores(configured)
     try:
         await verify_product_schema(engine, schema=configured.database_schema)
-        await stores.start()
+        await stores.start(upgrade=upgrade_harness)
         return {"app_schema": "verified", "harness_schema": "verified"}
     finally:
         await stores.close()

@@ -1,14 +1,14 @@
 """Serializable, server-authored inputs to native agent execution."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
 from pydantic.json_schema import SkipJsonSchema
+from pydantic_ai import DeferredToolResults
+from pydantic_ai.workspaces import WorkspaceRef
 
 from .acceptance_contracts import DeliveryAcceptancePolicy
 from .acceptance_review import AcceptanceReviewSelection
@@ -18,6 +18,7 @@ from .agent_graph_contracts import (
     GraphNode,
     GraphReference,
     LaunchParameters,
+    ReviewedTarget,
     YouTrackIssueScope,
 )
 from .goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
@@ -32,6 +33,9 @@ if TYPE_CHECKING:
 # The largest output a native tool invocation can reserve; a workspace result
 # without an invocation receipt is held to the same absolute bound.
 MAX_OUTPUT_HOLD = 1048576
+WORKSPACE_REF = TypeAdapter(WorkspaceRef)
+DEFERRED_RESULTS = TypeAdapter(DeferredToolResults)
+TOOL_PAYLOAD = TypeAdapter(Any)
 
 
 def native_receipt_payload(metadata: Any, call_id: str | None) -> dict[str, Any] | None:
@@ -246,6 +250,10 @@ class PreparedTurn:
     context: ContextReceipt | None = None
 
 
+RUN_SCOPE = TypeAdapter(RunScope)
+PREPARED_TURN = TypeAdapter(PreparedTurn)
+
+
 @dataclass
 class SteeringInput:
     turn_id: str
@@ -280,6 +288,7 @@ class NewSession(BaseModel):
 
 class NewMessage(BaseModel):
     expected_visibility: Literal["private", "shared"] | None = None
+    delivery_intent: ReviewedTarget | None = Field(default=None, exclude_if=lambda value: value is None)
     # Transport provenance is assigned only by verified server ingress. It is
     # deliberately not a request field, even when a client submits these names.
     _event: InboundEvent | None = PrivateAttr(default=None)
@@ -381,9 +390,12 @@ class MessageWithoutIssueScope(NewMessage):
     """Swarm and history requests cannot select a YouTrack issue for a new chat."""
 
     youtrack_issue: SkipJsonSchema[YouTrackIssueScope | None] = Field(default=None, exclude=True)
+    delivery_intent: SkipJsonSchema[ReviewedTarget | None] = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def reject_issue_scope(self) -> MessageWithoutIssueScope:
+        if self.delivery_intent is not None:
+            raise ValueError("Reviewed delivery requires a new private chat.")
         if self.youtrack_issue is not None:
             raise ValueError("This request does not carry one chat turn's issue scope.")
         return self

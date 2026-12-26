@@ -6,8 +6,6 @@ its short-lived access token; a revocation row is the only way to raise the
 monotonic epoch. Nothing here stores a credential or a token.
 """
 
-from __future__ import annotations
-
 from sqlalchemy import DDL, ForeignKey, Integer, String, Table, Text, event
 from sqlalchemy.orm import Mapped, mapped_column
 

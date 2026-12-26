@@ -7,9 +7,10 @@
   .app.sidebar-collapsed > .sidebar .brand-name,
   .app.sidebar-collapsed .nav-label,
   .app.sidebar-collapsed .key-hint,
-  .app.sidebar-collapsed .account-name { display: none; }
+  .app.sidebar-collapsed .account-name,
+  .app.sidebar-collapsed .account-chevron { display: none; }
   .app.sidebar-collapsed .sidebar-brand-row { flex-direction: column; justify-content: center; gap: 4px; }
-  .app.sidebar-collapsed .sidebar :is(.brand-link, .rail-palette-trigger, .rail-button) {
+  .app.sidebar-collapsed .sidebar :is(.brand-link, .rail-palette-trigger, .rail-button, .account-trigger) {
     flex: none;
     width: var(--ui-utility-size);
     min-width: var(--ui-utility-size);
@@ -18,6 +19,9 @@
     padding: 0;
     justify-content: center;
   }
+  .app.sidebar-collapsed .sidebar .account-trigger { border-radius: var(--ui-radius-action); }
+  .app.sidebar-collapsed .sidebar .account-avatar { width: auto; height: auto; border: 0; background: transparent; }
+  .app.sidebar-collapsed .sidebar .account-avatar svg { width: 16px; height: 16px; }
   .app.sidebar-collapsed .sidebar .brand-link:focus-visible { outline-offset: -2px; }
   .app.sidebar-collapsed .sidebar .account { margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding: 8px 0 0; align-items: center; }
 }

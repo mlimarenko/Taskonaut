@@ -5,8 +5,6 @@ for six hours, so only the first request checks GitHub and a failed lookup does
 not turn every page view into another timeout.
 """
 
-from __future__ import annotations
-
 import asyncio
 import time
 from dataclasses import dataclass

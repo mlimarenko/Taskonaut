@@ -13,8 +13,14 @@ from pathlib import Path
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+OPEN_COMPUTER_USE_VERSION = "1.1.7"
+OPEN_COMPUTER_USE_COMMIT = "375f19f37d1430764fe6bbea78c54c4fdfb4e3da"
+OPEN_COMPUTER_USE_GO = "go1.27.5"
+
 
 def main():
+    if sys.version_info[:3] != (3, 15, 3):
+        raise RuntimeError("Prepared runner image requires CPython 3.15.3")
     subprocess.run([sys.executable, "-I", "/opt/taskonaut/metadata.py", "verify"], check=True)
     metadata = json.loads(Path("/opt/taskonaut/build-metadata.json").read_text())
     for name in (
@@ -28,6 +34,19 @@ def main():
         "open-computer-use/source.json",
     ):
         assert (Path("/opt/taskonaut/legal") / name).read_bytes().strip()
+    package = json.loads(
+        Path("/opt/taskonaut/tools/node_modules/open-computer-use/package.json").read_text()
+    )
+    provenance = json.loads(
+        Path("/opt/taskonaut/legal/open-computer-use/source.json").read_text()
+    )
+    assert package["version"] == OPEN_COMPUTER_USE_VERSION
+    assert provenance["npm_package"] == f"open-computer-use@{OPEN_COMPUTER_USE_VERSION}"
+    assert provenance["source"] == (
+        f"https://github.com/iFurySt/open-computer-use/tree/{OPEN_COMPUTER_USE_COMMIT}"
+    )
+    assert provenance["compiler"] == OPEN_COMPUTER_USE_GO
+    assert provenance["license"] == "MIT"
     for command in (
         ["node", "--version"],
         ["npm", "--version"],

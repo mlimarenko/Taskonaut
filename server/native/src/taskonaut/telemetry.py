@@ -8,18 +8,17 @@ Structured events are written through :mod:`taskonaut.structured_logging`, which
 owns the process log handlers and the JSON envelope.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Never
 from uuid import uuid4
 
+from app.connector_errors import ConnectorError
 from opentelemetry import context, trace
 from opentelemetry.context import Context
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
@@ -28,11 +27,16 @@ from temporalio import workflow
 from temporalio.contrib.opentelemetry import TracingInterceptor, TracingWorkflowInboundInterceptor
 from temporalio.contrib.opentelemetry.workflow import completed_span
 from temporalio.converter import DefaultPayloadConverter
+from temporalio.exceptions import ApplicationError
+from temporalio.service import RPCError, RPCStatusCode
 
 from .structured_logging import fingerprint, log_event, request_id
 
+HTTP_REQUEST_SPAN = "taskonaut.http.request"
+HTTP_ROUTE_ATTRIBUTE = "http.route"
+HTTP_STATUS_ATTRIBUTE = "http.response.status_code"
 NAMES = frozenset({
-    "taskonaut.http.request", "taskonaut.model.attempt", "taskonaut.tool.call", "taskonaut.tool.attempt",
+    HTTP_REQUEST_SPAN, "taskonaut.model.attempt", "taskonaut.tool.call", "taskonaut.tool.attempt",
     "taskonaut.inference.admission", "taskonaut.inference.attempt", "taskonaut.artifact.committed", "taskonaut.browser.command",
     "taskonaut.graph.visit", "taskonaut.temporal.workflow_start",
     "taskonaut.history.actor", "taskonaut.history.authority", "taskonaut.history.native",
@@ -51,7 +55,7 @@ ATTRIBUTES = frozenset({
     "taskonaut.model.alias", "taskonaut.model.name", "taskonaut.transport", "taskonaut.billing.basis",
     "taskonaut.artifact.id", "taskonaut.artifact.digest", "taskonaut.artifact.size",
     "taskonaut.browser.action", "taskonaut.browser.surface", "taskonaut.graph.node", "taskonaut.graph.visit",
-    "taskonaut.error.type", "taskonaut.http.outcome", "http.request.method", "http.route", "http.response.status_code",
+    "taskonaut.error.type", "taskonaut.http.outcome", "http.request.method", HTTP_ROUTE_ATTRIBUTE, HTTP_STATUS_ATTRIBUTE,
     "taskonaut.sse.authority_cleanup",
     "temporalWorkflowID", "temporalRunID", "temporalActivityID", "temporalActivityAttempt",
     "taskonaut.temporal.namespace", "taskonaut.temporal.outcome",
@@ -71,6 +75,14 @@ TIMING_ATTRIBUTES = DB_ATTRIBUTES | {
     "taskonaut.inference.slot_us", "taskonaut.inference.included_wait_us",
     "taskonaut.inference.gate_us", "taskonaut.inference.hold_us",
 }
+# Error status descriptions can carry free-form text; keep only a bounded category.
+ERROR_REASON = "taskonaut.error.reason"
+RPC_ERROR_REASONS = frozenset(
+    f"rpc_{status.name.lower()}" for status in RPCStatusCode if status != RPCStatusCode.OK
+)
+ERROR_REASONS = RPC_ERROR_REASONS | frozenset({
+    "rpc_unknown", "cancelled", "timeout", "client_disconnect", "application_error", "connector_error", "other",
+})
 
 
 @dataclass(slots=True)
@@ -111,13 +123,34 @@ database_timing: ContextVar[DatabaseTiming | None] = ContextVar(
 def _attributes(values: Mapping[str, Any] | None) -> dict[str, str | int | bool]:
     return {
         key: value for key, value in (values or {}).items() if (
-            key in TIMING_ATTRIBUTES and type(value) is int and value >= 0
-            or key in ATTRIBUTES and (
-                type(value) in (int, bool) or isinstance(value, str) and 0 < len(value) <= 2000
-                and value.isascii() and value.isprintable()
+            key == ERROR_REASON and isinstance(value, str) and value in ERROR_REASONS
+            or key != ERROR_REASON and (
+                key in TIMING_ATTRIBUTES and type(value) is int and value >= 0
+                or key in ATTRIBUTES and (
+                    type(value) in (int, bool) or isinstance(value, str) and 0 < len(value) <= 2000
+                    and value.isascii() and value.isprintable()
+                )
             )
         )
     }
+
+
+def _error_reason(error: BaseException) -> str:
+    if isinstance(error, RPCError):
+        name = error.status.name if isinstance(error.status, RPCStatusCode) else ""
+        reason = f"rpc_{name.lower()}" if name else ""
+        return reason if reason in ERROR_REASONS else "rpc_unknown"
+    if isinstance(error, asyncio.CancelledError):
+        return "cancelled"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, ClientDisconnect):
+        return "client_disconnect"
+    if isinstance(error, ApplicationError):
+        return "application_error"
+    if isinstance(error, ConnectorError):
+        return "connector_error"
+    return "other"
 
 
 def _safe_call(handler, *args, **kwargs):
@@ -176,7 +209,8 @@ class SafeTracer(trace.Tracer):
         self.tracer = tracer
 
     def start_span(self, name, context=None, kind=trace.SpanKind.INTERNAL, attributes=None,
-                   links=None, start_time=None, record_exception=False, set_status_on_exception=False):
+                   links=None, start_time=None, record_exception=False, set_status_on_exception=False,
+                   *, _type: str | None = None, **_kwargs: Never):
         prefix = name.partition(":")[0]
         safe_name = name if name in NAMES else "temporal." + (prefix if prefix in TEMPORAL_NAMES else "operation")
         parent = trace.get_current_span(context).get_span_context()
@@ -196,17 +230,24 @@ class SafeTracer(trace.Tracer):
     # private decorator is needed to also support decorating async functions.
     def start_as_current_span(self, name, context=None, kind=trace.SpanKind.INTERNAL, attributes=None,  # pyright: ignore[reportIncompatibleMethodOverride]
                               links=None, start_time=None, record_exception=False,
-                              set_status_on_exception=False, end_on_exit=True):
+                              set_status_on_exception=False, end_on_exit=True,
+                              *, _type: str | None = None, **_kwargs: Never):
         span = self.start_span(name, context, kind, attributes, links, start_time)
         with trace.use_span(span, end_on_exit=end_on_exit, record_exception=False, set_status_on_exception=False):
             try:
                 yield span
             except BaseException as error:
                 expected_cancel = isinstance(error, asyncio.CancelledError) and name in {
-                    "taskonaut.http.request", "taskonaut.temporal.workflow_start",
+                    HTTP_REQUEST_SPAN, "taskonaut.temporal.workflow_start",
                 }
-                expected_disconnect = name == "taskonaut.http.request" and isinstance(error, ClientDisconnect)
+                expected_disconnect = name == HTTP_REQUEST_SPAN and isinstance(error, ClientDisconnect)
                 if not (expected_cancel or expected_disconnect):
+                    reason = _safe_call(_error_reason, error) or "other"
+                    span.set_attributes({ERROR_REASON: reason})
+                    if name == "taskonaut.connector.request" and isinstance(error, ConnectorError):
+                        status = error.status_code
+                        if type(status) is int and 100 <= status <= 599:
+                            span.set_attribute(HTTP_STATUS_ATTRIBUTE, status)
                     span.set_status(trace.StatusCode.ERROR)
                 raise
 
@@ -226,7 +267,7 @@ def _span_context(value: trace.SpanContext) -> trace.SpanContext:
 @contextmanager
 def history_phase(
     scope: Mapping[str, Any] | None, phase: HistoryPhase, *, owned_tracer: SafeTracer | None = None,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Time one phase of the history listing read on its own request trace.
 
     Database totals are exclusive to the innermost sampled phase. Acquisition
@@ -246,7 +287,7 @@ def history_phase(
 @contextmanager
 def database_phase(
     area: DatabaseArea, phase: HistoryPhase | Literal["authorize"], *, owned_tracer: SafeTracer | None = None,
-) -> Iterator[None]:
+) -> Generator[None]:
     with (owned_tracer if owned_tracer is not None else tracer()).start_as_current_span(
         f"taskonaut.{area}.{phase}",
     ) as span:
@@ -254,11 +295,10 @@ def database_phase(
             yield
             return
         timing = DatabaseTiming(area)
-        token = database_timing.set(timing)
         try:
-            yield
+            with database_timing.set(timing):
+                yield
         finally:
-            database_timing.reset(token)
             span.set_attributes(timing.attributes())
 
 
@@ -340,7 +380,7 @@ def activity_attributes(scope, info, *, call_id=None) -> dict[str, Any]:
 
 
 @contextmanager
-def attached(value: context.Context) -> Iterator[None]:
+def attached(value: context.Context) -> Generator[None]:
     token = context.attach(value)
     try:
         yield
@@ -349,7 +389,7 @@ def attached(value: context.Context) -> Iterator[None]:
 
 
 @contextmanager
-def tool_attempt(scope, call_id, *, tool=None, owned_tracer: SafeTracer | None = None) -> Iterator[None]:
+def tool_attempt(scope, call_id, *, tool=None, owned_tracer: SafeTracer | None = None) -> Generator[None]:
     started = time.monotonic()
     status = "ok"
     attributes = scope_attributes(scope, call_id=call_id)
@@ -411,11 +451,8 @@ class RequestTracing:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-        token = request_id.set(uuid4().hex)
-        try:
+        with request_id.set(uuid4().hex):
             await self._request(scope, receive, send)
-        finally:
-            request_id.reset(token)
 
     async def _request(self, scope, receive, send):
         carrier: dict[str, list[str]] = {}
@@ -430,7 +467,7 @@ class RequestTracing:
         status = 500
         response_started = False
         with self.tracer.start_as_current_span(
-            "taskonaut.http.request", context=parent, kind=trace.SpanKind.SERVER,
+            HTTP_REQUEST_SPAN, context=parent, kind=trace.SpanKind.SERVER,
             attributes={"http.request.method": method},
         ) as span:
             async def traced_send(message):
@@ -439,7 +476,7 @@ class RequestTracing:
                     response_started = True
                     status = int(message["status"])
                     span.set_attributes({
-                        "http.route": _route(scope), "http.response.status_code": status,
+                        HTTP_ROUTE_ATTRIBUTE: _route(scope), HTTP_STATUS_ATTRIBUTE: status,
                     })
                     header = traceparent(span=span)
                     if header:
@@ -454,7 +491,7 @@ class RequestTracing:
             except BaseException as error:
                 if isinstance(error, (ClientDisconnect, asyncio.CancelledError)):
                     outcome = "disconnected" if isinstance(error, ClientDisconnect) else "cancelled"
-                    span.set_attributes({"http.route": _route(scope), "taskonaut.http.outcome": outcome})
+                    span.set_attributes({HTTP_ROUTE_ATTRIBUTE: _route(scope), "taskonaut.http.outcome": outcome})
                     if response_started and status >= 500:
                         span.set_status(trace.StatusCode.ERROR)
                     self._access(method, _route(scope), status if response_started else None, started,

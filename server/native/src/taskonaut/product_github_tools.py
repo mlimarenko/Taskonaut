@@ -1,7 +1,5 @@
 """Model-visible native workflow tools; schemas stay owned by Pydantic."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from pydantic import JsonValue

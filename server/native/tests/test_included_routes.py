@@ -1,6 +1,7 @@
 """Included-only routes cross the real broker, transport and SDK wire."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import tempfile
@@ -92,12 +93,9 @@ def response_body():
 
 class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        if self._testMethodName == "test_metered_waits_while_included_response_is_dispatching":
-            directory = tempfile.TemporaryDirectory()
-            self.addCleanup(directory.cleanup)
-            self.engine = create_async_engine(f"sqlite+aiosqlite:///{directory.name}/ledger.sqlite")
-        else:
-            self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.engine = create_async_engine(f"sqlite+aiosqlite:///{directory.name}/ledger.sqlite")
 
         @event.listens_for(self.engine.sync_engine, "connect")
         def functions(connection, _record):
@@ -150,10 +148,9 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
         store.database.check_owner.assert_called_once_with()
         self.service.slots.check.assert_called_once_with()
         self.database.product_inference = self.service
-        self.scope = SimpleNamespace(
-            turn_id="turn", root_run_id="turn", session_id="session", actor_id="actor", model=ALIAS,
-            surface="review", graph=None, grants=[], acceptance_review_id="review",
-            authority_id=None, product_grant=SimpleNamespace(authority_version="v1"),
+        self.scope = RunScope(
+            turn_id="turn", session_id="session", actor_id="actor", model=ALIAS,
+            surface="review", acceptance_review_id="review", product_grant=SimpleNamespace(authority_version="v1"),
         )
         async with self.sessions.begin() as db:
             db.add(Turn(
@@ -323,10 +320,10 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.service.active_included), 1)
                 self.service.model_route = lambda scope: metered
                 self.service.validate_request = lambda request, capture: ("metered-gateway", "metered-key")
-                scope = SimpleNamespace(**{**vars(self.scope), "model": "metered"})
+                scope = replace(self.scope, model="metered")
                 probe = InferenceActivity(self.database, scope, "probe", logical_identity="probe")
                 probe_request = httpx2.Request("POST", BASE + "/responses", json={"model": "metered"})
-                with patch("taskonaut.product_inference.active_included_attempt", return_value=False):
+                with patch("taskonaut.product_inference._active_included_pair", return_value=False):
                     with self.assertRaises(InferenceAdmissionError) as caught:
                         await self.service.admit(probe_request, probe.capture(probe_request))
                     self.assertEqual(caught.exception.basis, "incomplete_coverage")
@@ -637,6 +634,15 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(standing.excluded_subscription_requests, 0)
 
     async def test_conflicting_stream_terminals_never_prove_included_receipt(self):
+        class UntimedAsyncio:
+            # This case proves terminal classification, not the write deadline:
+            # keep the real SQL write and remove only its wall-clock race.
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            def timeout(self, *_args, **_kwargs):
+                return contextlib.nullcontext()
+
         complete = {
             "type": "response.completed",
             "response": {"object": "response", "status": "completed", "usage": {"cost": "0", "output_tokens": 2}},
@@ -647,7 +653,8 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(first=events[0]["type"], second=events[1]["type"]):
                 await self.reset_ledger()
                 body = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
-                with self.assertRaisesRegex(RuntimeError, "without a completed response"):
+                with patch("taskonaut.inference_usage.asyncio", UntimedAsyncio()), \
+                     self.assertRaisesRegex(RuntimeError, "without a completed response"):
                     await self.dispatch(
                         headers={"x-inference-billing": "included-only", "x-litellm-model-id": MODEL,
                                  "x-litellm-response-cost": "0"},
@@ -666,6 +673,42 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(usage.cost_status, "missing")
                 self.assertEqual(standing.excluded_subscription_requests, 0)
                 self.assertEqual(standing.unknown_dispatched_count, 1)
+                self.assertEqual(standing.coverage, "incomplete")
+
+    async def test_usage_write_error_and_timeout_fail_closed_without_provider_retry(self):
+        headers = {
+            "x-inference-billing": "included-only",
+            "x-litellm-model-id": MODEL,
+            "x-litellm-response-cost": "0",
+        }
+
+        async def blocked(_capture):
+            await asyncio.Event().wait()
+
+        for case in ("error", "timeout"):
+            with self.subTest(case=case):
+                await self.reset_ledger()
+                observe = AsyncMock(
+                    side_effect=RuntimeError("database is locked") if case == "error" else blocked,
+                )
+                deadline = (
+                    patch("taskonaut.inference_usage.WRITE_TIMEOUT_SECONDS", 0.05)
+                    if case == "timeout" else contextlib.nullcontext()
+                )
+                with patch.object(self.service, "observe", observe), deadline:
+                    sent, response = await self.dispatch(headers=headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(observe.await_count, 1)
+                request, usage, standing = await self.rows()
+                self.assertEqual((request.status, usage.status), ("dispatching", "pending"))
+                self.assertIsNone(request.cost_usd)
+                self.assertIsNone(usage.cost_usd)
+                self.assertEqual(usage.cost_status, "missing")
+                self.assertEqual(standing.excluded_subscription_requests, 0)
+                self.assertEqual(standing.coverage, "incomplete")
+                self.assertEqual(standing.unknown_dispatched_count, 1)
+                self.assertEqual(standing.settled_usd, Decimal(0))
 
     async def test_unterminated_completion_cannot_become_included_proof_during_finish(self):
         body = b'data: {"type":"response.completed","response":{"object":"response","status":"completed"}}'
@@ -713,6 +756,32 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
             run_id="turn", visit=1, node_id="agent", graph=SimpleNamespace(revision=1),
             manifest_digest="manifest", policy_digest="policy", selection=None, invocation_id=None,
         )
+
+    async def test_included_affinity_is_scoped_to_one_authorized_graph_visit(self):
+        metered = InferenceRoute(
+            alias="metered", model="vendor/metered", transport="litellm", supported_efforts=("high",),
+        )
+        await self._fallback_fixture(self.route, metered)
+
+        async def group(text):
+            await self.reset_ledger()
+            sent, _ = await self.dispatch(
+                request_headers={"x-litellm-session-id": "foreign", "x-litellm-trace-id": "foreign"},
+                content=json.dumps({"model": MODEL, "input": text, "reasoning": {"effort": "high"}}).encode(),
+                headers={"x-inference-billing": "included-only", "x-litellm-model-id": MODEL},
+            )
+            request, = sent
+            self.assertNotIn("x-litellm-trace-id", request.headers)
+            self.assertEqual(json.loads(request.content)["input"], text)
+            return request.headers["x-litellm-session-id"], request.headers["x-litellm-call-id"]
+
+        first, call_id = await group("before tool")
+        self.assertRegex(first, r"^[0-9a-f]{64}$")
+        second, next_call_id = await group("after tool")
+        self.assertEqual(first, second)
+        self.assertNotEqual(call_id, next_call_id)
+        self.scope.graph.visit += 1
+        self.assertNotEqual(first, (await group("another visit"))[0])
 
     async def test_missing_included_proof_never_falls_back_to_the_paid_route(self):
         metered = InferenceRoute(
@@ -872,6 +941,8 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[0].headers["authorization"], "Bearer " + INCLUDED)
         self.assertNotIn("x-inference-dispatch", sent[0].headers)
+        self.assertIn("x-litellm-session-id", sent[0].headers)
+        self.assertNotIn("x-litellm-session-id", sent[1].headers)
         self.assertEqual(sent[1].headers["authorization"], "Bearer " + PAID)
         for header in (
             "x-inference-dispatch", "x-inference-billing", "x-litellm-model-id",
@@ -983,6 +1054,23 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(standing.excluded_subscription_requests, 0)
                 self.assertEqual(standing.coverage, "complete")
                 self.assertEqual(standing.settled_usd, Decimal("0.001"))
+
+    async def test_final_accounting_failure_preserves_hold_and_reports_only_error_type(self):
+        body = b'{"error":{"code":"server_is_overloaded"}}'
+        with (
+            patch.object(self.service, "observe", side_effect=TimeoutError("private database detail")),
+            self.assertLogs("taskonaut.inference_usage", "WARNING") as logs,
+        ):
+            sent, response = await self.dispatch(status=503, body=body)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((response.status_code, response.content), (503, body))
+        request, usage, standing = await self.rows()
+        self.assertEqual((request.status, usage.status), ("dispatching", "pending"))
+        self.assertEqual(standing.unknown_dispatched_count, 1)
+        self.assertTrue(standing.admission_blocked)
+        self.assertIn(request.request_key, logs.output[0])
+        self.assertIn("TimeoutError", logs.output[0])
+        self.assertNotIn("private database detail", str(logs.output))
 
     async def test_unproven_or_conflicting_pre_dispatch_refusals_never_fall_back(self):
         metered = InferenceRoute(
@@ -1272,6 +1360,8 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[0].headers["authorization"], "Bearer " + PAID)
         self.assertEqual(sent[1].headers["authorization"], "Bearer " + INCLUDED)
+        self.assertNotIn("x-litellm-session-id", sent[0].headers)
+        self.assertIn("x-litellm-session-id", sent[1].headers)
         fallback_body = json.loads(sent[1].content)
         self.assertEqual(fallback_body["model"], MODEL)
         self.assertEqual(fallback_body["reasoning"], {"effort": "high"})
@@ -1362,11 +1452,8 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
         worker_activity = InferenceActivity(
             worker_database, scope, "worker-activity", logical_identity="worker-logical",
         )
-        token = INFERENCE_ACTIVITY.set(worker_activity)
-        try:
+        with INFERENCE_ACTIVITY.set(worker_activity):
             brokered = worker.proxy_request(worker_request, worker_activity.capture(worker_request))
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         app = FastAPI()
         app.include_router(product_inference_routes(self.service))
         async with httpx2.AsyncClient(
@@ -1482,7 +1569,11 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
 
         self.service.upstream = BrokerUpstream(2, transport=httpx2.MockTransport(gateway))
         self.database.authorize_scope = AsyncMock()
-        self.database.settings.model_timeout_seconds = 0.2
+        # Admission and the retained tail are separate budgets. The admission
+        # deadline (and the upstream client timeout sampled from it) covers
+        # real database and scheduler work before the first provider byte, so
+        # it must not expire because of a slow __aexit__.
+        self.database.settings.model_timeout_seconds = 30
         content = json.dumps({"model": MODEL, "input": "hello", "stream": True,
                               "reasoning": {"effort": "high"}}).encode()
         async def receive():
@@ -1496,14 +1587,24 @@ class IncludedRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
         )):
             response = await endpoint(request, "responses")
         self.assertEqual(response.status_code, 200, response.body if hasattr(response, "body") else None)
+        # The stream deadline is sampled when the body starts being forwarded.
+        # It bounds the live forward and the retained tail on its own, so the
+        # tail keeps a real bound independent of admission.
+        self.database.settings.model_timeout_seconds = 5
         iterator = aiter(response.body_iterator)
         self.assertEqual(await anext(iterator), b": keepalive\n\n")
         pending = asyncio.create_task(anext(iterator))
-        await asyncio.wait_for(reading.wait(), 1)
+        # The live forward keeps a liveness bound strictly inside the 5 s
+        # stream deadline, so a stalled read fails as itself instead of
+        # cancelling this test task at the deadline.
+        await asyncio.wait_for(reading.wait(), 3)
+        self.assertFalse(pending.done())
         pending.cancel()
         release.set()
+        # The retained tail keeps its own 5 s bound; this liveness bound must
+        # outlast it for the timeout case while the stream is still open.
         with self.assertRaises(asyncio.CancelledError):
-            await asyncio.wait_for(pending, 2)
+            await asyncio.wait_for(pending, 10)
         request_row, usage, _ = await self.rows()
         self.assertEqual(len(sent), 1)
         expected = INCLUDED_COST_SOURCE if case == "success" else None
@@ -1680,8 +1781,7 @@ class IncludedSdkWireTests(unittest.IsolatedAsyncioTestCase):
             product_grant=None,
         )
         activity = InferenceActivity(database, scope, "sdk-wire", logical_identity="sdk-wire")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             with (
                 patch.object(httpx2.AsyncHTTPTransport, "handle_async_request", gateway),
                 patch("taskonaut.inference_usage.UsageCapture.persist", new=AsyncMock()),
@@ -1692,8 +1792,6 @@ class IncludedSdkWireTests(unittest.IsolatedAsyncioTestCase):
                     {"openai_reasoning_effort": ReasoningEffort.HIGH.value},
                     ModelRequestParameters(),
                 )
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         self.assertEqual(response.text, "Done.")
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0].headers["authorization"], "Bearer " + INCLUDED)
@@ -1754,8 +1852,7 @@ class IncludedSdkWireTests(unittest.IsolatedAsyncioTestCase):
             product_grant=None,
         )
         activity = InferenceActivity(database, scope, "sdk-unproved", logical_identity="sdk-unproved")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             with (
                 patch.object(httpx2.AsyncHTTPTransport, "handle_async_request", gateway),
                 patch("taskonaut.inference_usage.UsageCapture.persist", new=AsyncMock()),
@@ -1766,8 +1863,6 @@ class IncludedSdkWireTests(unittest.IsolatedAsyncioTestCase):
                     {"openai_reasoning_effort": ReasoningEffort.HIGH.value},
                     ModelRequestParameters(),
                 )
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         self.assertEqual(response.text, "Done.")
         self.assertEqual(len(requests), 1)
         values = activity.latest.values
@@ -1791,7 +1886,7 @@ class IncludedGraphOutputHoldTests(unittest.IsolatedAsyncioTestCase):
             ))
         settings = Settings(
             _env_file=None, data_dir=Path(directory.name),
-            database_url="sqlite+aiosqlite:///:memory:",
+            database_url=f"sqlite+aiosqlite:///{directory.name}/ledger.sqlite",
             product_mode="standalone", database_schema="", default_model=ALIAS,
             model_routes=routes, gateway_url=BASE,
             gateway_key=SecretStr(PAID), gateway_included_key=SecretStr(INCLUDED),
@@ -1946,6 +2041,29 @@ class IncludedGraphOutputHoldTests(unittest.IsolatedAsyncioTestCase):
             INFERENCE_ACTIVITY.reset(token)
             await transport.aclose()
         return sent, response
+
+    async def await_cancellation_phase(self, task, phase, *, timeout=5):
+        waiting = asyncio.create_task(phase.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {task, waiting}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+        if task in done:
+            task.result()
+            self.fail("The request finished before the cancellation phase started.")
+        if waiting not in done:
+            self.fail(f"The request did not reach the cancellation phase within {timeout} seconds.")
+
+    @staticmethod
+    async def finish_request_task(task, *, release=None):
+        if release is not None:
+            release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     async def broker_disconnect_during_graph_authorization(self, *, deny):
         from starlette.requests import Request
@@ -2188,6 +2306,12 @@ class IncludedGraphOutputHoldTests(unittest.IsolatedAsyncioTestCase):
         fallback = reservations[self.output_fingerprint(sent[1].content)]
         self.assertEqual(fallback.settled_units, len(paid_body))
         self.assertEqual(fallback.result_digest, hashlib.sha256(paid_body).hexdigest())
+        async with self.database.sessions() as db:
+            models = (await db.scalars(select(AgentGraphReservation).where(
+                AgentGraphReservation.kind == "model"))).all()
+        # The confirmed pre-dispatch rejection and its fallback are one model step.
+        self.assertEqual([row.identity for row in models],
+                         [hashlib.sha256(b"inference:included-graph").hexdigest()])
 
     async def test_malformed_refusal_settles_actual_body_bytes(self):
         await self.prepare_graph()
@@ -2273,13 +2397,13 @@ class IncludedGraphOutputHoldTests(unittest.IsolatedAsyncioTestCase):
         token = INFERENCE_ACTIVITY.set(activity)
         task = asyncio.create_task(transport.handle_async_request(request))
         try:
-            await asyncio.wait_for(settle_started.wait(), 1)
+            await self.await_cancellation_phase(task, settle_started)
             task.cancel()
             release_settle.set()
             with self.assertRaises(asyncio.CancelledError):
                 await task
         finally:
-            release_settle.set()
+            await self.finish_request_task(task, release=release_settle)
             INFERENCE_ACTIVITY.reset(token)
             await transport.aclose()
         self.assertEqual(len(sent), 1)
@@ -2317,11 +2441,12 @@ class IncludedGraphOutputHoldTests(unittest.IsolatedAsyncioTestCase):
         token = INFERENCE_ACTIVITY.set(activity)
         task = asyncio.create_task(transport.handle_async_request(request))
         try:
-            await asyncio.wait_for(read_started.wait(), 1)
+            await self.await_cancellation_phase(task, read_started)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
         finally:
+            await self.finish_request_task(task)
             INFERENCE_ACTIVITY.reset(token)
             await transport.aclose()
         self.assertEqual(len(sent), 1)

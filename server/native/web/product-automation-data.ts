@@ -1,18 +1,22 @@
 import type {
   ConnectionView, EventTriggerInput, GraphConfigurationInput, GraphParameterOutput, ProductAutomationDefinition, ProductAutomationHistoryEntry, ProductAutomationPreview,
-  WebhookMappingOutput, TriggerInput,
+  WebhookConnectorInput, WebhookConnectorOutput, WebhookEnvelopeMappingInput, WebhookEnvelopeMappingOutput, WebhookMappingInput, WebhookMappingOutput, TriggerInput,
   ProductAutomationSummary, TimingOutput, ProductAutomationTrigger,
+  TriggerFiltersInput, TriggerFiltersOutput, WebhookAuthConfigInput, WebhookAuthConfigOutput,
 } from "./generated/api"
 import { equal, mergeFields, type RebaseChoice, type RebaseConflict } from "./draft-rebase.ts"
 import { InterfaceError, t } from "./i18n"
 import { ApiError } from "./api"
 import { parseLaunchParameters } from "./process-launch-state"
 import { automationStatusValue, type ProductStatusValue } from "./product-list-status"
+import { automationSourceLabel } from "./automation-helpers.js"
 
 export type {
   ProductAutomationHistoryPage as AutomationHistoryPage, ProductAutomationInventory as AutomationInventory,
   ProductAutomationRunResult as AutomationRunResult, ProductAutomationWebhookInfo as AutomationWebhookInfo,
   ProductAutomationWebhookResult as AutomationWebhookResult, ProductAutomationTestResult as AutomationTestResult,
+  TriggerFiltersInput, WebhookAuthConfigInput, WebhookConnectorInput, WebhookConnectorOutput,
+  WebhookEnvelopeMappingInput, WebhookMappingInput,
 } from "./generated/api"
 
 export type AutomationTiming = TimingOutput
@@ -26,6 +30,18 @@ export type AutomationSchedule = NonNullable<ProductAutomationPreview["schedule"
 export type AutomationHistory = ProductAutomationHistoryEntry
 export type { ProductEnvironment as AutomationEnvironment } from "./generated/api"
 export type AutomationConnection = Pick<ConnectionView, "id" | "name" | "kind" | "enabled" | "shared" | "read_only">
+
+export function connectorEventLabel(connector: WebhookConnectorInput | WebhookConnectorOutput, id: string): string {
+  const selected = connector.events.find(item => item.id === id)
+  if (!selected) return id
+  return connector.events.filter(item => item.label === selected.label).length > 1
+    ? `${selected.label} · ${selected.id}` : selected.label
+}
+
+export function connectorEventSummary(event: Pick<AutomationEvent, "event" | "webhook_connector">): string | null {
+  const connector = event.webhook_connector
+  return connector ? `${connector.name} · ${connectorEventLabel(connector, event.event)}` : null
+}
 
 export function automationGraphSeed(
   definition: Pick<AutomationDefinition, "graph" | "selection"> | undefined, useGraphModel: boolean,
@@ -186,6 +202,43 @@ export function automationNativeError(value: string): string {
     : t("automation.nativeErrorUnknown")
 }
 
+const outcomeDetailKeys = {
+  "Admitted by the owner's explicit Run now request.": "automation.detailManualRun",
+  "Admitted to the native execution core.": "automation.detailScheduledRun",
+  "Paused or changed before admission.": "automation.detailPausedOrChanged",
+  "Original owner authority is no longer current.": "automation.detailAuthorityExpired",
+  "Occurrence exceeded the fifteen-minute catch-up window.": "automation.detailCatchupExceeded",
+  "A legacy occurrence is still active.": "automation.detailLegacyActive",
+  "Overlap policy skipped this occurrence while the previous run is active.": "automation.detailOverlapSkipped",
+  "Saved connections or workspace selections require owner attention.": "automation.detailNeedsAttention",
+  "Hourly invocation limit reached.": "automation.detailRateLimited",
+} as const
+
+/** Translate known admission receipt sentences while preserving unknown diagnostics verbatim. */
+export function automationOutcomeDetail(value: string | null | undefined): string {
+  if (!value) return ""
+  return Object.hasOwn(outcomeDetailKeys, value)
+    ? t(outcomeDetailKeys[value as keyof typeof outcomeDetailKeys])
+    : value
+}
+
+export function automationOverlapLabel(
+  overlap: AutomationDefinition["overlap"] | string | undefined,
+  sessionId?: string | null,
+  queueEvents?: boolean,
+): string {
+  if (sessionId) return t("automation.waitForChat")
+  if (overlap === "skip") return t("automation.overlapSkip")
+  if (overlap === "queue" || queueEvents) return t("automation.overlapQueue")
+  return t("automation.overlapAllowAll")
+}
+
+export function automationEnvironmentLabel(environmentId: string): string {
+  if (environmentId === "auto") return t("automation.environmentAuto")
+  if (environmentId === "none") return t("automation.environmentNone")
+  return environmentId
+}
+
 /** The service sends one application-owned notice; render its localized wording, never the English literal. */
 export function automationSharingNotice(): string {
   return t("automation.sharedResources")
@@ -221,10 +274,10 @@ export function automationActions(preview: AutomationPreview) {
   }
 }
 export function eventFieldVisible(event: AutomationEvent, name: string): boolean {
+  if (name === "mention") return event.provider !== "planfix" && !(event.provider === "slack" && event.event === "reaction.added")
   if (event.provider === "slack") return event.event === "reaction.added"
     ? !["text_contains", "text_starts_with", "sender_type", "include_thread_replies"].includes(name) : name !== "reaction"
   if (event.provider === "gitlab") {
-    if (name === "mention") return event.event === "note.merge_request"
     if (name === "action" || name === "status") return event.event !== "note.merge_request"
     if (name === "sender_type") return !event.mention
   }
@@ -235,6 +288,88 @@ export function eventFieldVisible(event: AutomationEvent, name: string): boolean
     if (name === "branch") return kind.startsWith("pull_request") || ["check_run", "push"].includes(kind)
   }
   return true
+}
+export function parseCsvList(value: string): string[] {
+  return value.split(",").map(item => item.trim()).filter(Boolean)
+}
+export function formatCsvList(values: readonly string[] | undefined): string {
+  return values ? values.join(", ") : ""
+}
+export function formatEnvelopePath(value: string[] | string | null | undefined): string {
+  if (!value) return ""
+  return Array.isArray(value) ? value.join(".") : value
+}
+export function parseEnvelopePath(value: string): string[] | null {
+  const parts = value.split(".").map(part => part.trim()).filter(Boolean)
+  return parts.length ? parts : null
+}
+export function compactTriggerFilters(filters: TriggerFiltersInput): TriggerFiltersInput | null {
+  const hasValues = Boolean(
+    filters.event_types?.length || filters.mention_handles?.length
+    || filters.allow_self_mention || filters.labels_any?.length || filters.labels_all?.length
+    || filters.states?.length || filters.exclude_authors?.length
+    || (filters.sender_type && filters.sender_type !== "any")
+    || filters.branches?.length || filters.target_branches?.length || filters.path_globs?.length || filters.regex_match?.trim(),
+  )
+  return hasValues ? filters : null
+}
+export function compactWebhookAuth(auth: WebhookAuthConfigInput): WebhookAuthConfigInput | null {
+  const mode = auth.mode ?? "auto"
+  const hasValues = mode !== "auto" || Boolean(auth.signature_header?.trim() || auth.signature_prefix?.trim() || auth.event_header?.trim())
+  return hasValues ? { ...auth, mode } : null
+}
+export function compactWebhookEnvelope(envelope: WebhookEnvelopeMappingInput): WebhookEnvelopeMappingInput | null {
+  const cleaned: WebhookEnvelopeMappingInput = {}
+  let count = 0
+  for (const [key, value] of Object.entries(envelope)) {
+    if (key === "text_fields" && value && typeof value === "object" && Object.keys(value).length > 0) {
+      cleaned.text_fields = value as Record<string, string[]>
+      count += 1
+    } else if (Array.isArray(value) && value.length > 0) {
+      (cleaned as Record<string, unknown>)[key] = value
+      count += 1
+    }
+  }
+  return count > 0 ? cleaned : null
+}
+export function changeAutomationFilterField(
+  event: AutomationEvent,
+  field: keyof TriggerFiltersInput,
+  value: unknown,
+): AutomationEvent {
+  const next: TriggerFiltersInput = { ...(event.filters ?? {}), [field]: value }
+  if (field === "mention_fields" && !next.mention_fields?.length) delete next.mention_fields
+  const compacted = compactTriggerFilters(next)
+  const updated: AutomationEvent = { ...event }
+  if (compacted) updated.filters = compacted
+  else delete updated.filters
+  return updated
+}
+export function changeAutomationWebhookAuth(
+  event: AutomationEvent,
+  patch: Partial<WebhookAuthConfigInput>,
+): AutomationEvent {
+  const next: WebhookAuthConfigInput = { ...(event.webhook_auth ?? { mode: "auto" }), ...patch }
+  const compacted = compactWebhookAuth(next)
+  const updated: AutomationEvent = { ...event }
+  if (compacted) updated.webhook_auth = compacted
+  else delete updated.webhook_auth
+  return updated
+}
+export function changeAutomationWebhookEnvelope(
+  event: AutomationEvent,
+  field: keyof WebhookEnvelopeMappingInput,
+  value: string,
+): AutomationEvent {
+  const next: WebhookEnvelopeMappingInput = { ...(event.webhook_envelope ?? {}) }
+  const parsed = parseEnvelopePath(value)
+  if (parsed) (next as Record<string, unknown>)[field] = parsed
+  else delete (next as Record<string, unknown>)[field]
+  const compacted = compactWebhookEnvelope(next)
+  const updated: AutomationEvent = { ...event }
+  if (compacted) updated.webhook_envelope = compacted
+  else delete updated.webhook_envelope
+  return updated
 }
 /** Event sources come from the server's event_choices; only those providers are offered. */
 export function isAutomationProvider(value: string, choices: Record<string, unknown>): value is AutomationEvent["provider"] {
@@ -266,6 +401,133 @@ export function initialWebhookMapping(): WebhookMappingOutput {
     inputs: [{ name: "item", path: ["id"], type: "string" }], success_status: 202,
   }
 }
+export function isInitialWebhookMapping(mapping: WebhookMappingInput | WebhookMappingOutput | null | undefined): boolean {
+  if (!mapping) return false
+  return JSON.stringify(canonicalJson(mapping)) === JSON.stringify(canonicalJson(initialWebhookMapping()))
+}
+/** Editable portable starter: grouped alert notifications for a critical severity. */
+export function starterWebhookConnector(): WebhookConnectorInput {
+  return {
+    name: "Grouped alerts",
+    envelope: {
+      title: ["commonAnnotations", "summary"],
+      description: ["commonAnnotations", "description"],
+      url: ["externalURL"],
+      state: ["status"],
+      resource_id: ["groupKey"],
+    },
+    events: ["firing", "resolved"].map(status => ({
+      id: `alert.${status}`,
+      label: status === "firing" ? "Critical alert" : "Recovery",
+      where: [
+        { path: ["status"], one_of: [status] },
+        { path: ["commonLabels", "severity"], one_of: ["critical"] },
+      ],
+    })),
+  }
+}
+export function formatWebhookConnector(connector: WebhookConnectorInput): string {
+  return JSON.stringify({ ...connector, envelope: compactWebhookEnvelope(connector.envelope) ?? {} }, null, 2)
+}
+export function parseWebhookConnectorJson(value: string): WebhookConnectorInput {
+  let parsed: unknown
+  try { parsed = JSON.parse(value) } catch { throw new InterfaceError("automation.webhookConnectorInvalidJson") }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new InterfaceError("automation.webhookConnectorInvalidJson")
+  return parsed as WebhookConnectorInput
+}
+export function hasWebhookEnvelope(envelope: WebhookEnvelopeMappingInput | null | undefined): boolean {
+  return compactWebhookEnvelope(envelope ?? {}) !== null
+}
+/**
+ * A connector cannot coexist with payload mapping, field extraction or regex filters.
+ * The untouched graph starter mapping is the one mapping an explicit apply may replace.
+ */
+export function webhookConnectorConflicts(event: AutomationEvent, requireWebhookMapping = false): boolean {
+  if (event.provider !== "webhook") return false
+  const mappingConflict = Boolean(event.webhook_mapping) && !(requireWebhookMapping && isInitialWebhookMapping(event.webhook_mapping))
+  return mappingConflict || hasWebhookEnvelope(event.webhook_envelope) || Boolean(event.payload_pattern?.trim())
+}
+/** Applying validated connector JSON keeps receiver auth and filters and drops incompatible fields. */
+export function applyWebhookConnector(event: AutomationEvent, connector: WebhookConnectorInput): AutomationEvent {
+  const next: AutomationEvent = {
+    ...event, provider: "webhook", webhook_connector: connector, payload_pattern: "",
+  }
+  delete next.webhook_mapping
+  delete next.webhook_envelope
+  if (!connector.events.some(item => item.id === event.event)) next.event = connector.events[0]?.id ?? event.event
+  return next
+}
+/** Removing a connector never clears receiver auth or filters; graph entries restore their starter mapping. */
+export function removeWebhookConnector(event: AutomationEvent, requireWebhookMapping = false): AutomationEvent {
+  const next: AutomationEvent = { ...event, payload_pattern: "" }
+  delete next.webhook_connector
+  delete next.webhook_envelope
+  if (requireWebhookMapping) next.webhook_mapping = initialWebhookMapping()
+  else delete next.webhook_mapping
+  return next
+}
+export function triggerFiltersOutput(filters: TriggerFiltersInput): TriggerFiltersOutput {
+  return {
+    allow_self_mention: filters.allow_self_mention ?? false,
+    branches: filters.branches ?? [],
+    event_types: filters.event_types ?? [],
+    exclude_authors: filters.exclude_authors ?? [],
+    labels_all: filters.labels_all ?? [],
+    labels_any: filters.labels_any ?? [],
+    mention_fields: filters.mention_fields ?? ["title", "description", "comment", "body", "note", "text"],
+    mention_handles: filters.mention_handles ?? [],
+    path_globs: filters.path_globs ?? [],
+    regex_match: filters.regex_match ?? "",
+    sender_type: filters.sender_type ?? "any",
+    states: filters.states ?? [],
+    ...(filters.target_branches?.length ? { target_branches: filters.target_branches } : {}),
+  }
+}
+export function webhookAuthConfigOutput(auth: WebhookAuthConfigInput): WebhookAuthConfigOutput {
+  return {
+    mode: auth.mode ?? "auto",
+    signature_header: auth.signature_header ?? "",
+    signature_prefix: auth.signature_prefix ?? "",
+    event_header: auth.event_header ?? "",
+  }
+}
+export function webhookEnvelopeMappingOutput(envelope: WebhookEnvelopeMappingInput): WebhookEnvelopeMappingOutput {
+  const textFields = Object.fromEntries(Object.entries(envelope.text_fields ?? {}).map(([key, value]) => [key, [...value]]))
+  return {
+    event_type: envelope.event_type ?? null,
+    action: envelope.action ?? null,
+    resource_type: envelope.resource_type ?? null,
+    resource_id: envelope.resource_id ?? null,
+    url: envelope.url ?? null,
+    actor_username: envelope.actor_username ?? null,
+    actor_id: envelope.actor_id ?? null,
+    actor_is_bot: envelope.actor_is_bot ?? null,
+    actor_is_system: envelope.actor_is_system ?? null,
+    title: envelope.title ?? null,
+    description: envelope.description ?? null,
+    comment: envelope.comment ?? null,
+    body: envelope.body ?? null,
+    text_fields: textFields,
+    labels: envelope.labels ?? null,
+    state: envelope.state ?? null,
+    conclusion: envelope.conclusion ?? null,
+    branch: envelope.branch ?? null,
+    target_branch: envelope.target_branch ?? null,
+    sha: envelope.sha ?? null,
+    paths: envelope.paths ?? null,
+  }
+}
+export function webhookConnectorOutput(connector: WebhookConnectorInput): WebhookConnectorOutput {
+  return {
+    name: connector.name,
+    envelope: webhookEnvelopeMappingOutput(connector.envelope ?? {}),
+    events: connector.events.map(event => ({
+      id: event.id,
+      label: event.label,
+      where: event.where.map(condition => ({ path: [...condition.path], one_of: [...condition.one_of] })),
+    })),
+  }
+}
 export function changeAutomationRepository(definition: AutomationDefinition, repoUrl: string): AutomationDefinition {
   return { ...definition, repo_url: repoUrl, github_repository_id: repoUrl === definition.repo_url ? definition.github_repository_id : null }
 }
@@ -294,8 +556,16 @@ const blockerMessages = (): Record<string, string> => ({
   specific_legacy_session_requires_continuation_mapping: t("automation.blockerSessionMapping"), selected_connections_require_onboarding_or_authorization: t("automation.blockerConnectionAuthorization"),
   selected_environment_requires_its_current_repository_connection: t("automation.blockerEnvironmentConnection"),
 })
-export function automationBlocker(code: string): string {
-  if (code.startsWith("webhook_receiver_not_configured:")) return t("automation.blockerWebhook", { name: code.slice("webhook_receiver_not_configured:".length) })
+export function receiverName(triggers: readonly AutomationTrigger[], provider: string): string {
+  return triggers.find(trigger => trigger.event?.provider === provider)?.event?.webhook_connector?.name
+    ?? automationSourceLabel(provider)
+}
+
+export function automationBlocker(code: string, triggers: readonly AutomationTrigger[]): string {
+  if (code.startsWith("webhook_receiver_not_configured:")) {
+    return t("automation.blockerWebhook", { name: receiverName(triggers, code.slice("webhook_receiver_not_configured:".length)) })
+  }
+  if (code === "youtrack_event_source_requires_one_project_scoped_connection") return t("automation.blockerIssueSource")
   if (code === "webhook_connection_required:gitlab") return t("automation.blockerGitlabWebhookConnection")
   if (code.startsWith("once_already_consumed:")) return t("automation.blockerOnceConsumed", { name: code.slice("once_already_consumed:".length) })
   if (code.startsWith("once_requires_future_time:")) return t("automation.blockerOnceFuture", { name: code.slice("once_requires_future_time:".length) })

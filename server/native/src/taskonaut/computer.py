@@ -1,6 +1,4 @@
 """Authenticated product controls around the conversation's existing workspace."""
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
@@ -12,11 +10,11 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_ai.workspaces import Workspace, WorkspaceRef, WorkspaceUnavailableError
 from sqlalchemy import delete, select, text, update
 
-from .contracts import RunScope
+from .contracts import WORKSPACE_REF, RunScope
 from .models import ComputerDesktop, ComputerLease, ComputerOperation, Session, Turn, User, new_id
 from .runner_contracts import RunnerScope
 
@@ -60,7 +58,7 @@ async def reject_other_writers(db, reference: WorkspaceRef, session_id: str) -> 
     now = time.time()
     for other_id, encoded in rows:
         try:
-            other = TypeAdapter(WorkspaceRef).validate_json(encoded)
+            other = WORKSPACE_REF.validate_json(encoded)
         except ValueError:
             continue
         if other.provider != "runner" or other.id != reference.id:
@@ -164,7 +162,7 @@ async def lease(runtime: Runtime, session_id: str, user: User, action: str, clie
     authorized_scope = session.workspace_scope
     if not session.workspace:
         raise HTTPException(409, "Send Taskonaut a task to start this conversation's computer.")
-    reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
+    reference = WORKSPACE_REF.validate_json(session.workspace)
     if action not in {"release", "handoff"} and not supports_surface(reference.provider, "desktop"):
         raise HTTPException(409, "This computer is not available for execution.")
     async with runtime.database.sessions.begin() as db:
@@ -184,7 +182,7 @@ async def lease(runtime: Runtime, session_id: str, user: User, action: str, clie
         assert session is not None
         if not session.workspace:
             raise HTTPException(409, "This conversation no longer has a computer.")
-        if TypeAdapter(WorkspaceRef).validate_json(session.workspace) != reference:
+        if WORKSPACE_REF.validate_json(session.workspace) != reference:
             raise HTTPException(409, "The computer changed. Reopen its panel.")
         if action not in {"release", "handoff"}:
             if not authorized_scope or session.workspace_scope != authorized_scope:
@@ -203,7 +201,7 @@ async def lease(runtime: Runtime, session_id: str, user: User, action: str, clie
         if action not in {"release", "handoff"} and maintenance_workspace(session.snapshot) is not None:
             raise HTTPException(409, "This computer is preserved for maintenance. Wait for execution to resume.")
         current = await db.get(ComputerLease, session_id)
-        reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
+        reference = WORKSPACE_REF.validate_json(session.workspace)
         desktop = await db.get(ComputerDesktop, session_id)
         if desktop is None:
             desktop = ComputerDesktop(
@@ -301,7 +299,7 @@ async def guest_request(workspace: Workspace, body: dict) -> dict:
 async def request(runtime: Runtime, session: Session, body: dict, *, actor_id: str) -> dict:
     if not session.workspace:
         raise HTTPException(409, "Send Taskonaut a task to start this conversation's computer.")
-    reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
+    reference = WORKSPACE_REF.validate_json(session.workspace)
     surface = "browser" if body.get("action") == "browser" else "desktop"
     if not supports_surface(reference.provider, surface):
         raise HTTPException(409, "This computer does not support the requested surface.")
@@ -334,7 +332,7 @@ def routes(runtime: Runtime, actor, *, cookie_name: str = "taskonaut_session") -
             # The same person may adopt an older client's unbound lease.
             if controller and controller.id == user.id and (desktop is None or not desktop.control_client):
                 controller = None
-        reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace) if session.workspace else None
+        reference = WORKSPACE_REF.validate_json(session.workspace) if session.workspace else None
         executable = False
         if reference and reference.provider == "runner" and session.workspace_scope:
             from .runner_capacity import RunnerCapacity
@@ -374,7 +372,7 @@ def routes(runtime: Runtime, actor, *, cookie_name: str = "taskonaut_session") -
                     from .runner_capacity import RunnerCapacity
                     from .runner_control import RunnerControl
 
-                    reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
+                    reference = WORKSPACE_REF.validate_json(session.workspace)
                     scope = RunnerScope(actor_id=user.id, workspace_key=session.workspace_scope)
                     binding = await RunnerCapacity(runtime.database).resolve(
                         session_id, scope, workspace_id=reference.id, modes=("desktop",),
@@ -410,7 +408,7 @@ def routes(runtime: Runtime, actor, *, cookie_name: str = "taskonaut_session") -
                 ).values(expires_at=int(time.time()) + LEASE_SECONDS))
                 desktop = await db.get(ComputerDesktop, session_id)
                 if desktop and session.workspace:
-                    desktop.workspace_id = TypeAdapter(WorkspaceRef).validate_json(session.workspace).id
+                    desktop.workspace_id = WORKSPACE_REF.validate_json(session.workspace).id
                     desktop.version = DESKTOP_VERSION
         # Frames travel through noVNC. A start response only needs readiness.
         return ComputerControlResult.model_validate({**value, "controlled": True})

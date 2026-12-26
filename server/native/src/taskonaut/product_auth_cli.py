@@ -20,8 +20,6 @@ not that person's interactive login.
 No credential value is read, printed or stored here.
 """
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import json
@@ -155,10 +153,10 @@ def main() -> None:
             raise AuthOperatorError("The sign-in policy command exceeds its bound.")
         body = model.model_validate_json(raw)
         result = asyncio.run(execute(arguments.command, body))
-    except (ValidationError, ValueError, TypeError):
-        parser.exit(2, "Invalid sign-in policy command; check the documented JSON fields.\n")
     except (AuthOperatorError, ProductConfigurationError, ProductDeploymentError) as error:
         parser.exit(1, str(error) + "\n")
+    except (ValidationError, ValueError, TypeError):
+        parser.exit(2, "Invalid sign-in policy command; check the documented JSON fields.\n")
     except Exception:  # noqa: BLE001 - transport errors may contain credential-bearing inputs
         parser.exit(1, "Sign-in policy operation did not settle; inspect status before retrying.\n")
     print(json.dumps(result, sort_keys=True))

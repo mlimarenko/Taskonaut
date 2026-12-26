@@ -5,8 +5,6 @@ continuation tables exist. Startup calls verify_source_continuation_fence.
 Neither function constructs Store, starts a runtime, or changes session data.
 """
 
-from __future__ import annotations
-
 import hashlib
 import re
 

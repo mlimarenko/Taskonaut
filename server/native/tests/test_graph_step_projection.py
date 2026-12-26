@@ -182,6 +182,8 @@ class StepProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(details.usage.model_dump(), {"requests": 2, "input_tokens": 18, "output_tokens": 12})
         self.assertTrue(details.reasoning_only)
         self.assertEqual((details.confirmed_actions, details.unverified_actions), (1, 1))
+        self.assertEqual((details.completed_steps, details.completed_tool_calls), (1, 0))
+        self.assertEqual(details.last_completed_step, "Agent")
 
         async with self.sessions.begin() as db:
             for name, response in (("orphan", None), ("refusal", "arbitrary provider text"), ("echo", "echo")):
@@ -201,6 +203,53 @@ class StepProjectionTests(unittest.IsolatedAsyncioTestCase):
             "requests": 3, "input_tokens": 18, "output_tokens": 14, "partial_tokens": True,
         })
         self.assertFalse(details.reasoning_only)
+
+    async def test_failed_turn_summarizes_completed_work_without_internal_node_ids(self):
+        from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
+
+        from taskonaut.api_views import TurnFailureDetails
+        from taskonaut.failure_diagnostics import failure_details
+
+        async with self.sessions.begin() as db:
+            turn = await db.get(Turn, "turn")
+            turn.status, turn.error = "failed", "Run stopped"
+            turn2 = Turn(
+                id="turn-2", session_id="session", actor_id="actor", request_key="turn-2",
+                request_fingerprint="f", prompt="fixture", model="test", status="failed",
+                workflow_id="taskonaut-turn-turn-2", error="Run stopped",
+                created_at="2026-01-01T00:00:00+00:00", finished_at="2026-01-01T00:01:00+00:00",
+            )
+            db.add(turn2)
+            db.add(AgentGraphAdmission(
+                turn_id="turn-2", root_turn_id="turn-2", graph_id="graph", revision=1,
+                revision_digest="a" * 64, manifest=json.dumps({"nodes": [{"id": "internal-node-id"}]}),
+                routes="{}", manifest_digest="b" * 64,
+                deadline=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+            ))
+            db.add(AgentGraphRun(turn_id="turn-2", node_id="internal-node-id", visit=2, transitions=1, state="failed"))
+            db.add(AgentGraphVisit(turn_id="turn-2", ordinal=1, node_id="internal-node-id",
+                                   started_at="2026-01-01T00:00:00+00:00", output_digest="c" * 64))
+        snapshot = SimpleNamespace(messages=[
+            ModelResponse(parts=[ToolCallPart("search", {"q": "x"}, tool_call_id="done")], run_id="turn"),
+            ModelRequest(parts=[ToolReturnPart("search", "ok", tool_call_id="done")]),
+            ModelResponse(parts=[ToolCallPart("read_file", {"path": "x"}, tool_call_id="pending")], run_id="turn"),
+        ])
+        runtime = SimpleNamespace(
+            database=SimpleNamespace(sessions=self.sessions),
+            settings=SimpleNamespace(model_routes=[]),
+        )
+        with patch("taskonaut.failure_diagnostics.progress_secrets", return_value=[]), \
+                patch("taskonaut.failure_diagnostics.latest_turn_snapshot", return_value=snapshot):
+            details = TurnFailureDetails.model_validate(await failure_details(runtime, turn))
+        self.assertEqual((details.completed_steps, details.completed_tool_calls), (1, 1))
+        self.assertEqual(details.last_completed_step, "Agent")
+
+        with patch("taskonaut.failure_diagnostics.progress_secrets", return_value=[]), \
+                patch("taskonaut.failure_diagnostics.latest_turn_snapshot", return_value=None):
+            unlabeled = TurnFailureDetails.model_validate(await failure_details(runtime, turn2))
+        self.assertEqual(unlabeled.completed_steps, 1)
+        self.assertIsNone(unlabeled.last_completed_step)
+        self.assertNotIn("internal-node-id", unlabeled.model_dump_json())
 
     async def test_retired_piping_launch_receipt_remains_visible_to_its_requester(self):
         from taskonaut.connections import scoped_operation_name

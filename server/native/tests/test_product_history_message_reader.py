@@ -1,6 +1,7 @@
 """Bounded reads of projected messages in earlier conversations."""
 
 import dataclasses
+import json
 import os
 import secrets
 import tempfile
@@ -9,6 +10,7 @@ from datetime import UTC, datetime
 from http.cookies import SimpleCookie
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -22,14 +24,14 @@ from app.schema_initializers import (
     initialize_user_roles,
 )
 from cryptography.fernet import Fernet
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from taskonaut.models import Base
-from taskonaut.product_history import MAX_MESSAGE_CHARS, ProductHistoryAdapter
-from taskonaut.product_history import routes as history_routes
+from taskonaut.product_history import MAX_MESSAGE_CHARS, ProductHistoryAdapter, ProfileReadMarkers
 from taskonaut.product_identity import ProductIdentityAdapter
+from taskonaut.product_routes import routes as product_routes
 from taskonaut.slack_audience import historical_messages
 
 POSTGRES = os.environ.get("TASKONAUT_TEST_POSTGRES")
@@ -80,9 +82,34 @@ class ProductHistoryMessageReaderTests(unittest.IsolatedAsyncioTestCase):
             await db.run_sync(Base.metadata.create_all)
         self.identity = ProductIdentityAdapter(settings, self.engine, schema=self.product,
                                                native_engine=self.engine)
-        self.history = ProductHistoryAdapter(self.identity, self.engine, schema=self.product)
+        self.history = ProductHistoryAdapter(
+            self.identity, self.engine, schema=self.product,
+            read_markers=ProfileReadMarkers(self.engine, self.native),
+        )
         self.member = await self.identity.current(self.ids["member"])
         self.other = await self.identity.current(self.ids["other"])
+        self.native_users = {
+            principal.id: SimpleNamespace(id=principal.id, auth_version=principal.native_auth_version)
+            for principal in (self.member, self.other)
+        }
+
+    def routes_app(self) -> FastAPI:
+        async def actor(request: Request, response: Response):
+            principal = await self.identity.authenticate(request)
+            request.state.product_principal = principal
+            return self.native_users[principal.id]
+
+        runtime = SimpleNamespace(
+            product_identity=self.identity, product_history=self.history,
+            product_files=None, product_continuations=None,
+            database=SimpleNamespace(
+                user=AsyncMock(side_effect=lambda user_id: self.native_users.get(user_id)),
+                slack_mentions=None, tracer=None,
+            ),
+        )
+        app = FastAPI()
+        app.include_router(product_routes(runtime, actor))
+        return app
 
     def drop_schemas(self):
         with psycopg.connect(POSTGRES, autocommit=True) as db:
@@ -110,6 +137,44 @@ class ProductHistoryMessageReaderTests(unittest.IsolatedAsyncioTestCase):
                VALUES (?,?,?,?,?,'2026-12-12T00:00:00+00:00',?,1) RETURNING id""",
             (run_id, role, content, status, uuid4().hex, self.member.id),
         )[0]["id"]
+
+    async def test_read_markers_persist_in_profile_and_control_unread(self):
+        run_id = uuid4().hex
+        self.seed_run(run_id, self.member.id)
+        async with self.engine.begin() as db:
+            await db.execute(text(
+                "INSERT INTO taskonaut_users(id,username,display_name,password,role,enabled,auth_version,preferences) "
+                "VALUES(:id,'member','Member','x','admin',true,1,:preferences)"
+            ), {"id": self.member.id, "preferences": '{"general":{"delivery_mode":"asap"},"keep":true}'})
+        page = await self.history.sessions(self.member, limit=1)
+        session = page["sessions"][0]
+        self.assertEqual(session["id"], run_id)
+        self.assertTrue(session["unread"])
+        self.assertNotIn("read_marker_key", session)
+        self.assertNotIn("completion_marker", session)
+        self.assertNotIn("unread_source", session)
+        app = self.routes_app()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
+            marked = await client.post(
+                f"/api/history/sessions/{run_id}/read", params={"source": "legacy"},
+                headers=self.headers("member"),
+            )
+        self.assertEqual(marked.status_code, 200)
+        self.assertEqual(marked.json(), {"id": run_id, "unread": False})
+        page = await self.history.sessions(self.member, limit=1)
+        self.assertFalse(page["sessions"][0]["unread"])
+        markers = await self.history.read_markers.read(self.member.id)
+        self.assertEqual(markers, {run_id: "now"})
+        async with self.engine.connect() as db:
+            stored = await db.scalar(text(
+                "SELECT preferences FROM taskonaut_users WHERE id=:id"
+            ), {"id": self.member.id})
+        document = json.loads(stored)
+        self.assertEqual(document["general"], {"delivery_mode": "asap"})
+        self.assertIs(document["keep"], True)
+        self.assertEqual(document["legacy_session_reads"], {run_id: "now"})
+        other = await self.history.sessions(self.other, limit=1)
+        self.assertEqual(other["sessions"], [])
 
     async def test_root_titles_use_the_displayed_title_and_not_message_or_prompt_matches(self):
         shown, hidden, private = (uuid4().hex for _ in range(3))
@@ -163,36 +228,70 @@ class ProductHistoryMessageReaderTests(unittest.IsolatedAsyncioTestCase):
         run_id = uuid4().hex
         self.seed_run(run_id, self.member.id)
         message_id = self.seed_message(run_id, "В" * MAX_MESSAGE_CHARS + END)
-        app = FastAPI()
-        app.include_router(history_routes(self.history))
+        shared_parent, child_id = uuid4().hex, uuid4().hex
+        self.seed_run(shared_parent, self.member.id, private=False)
+        self.seed_run(child_id, self.member.id, private=False)
+        self.store.execute("UPDATE runs SET parent_run_id=? WHERE id=?", (shared_parent, child_id))
+        app = self.routes_app()
         legacy_sid = "legacy-shared-history-session"
         legacy_cookie = self.identity.legacy_security.signer.dumps({
             "sid": legacy_sid, "role": "admin", "method": "password",
         })
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
-            url = f"/api/product/sessions/{run_id}/messages"
-            refused = await client.get("/api/product/sessions", headers={
+            for legacy_path in (
+                f"/api/product/sessions/{run_id}",
+                f"/api/product/sessions/{run_id}/messages",
+                f"/api/product/sessions/{run_id}/children",
+            ):
+                self.assertEqual((await client.get(legacy_path)).status_code, 404)
+            refused = await client.get("/api/history/sessions", params={"source": "legacy"}, headers={
                 "origin": ORIGIN, "cookie": f"workspace_session={legacy_cookie}",
                 "x-csrf-token": self.identity.legacy_security.csrf(legacy_sid),
             })
             self.assertEqual(refused.status_code, 401)
             headers = self.headers("member")
-            page = await client.get(url, headers=headers)
+            url = f"/api/history/sessions/{run_id}/messages"
+            page = await client.get(url, params={"source": "legacy"}, headers=headers)
             self.assertEqual(page.status_code, 200)
             revision = page.json()["messages"][0]["content_paging"]["revision"]
-            query = {"revision": revision, "part": 2}
+            query = {"source": "legacy", "revision": revision, "part": 2}
             endpoint = f"{url}/{message_id}"
             detail = await client.get(endpoint, params=query, headers=headers)
             self.assertEqual(detail.status_code, 200)
             self.assertEqual(detail.headers["cache-control"], "no-store")
-            self.assertEqual(detail.json(), {"session_id": run_id, "message_id": message_id, "content": END, **query})
-            for params in ({"part": 2}, {"revision": revision}, {**query, "part": 0},
-                           {**query, "part": 3}, {**query, "part": 10**12}, {**query, "revision": "bad"}):
+            self.assertEqual(
+                detail.json(),
+                {"session_id": run_id, "message_id": message_id, "content": END, "revision": revision, "part": 2},
+            )
+            for params in (
+                {"source": "legacy", "part": 2}, {"source": "legacy", "revision": revision},
+                {"revision": revision, "part": 2}, {**query, "part": 0},
+                {**query, "part": 3}, {**query, "part": 10**12}, {**query, "revision": "bad"},
+            ):
                 reply = await client.get(endpoint, params=params, headers=headers)
                 self.assertEqual(reply.status_code, 422)
                 self.assertNotIn(END, reply.text)
             denied = await client.get(endpoint, params=query, headers=self.headers("other"))
             self.assertEqual(denied.status_code, 404)
+            children = await client.get(
+                f"/api/history/sessions/{shared_parent}/children", params={"source": "legacy"}, headers=headers,
+            )
+            self.assertEqual(children.status_code, 200)
+            self.assertEqual([item["id"] for item in children.json()["sessions"]], [child_id])
+            self.assertEqual(children.json()["sessions"][0]["source"], "legacy")
+            self.assertEqual(children.json()["sessions"][0]["key"], f"legacy:{child_id}")
+            self.assertEqual(
+                (await client.get(
+                    f"/api/history/sessions/{shared_parent}/children", params={"source": "native"}, headers=headers,
+                )).status_code,
+                422,
+            )
+            self.assertEqual(
+                (await client.post(
+                    f"/api/history/sessions/{run_id}/read", params={"source": "native"}, headers=headers,
+                )).status_code,
+                422,
+            )
             self.store.execute("UPDATE messages SET revision=revision+1 WHERE id=?", (message_id,))
             changed = await client.get(endpoint, params=query, headers=headers)
             self.assertEqual(changed.status_code, 409)

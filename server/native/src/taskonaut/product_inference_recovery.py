@@ -1,12 +1,11 @@
 """Exact cost-receipt lookup for admitted native requests; no inference replay."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
 import logging
 import os
+import re
 import stat
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -20,7 +19,7 @@ from sqlalchemy.exc import IntegrityError
 
 from .inference_usage import InferenceUsage, money
 from .models import Event, Turn, now
-from .product_inference import INCLUDED_COST_SOURCE, ProductInferenceRequest, included_attempt
+from .product_inference import INCLUDED_COST_SOURCE, ProductInferenceRequest, included_route_pair
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +27,30 @@ if TYPE_CHECKING:
     from .product_inference import ProductInferenceService
 
 log = logging.getLogger(__name__)
+
+
+def recovered_zero_failure(row: ProductInferenceRequest, usage: InferenceUsage) -> bool:
+    """A recovered zero charge proves rejection only alongside a terminal failed pair."""
+    # Recovery verifies the local request in spend metadata even without response
+    # headers. A shortened receipt ID cannot reproduce the original scoped key.
+    receipt = row.cost_receipt_id
+    if not receipt or len(receipt) > 200 or re.fullmatch(r"sha256:[a-f0-9]{64}", receipt):
+        return False
+    if row.gateway_id is not None and (not row.gateway_id or row.gateway_id != usage.provider_request_id):
+        return False
+    return (
+        row.status == usage.status == "failed" and usage.provider == "litellm"
+        and row.cost_source == usage.cost_source == "gateway_recovery"
+        and row.cost_usd == usage.cost_usd == "0" and usage.cost_status == "actual"
+        and row.recovery_error is None and row.next_attempt_at is None and usage.coverage_error is None
+        and bool(row.id) and all(re.fullmatch(r"[a-f0-9]{64}", part) for part in (row.gateway_scope, row.key_hash))
+        and row.receipt_key == usage.receipt_key == row.gateway_receipt_key(receipt)
+        and all(value is None for value in (
+            usage.response_id, usage.response_model, usage.provider_timestamp, usage.input_tokens,
+            usage.output_tokens, usage.total_tokens, usage.cache_read_tokens, usage.cache_write_tokens,
+            usage.reasoning_tokens,
+        ))
+    )
 
 
 def read_failure_evidence(path: str, expected_sha256: str) -> dict:
@@ -80,7 +103,7 @@ class ProductInferenceRecovery:
             and (row.gateway_scope, row.key_hash) == self.service.scope()
         )
 
-    async def _incomplete_tool_call(self, db: AsyncSession, turn: Turn) -> bool:
+    async def _terminal_failure(self, db: AsyncSession, turn: Turn) -> str | None:
         from .failure_diagnostics import FAILURE_KIND, safe_failure_metadata
 
         sealed = await db.scalar(select(Event.content).where(
@@ -88,23 +111,54 @@ class ProductInferenceRecovery:
             Event.kind == FAILURE_KIND, Event.identity == f"failure-diagnostics:{turn.id}",
         ))
         if sealed is None:
-            return False
+            return None
         try:
             metadata = safe_failure_metadata(json.loads(self.service.database.security.unseal(sealed)))
         except (InvalidToken, ValueError):
-            return False
+            return None
         if metadata is None:
-            return False
+            return None
         terminal = metadata["exception_chain"][-1]
-        return terminal.get("application_type", terminal["type"]) == "IncompleteToolCall"
+        return terminal.get("application_type", terminal["type"])
 
     async def _response_case(
         self, db: AsyncSession, row: ProductInferenceRequest | None, usage: InferenceUsage | None, turn: Turn | None,
     ) -> str | None:
-        if row is not None and row.status == "completed" and usage is not None and turn is not None:
+        if row is not None and usage is not None and turn is not None and included_route_pair(vars(row), vars(usage)):
             if self._missing_included_source(row, usage, turn):
-                return "missing_included_source"
+                if usage.coverage_error is None and (row.status, usage.status) == ("completed", "completed"):
+                    return "missing_included_source"
+                if (
+                    (row.status, usage.status) == ("unknown", "interrupted")
+                    and turn.result is None and (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (None,) * 3
+                ):
+                    if usage.coverage_error is None:
+                        return "included_client_disconnect"
+                    if (
+                        usage.coverage_error == "inconsistent_response_terminal"
+                        and (usage.cache_read_tokens, usage.cache_write_tokens, usage.reasoning_tokens) == (None,) * 3
+                        and await self._terminal_failure(db, turn) == "ModelOverloadedError"
+                        and not await db.scalar(select(ProductInferenceRequest.id).where(
+                            ProductInferenceRequest.turn_id == turn.id, ProductInferenceRequest.id != row.id,
+                            ProductInferenceRequest.created_at >= row.created_at,
+                        ).limit(1))
+                    ):
+                        return "included_overload"
             return None
+        if (
+            row is not None and row.status in {"failed", "unknown"} and row.cost_usd is None
+            and row.finished_at and self.matches(row) and row.reserved_usd is not None
+            and turn is not None and turn.id == row.turn_id
+            and usage is not None and usage.cost_usd is None
+            and (usage.session_id, usage.turn_id, usage.actor_id, usage.model)
+            == (row.session_id, row.turn_id, row.actor_id, row.model)
+            and not (
+                row.status == "unknown" and turn.status == "stopped"
+                and usage.status == "interrupted" and usage.coverage_error == "invalid_usage_frame"
+            )
+            and not included_route_pair(vars(row), vars(usage))
+        ):
+            return "gateway_zero_cost_failure"
         if not (
             row is not None and row.status == "unknown" and row.finished_at and self.matches(row)
             and turn is not None and turn.id == row.turn_id
@@ -144,7 +198,7 @@ class ProductInferenceRecovery:
             and row.cost_source == usage.cost_source == "response_usage" and row.recovery_error is None
             and usage.provider_scope == row.gateway_scope and usage.request_key == row.request_key
             and row.receipt_key and usage.receipt_key == row.receipt_key
-            and await self._incomplete_tool_call(db, turn)
+            and await self._terminal_failure(db, turn) == "IncompleteToolCall"
         ):
             return "failed_incomplete_tool_call"
         return None
@@ -156,6 +210,7 @@ class ProductInferenceRecovery:
             or not row.finished_at or (usage.created_at, usage.finished_at) != (row.created_at, row.finished_at)
             or row.id != row.gateway_id or usage.provider_request_id != row.gateway_id
             or usage.operation != "inference" or usage.response_model != row.model or usage.response_id is not None
+            or usage.cost_status != "missing"
             or (usage.authority_root_id, usage.authority_id) != (row.authority_root_id, row.authority_id)
             or row.recovery_attempts or any(item is not None for item in (
                 row.reserved_usd, row.cost_usd, usage.cost_usd, row.cost_source, usage.cost_source,
@@ -167,13 +222,7 @@ class ProductInferenceRecovery:
             route = self.service.database.settings.policy_route(row.model)
         except ValueError:
             return False
-        if not route.included_only or self.service.route_scope(route) != (row.gateway_scope, row.key_hash):
-            return False
-        # The only missing part of the ordinary paired proof must be attribution.
-        return included_attempt(
-            {**vars(row), "cost_source": INCLUDED_COST_SOURCE},
-            {**vars(usage), "cost_source": INCLUDED_COST_SOURCE},
-        )
+        return route.included_only and self.service.route_scope(route) == (row.gateway_scope, row.key_hash)
 
     @staticmethod
     def _included_receipt(row, usage, record, attestation, ended) -> bool:
@@ -183,19 +232,57 @@ class ProductInferenceRecovery:
             or attestation["billing"] != "included-only" or attestation["single_dispatch"] is not True
             or not isinstance(attestation["model_id"], str) or not attestation["model_id"].strip()
             or record.get("model_id") != attestation["model_id"] or record.get("model_group") != row.model
-            or record.get("litellm_call_id") != row.id or record.get("status") != "success"
-            or record["metadata"].get("error_information") not in (None, {})
+            or record.get("litellm_call_id") != row.id
             or record.get("spend") != "0"
         ):
             return False
-        tokens = (record.get("prompt_tokens"), record.get("completion_tokens"), record.get("total_tokens"))
-        if (any(type(n) is not int or n < 0 for n in tokens) or tokens[0] + tokens[1] != tokens[2]
-                or not tokens[2] or tokens != (usage.input_tokens, usage.output_tokens, usage.total_tokens)):
+        token_fields = ("prompt_tokens", "completion_tokens", "total_tokens")
+        tokens = tuple(record.get(field) for field in token_fields)
+        if any(type(n) is not int or n < 0 for n in tokens) or tokens[0] + tokens[1] != tokens[2] or not tokens[2]:
             return False
         try:
             started = datetime.fromisoformat(record["startTime"])
-            return (datetime.fromisoformat(row.created_at) <= started <= ended <= datetime.fromisoformat(row.finished_at)
-                    and started.replace(microsecond=0) <= datetime.fromisoformat(usage.provider_timestamp) <= ended)
+            received = datetime.fromisoformat(usage.provider_timestamp)
+            finished = datetime.fromisoformat(row.finished_at)
+            if not (datetime.fromisoformat(row.created_at) <= started <= ended
+                    and started.replace(microsecond=0) <= received <= ended):
+                return False
+            metadata = record["metadata"]
+            error = metadata.get("error_information")
+            if usage.coverage_error == "inconsistent_response_terminal":
+                # Null retry counters are not evidence of zero attempts. The
+                # operator must independently attest to a single dispatch.
+                return (
+                    record.get("status") == "failure" and record["request_id"] == row.id
+                    and ended <= finished and tokens[0] > 0 and tokens[1] == 0
+                    and metadata == {
+                        "litellm_call_id": row.id, "status": "failure", "spend_logs_metadata": None,
+                        "attempted_retries": None, "attempted_fallbacks": None, "usage_object": {},
+                        "billed_retry_attempt": False,
+                        "error_information": {"error_code": "server_is_overloaded", "error_class": "InternalServerError"},
+                    }
+                    and metadata["billed_retry_attempt"] is False
+                )
+            if record.get("status") != "success":
+                return False
+            if usage.status == "interrupted":
+                # Gateway accounting may finish after the client disconnects.
+                # Its token totals are not a receipt for delivered output.
+                counts = metadata.get("usage_object")
+                return (
+                    set(metadata) == {"litellm_call_id", "spend_logs_metadata", "error_information",
+                                      "attempted_retries", "usage_object"}
+                    and error == {"error_code": "499", "error_class": "ClientDisconnected"}
+                    and metadata["litellm_call_id"] == row.id
+                    and metadata["spend_logs_metadata"] == {"taskonaut_request_id": row.id}
+                    and type(metadata["attempted_retries"]) is int and metadata["attempted_retries"] == 0
+                    and isinstance(counts, dict) and set(counts) == set(token_fields)
+                    and all(type(counts[k]) is int and counts[k] == record[k] for k in token_fields)
+                    and started <= finished <= ended and received <= finished
+                    and tokens[0] > 0 and tokens[1] > 0
+                )
+            return (error in (None, {}) and ended <= finished
+                    and tokens == (usage.input_tokens, usage.output_tokens, usage.total_tokens))
         except (KeyError, ValueError, TypeError):
             return False
 
@@ -233,15 +320,22 @@ class ProductInferenceRecovery:
                 return False
         if evidence["gateway_scope"] != row.gateway_scope:
             raise ReceiptError("scope_mismatch")
-        included = case == "missing_included_source"
+        included_evidence = {
+            "missing_included_source": "operator_verified_included_route",
+            "included_client_disconnect": "operator_verified_included_disconnect",
+            "included_overload": "operator_verified_included_overload",
+        }
+        included = case in included_evidence
         if included != ("included_route" in evidence):
             return False
         raw_record = evidence["record"]
         record_fields = {
             "request_id", "api_key", "litellm_call_id", "metadata", "status", "endTime", "spend",
         }
+        if included or case == "gateway_zero_cost_failure":
+            record_fields.update(("prompt_tokens", "completion_tokens", "total_tokens"))
         if included:
-            record_fields.update(("model_group", "model_id", "startTime", "prompt_tokens", "completion_tokens", "total_tokens"))
+            record_fields.update(("model_group", "model_id", "startTime"))
         if not isinstance(raw_record, dict) or set(raw_record) - record_fields:
             raise ReceiptError("invalid_operator_evidence")
         record = receipt_identity(raw_record, {
@@ -250,7 +344,19 @@ class ProductInferenceRecovery:
         error = record["metadata"].get("error_information")
         recovered_cost = None
         if included:
-            evidence_kind = "operator_verified_included_route"
+            evidence_kind = included_evidence[case]
+        elif case == "gateway_zero_cost_failure":
+            completion = record.get("completion_tokens")
+            if (
+                record.get("status") != "failure"
+                or money(record.get("spend")) != "0"
+                or not isinstance(error, dict)
+                or not (error.get("error_class") or error.get("error_code"))
+                or (completion is not None and (type(completion) is not int or completion != 0))
+            ):
+                return False
+            recovered_cost = "0"
+            evidence_kind = "operator_verified_gateway_zero_cost_failure"
         elif case == "gateway_rejection":
             if (
                 record.get("status") != "failure" or not isinstance(error, dict)
@@ -309,6 +415,8 @@ class ProductInferenceRecovery:
                     return False
                 self._bind_receipt(row, usage, record["request_id"])
                 row.cost_source = usage.cost_source = INCLUDED_COST_SOURCE
+                previous_error = usage.coverage_error
+                usage.coverage_error = None
                 db.add(Event(
                     session_id=row.session_id, turn_id=row.turn_id,
                     kind="inference_included_route_reconciled",
@@ -317,10 +425,12 @@ class ProductInferenceRecovery:
                         "request_id": row.id, "gateway_receipt_id": row.cost_receipt_id,
                         "previous_cost_source": None, "cost_source": INCLUDED_COST_SOURCE,
                         "cost": "missing", "evidence": evidence_kind,
+                        "previous_coverage_error": previous_error,
                         "evidence_sha256": evidence_sha256, "gateway_pod_uid": evidence["gateway_pod_uid"],
                     }),
                 ))
                 return True
+            previous_status = row.status
             row.status = "failed"
             if case != "gateway_rejection":
                 # The response was not delivered; only the gateway's terminal
@@ -334,11 +444,11 @@ class ProductInferenceRecovery:
                 identity=f"inference-response-failure:{row.id}",
                 content=json.dumps({
                     "request_id": row.id, "provider_request_id": usage.provider_request_id,
-                    "previous_status": "unknown", "status": "failed",
+                    "previous_status": previous_status, "status": "failed",
                     "cost": "recovered" if recovered_cost is not None else "unchanged",
                     "evidence": evidence_kind,
                     "gateway_status": record["status"],
-                    "response_delivery": "rejected" if case == "gateway_rejection" else "interrupted",
+                    "response_delivery": "rejected" if case in {"gateway_rejection", "gateway_zero_cost_failure"} else "interrupted",
                     "evidence_sha256": evidence_sha256,
                     "gateway_pod_uid": evidence["gateway_pod_uid"],
                     "gateway_receipt_id": record["request_id"],
@@ -442,8 +552,7 @@ class ProductInferenceRecovery:
 
     @staticmethod
     def _bind_receipt(row: ProductInferenceRequest, usage: InferenceUsage, receipt_id: str) -> None:
-        key = hashlib.sha256(f"{row.gateway_scope}/{row.key_hash}/{receipt_id}".encode()).hexdigest()
-        row.receipt_key = usage.receipt_key = key
+        row.receipt_key = usage.receipt_key = row.gateway_receipt_key(receipt_id)
         # Keep long Responses IDs addressable within the existing column width.
         row.cost_receipt_id = (
             receipt_id if len(receipt_id) <= 200
@@ -552,12 +661,11 @@ class ProductInferenceRecovery:
                 ProductInferenceRequest.key_hash == key_hash,
                 or_(
                     ProductInferenceRequest.next_attempt_at <= now(),
-                    # Earlier versions parked access-denied receipts forever.
-                    # Re-admit only that repairable state; ambiguous or invalid
-                    # charge evidence still requires explicit investigation.
+                    # Earlier versions parked access-denied or zero-cost failure
+                    # receipts forever. Re-admit only those safe states.
                     and_(
                         ProductInferenceRequest.next_attempt_at.is_(None),
-                        ProductInferenceRequest.recovery_error == "receipt_access_denied",
+                        ProductInferenceRequest.recovery_error.in_(("receipt_access_denied", "unverified_zero")),
                     ),
                 ),
             ).order_by(ProductInferenceRequest.next_attempt_at, ProductInferenceRequest.id).limit(BATCH_SIZE))).all())

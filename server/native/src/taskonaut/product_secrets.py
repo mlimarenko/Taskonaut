@@ -5,8 +5,6 @@ The old executor can never match that root against a legacy run. Generic task
 credentials are not transferred into shared runner workspaces.
 """
 
-from __future__ import annotations
-
 import copy
 import re
 from types import SimpleNamespace

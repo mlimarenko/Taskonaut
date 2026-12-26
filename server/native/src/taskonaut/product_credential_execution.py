@@ -1,7 +1,5 @@
 """Native request handles over the canonical vault; no legacy execution calls."""
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import json
@@ -11,11 +9,11 @@ from uuid import uuid4
 from app.credentials import CredentialRequest, ListCredentials, Resolve
 from app.requester_identity import same_requester
 from fastapi import HTTPException, Request
-from pydantic import SecretStr, TypeAdapter
-from pydantic_ai import ConversationTypeAdapter, DeferredToolResults
+from pydantic import SecretStr
+from pydantic_ai import ConversationTypeAdapter
 from sqlalchemy import select, text
 
-from .contracts import RunScope
+from .contracts import DEFERRED_RESULTS, RunScope
 from .models import Session, Turn, User, now
 from .product_connection_store import ConnectionSnapshot
 from .product_credential_models import ProductCredentialRequest as AccessRequest
@@ -517,7 +515,7 @@ class ProductCredentialExecution:
                         "note": "Resolve the other current questions or approvals before continuing."}
         resumed = await self.database.resume(
             actor, session_id, turn_id, "native-credentials:" + turn_id,
-            TypeAdapter(DeferredToolResults).dump_python(results, mode="json"),
+            DEFERRED_RESULTS.dump_python(results, mode="json"),
         )
         async with self.database.sessions.begin() as db:
             for row in await db.scalars(select(AccessRequest).where(AccessRequest.turn_id == turn_id)):

@@ -1,9 +1,6 @@
 """Classify tool-call failures without failing the agent turn."""
 
-from __future__ import annotations
-
 import asyncio
-import logging
 import traceback
 from builtins import TimeoutError as BuiltinTimeoutError
 from dataclasses import dataclass
@@ -37,8 +34,7 @@ from temporalio.exceptions import TimeoutError as TemporalTimeoutError
 from .. import execution_budget
 from ..connections import read_only_tool
 from ..presentation import redact
-
-logger = logging.getLogger(__name__)
+from ..structured_logging import log_event
 
 
 class Outcome(StrEnum):
@@ -61,6 +57,7 @@ class RetryPolicy:
         "TaskonautHistoryAuthorizationDenied",
         "WorkspaceUnavailableError",
         "UnexpectedModelBehavior",
+        "OutputTokenLimitExceeded",
         "UsageLimitExceeded",
     })
 
@@ -120,10 +117,15 @@ class ToolCaller:
                         "New guidance arrived before dispatch; this action did not execute."
                     ) from error
 
-                logger.warning(
-                    "Unexpected native tool error before its durable outcome: %s",
-                    "".join(traceback.format_tb(cause.__traceback__)[-16:]),
-                    extra={"tool": call.tool_name, "error_type": type(cause).__name__, "attempt": attempt},
+                tb = "".join(traceback.format_tb(cause.__traceback__)[-16:])
+                log_event(
+                    "tool_caller.unexpected_error",
+                    f"Unexpected native tool error before its durable outcome: {type(cause).__name__}",
+                    level="warn",
+                    tool=call.tool_name,
+                    error_type=type(cause).__name__,
+                    attempt=attempt,
+                    **({"stack": tb} if tb else {}),
                 )
                 outcome = self.outcome(cause, tool, attempt, once_only=once_only)
                 if outcome is Outcome.RETRY:

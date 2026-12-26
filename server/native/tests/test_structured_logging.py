@@ -1,7 +1,5 @@
 """Structured logging, redaction, fingerprint and event emission behavior."""
 
-from __future__ import annotations
-
 import asyncio
 import io
 import json
@@ -97,11 +95,8 @@ class FormatterTest(unittest.TestCase):
             try:
                 configure_logging(stream=stream, force=True)
                 log_event("exception", "background failure", level="error", request_id="untrusted")
-                token = structured_logging.request_id.set("a" * 32)
-                try:
+                with structured_logging.request_id.set("a" * 32):
                     log_event("exception", "request failure", level="error", request_id="untrusted")
-                finally:
-                    structured_logging.request_id.reset(token)
             finally:
                 configure_logging(stream=io.StringIO(), force=True)
                 logging.getLogger().handlers.clear()

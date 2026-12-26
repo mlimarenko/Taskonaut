@@ -105,8 +105,8 @@
 .agent-graph-stage { display: flex; flex-direction: column; min-block-size: min-content; min-width: 0; background: var(--ui-subtle); }
 .agent-graph-stage-bar { display: flex; flex-wrap: wrap; align-items: center; flex: 0 0 auto; gap: 8px 12px; min-width: 0; min-block-size: 46px; padding: 7px 14px; border-bottom: 1px solid var(--ui-border); }
 .agent-graph-stage-bar h2 { margin: 0; font-size: 15px; font-weight: 600; }
-.agent-graph-stage-views { display: flex; flex-wrap: wrap; gap: 4px; margin-inline-start: auto; }
-.agent-graph-stage-views [data-slot="button"] { border: 0; background: transparent; box-shadow: none; font-size: 14px; }
+.agent-graph-stage-views { display: flex; flex-wrap: wrap; gap: 4px; }
+.agent-graph-stage-views [data-slot="button"] { border: 0; background: transparent; box-shadow: none; font-size: 13px; }
 .agent-graph-stage-views [aria-pressed="true"] { color: var(--ui-foreground); box-shadow: inset 0 -2px var(--ui-primary); }
 .agent-graph-stage-views [data-slot="button"]:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
 .agent-graph-stage-meta { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -559,3 +559,20 @@
 .agent-graph-execution-stages li { padding-inline-start: 2px; }
 .agent-graph-execution-stages strong { display: block; font-size: 14px; }
 .agent-graph-execution-stages p { margin: 2px 0 0; color: var(--ui-muted); font-size: 12px; line-height: 1.5; }
+
+.agent-graph-bundle-dialog[data-slot="dialog-content"] { display: flex; flex-direction: column; max-width: min(640px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); min-block-size: 0; overflow: clip; }
+.agent-graph-bundle-dialog > :not(.agent-graph-bundle-body) { flex-shrink: 0; }
+.agent-graph-bundle-body { display: grid; gap: 14px; flex: 1 1 auto; min-block-size: 0; overflow-y: auto; padding: 2px; margin: -2px; }
+.agent-graph-bundle-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 12px; align-items: end; }
+.agent-graph-bundle-checks { display: grid; gap: 8px; }
+.agent-graph-bundle-check { display: flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; min-height: 32px; }
+.agent-graph-bundle-check-aligned { padding-bottom: 4px; }
+.agent-graph-bundle-picker { display: grid; gap: 8px; min-width: 0; }
+.agent-graph-bundle-picker-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.agent-graph-bundle-picker-bar > input { flex: 1 1 12rem; min-width: 0; }
+.agent-graph-bundle-list { display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow-y: auto; padding: 6px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); background: var(--ui-subtle); }
+.agent-graph-bundle-row { display: flex; flex: 0 0 auto; align-items: center; gap: 10px; min-width: 0; padding: 8px 10px; border-radius: var(--ui-radius-row); background: var(--ui-background); }
+.agent-graph-bundle-row > [data-slot="badge"] { flex: 0 0 auto; white-space: nowrap; }
+.agent-graph-bundle-row-name { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; line-height: 1.3; }
+.agent-graph-bundle-row-name small { color: var(--ui-muted); font-size: 12px; }
+.agent-graph-bundle-summary { margin: 0; font-size: 13px; color: var(--ui-muted); font-variant-numeric: tabular-nums; }

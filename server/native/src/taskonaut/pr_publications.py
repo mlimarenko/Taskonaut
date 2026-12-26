@@ -1,11 +1,9 @@
-"""Confirmed native GitHub creation receipts, independent of PR attachments.
+"""Confirmed native publication receipts, independent of PR attachments.
 
-The receipt identity and state/date validation preserve the semantics of
+The GitHub receipt identity and state/date validation preserve the semantics of
 app/pr_analytics.py and app/session_pull_requests.py without importing their
 runtime, credentials, or database.
 """
-
-from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
@@ -23,6 +21,17 @@ from .models import Base, Effect
 from .pull_requests import parse_pr_url
 
 SHARED_CREATIONS = frozenset({"github_create_pull_request", "github_open_pull_request"})
+GITLAB_PUBLICATION_OPERATIONS = frozenset({
+    "gitlab_create_merge_request", "gitlab_update_merge_request", "gitlab_close_merge_request",
+    "gitlab_merge_merge_request",
+})
+# Effect identities are hexadecimal. This prefix reserves a disjoint namespace
+# for GitLab's resource-keyed rows without changing the deployed schema.
+GITLAB_PUBLICATION_PREFIX = "gl:"
+
+
+def is_gitlab_publication(row: PRPublication) -> bool:
+    return row.id.startswith(GITLAB_PUBLICATION_PREFIX)
 
 
 def scoped_creations(connection_id: str) -> frozenset[str]:
@@ -164,12 +173,70 @@ async def persist_publication(database: Any, scope: RunScope, identity: str, rec
                 raise ValueError("A shared creation receipt requires its matching GitHub operation.")
         fields = asdict(receipt)
         target = {"url": fields.pop("url"), "repository": fields.pop("repository")}
-        insert = postgres_insert if database.settings.postgres_url else sqlite_insert
-        await db.execute(insert(PRPublication).values(
-            id=identity, actor_id=scope.actor_id, session_id=scope.session_id, turn_id=scope.turn_id,
-            model=scope.model, url_key=database.security.object_id(target["url"].casefold().encode()),
-            target=database.security.seal(target), **fields,
-        ).on_conflict_do_nothing(index_elements=["id"]))
+        await db.execute(publication_insert(database, scope, identity, fields, target, model=scope.model))
+
+
+def publication_insert(database: Any, scope: RunScope, identity: str, fields: dict[str, Any],
+                       target: dict[str, Any], *, model: str):
+    insert = postgres_insert if database.settings.postgres_url else sqlite_insert
+    return insert(PRPublication).values(
+        id=identity, actor_id=scope.actor_id, session_id=scope.session_id, turn_id=scope.turn_id,
+        model=model, url_key=database.security.object_id(target["url"].casefold().encode()),
+        target=database.security.seal(target), **fields,
+    ).on_conflict_do_nothing(index_elements=["id"])
+
+
+async def persist_gitlab_publication(database: Any, scope: RunScope, grant: Grant, operation: str,
+                                     value: dict[str, Any], observed_at: str, *, model: str) -> None:
+    """Project an exact ConnectorEffect observation, not tool arguments or a live write."""
+    metadata = value.get("_publication")
+    project, iid, permanent_id = (positive_id(value.get(key)) for key in ("project_id", "iid", "id"))
+    observed = utc(observed_at, require_timezone=True)
+    if (operation not in GITLAB_PUBLICATION_OPERATIONS or grant.kind != "gitlab" or grant.read_only
+            or not isinstance(metadata, dict) or not project or not iid or not permanent_id or observed is None):
+        return
+    state = metadata.get("state")
+    updated = utc(metadata.get("updated_at"), require_timezone=True)
+    if (state not in ("open", "draft", "closed", "merged") or updated is None
+            or not all(isinstance(metadata.get(key), str) and metadata[key] for key in ("instance", "url", "repository"))):
+        return
+    if operation == "gitlab_merge_merge_request" and state != "merged":
+        return
+    merged = utc(metadata.get("merged_at"), require_timezone=True) if state == "merged" else None
+    created = operation == "gitlab_create_merge_request"
+    key = json.dumps(["gitlab", metadata["instance"], project, iid], separators=(",", ":"))
+    identity = GITLAB_PUBLICATION_PREFIX + database.security.object_id(key.encode())[:61]
+    target = {
+        "provider": "gitlab", "project_id": project, "url": metadata["url"], "repository": metadata["repository"],
+        "state": state, "merged_at": merged.isoformat() if merged else None, "updated_at": updated.isoformat(),
+        "created": created, "mr_id": permanent_id,
+    }
+    fields = {
+        "connection_id": grant.id, "connection_revision": grant.revision, "number": iid, "repository_id": project,
+        "github_id": None, "created_at": observed.isoformat(), "github_created_at": None,
+    }
+    async with database.sessions.begin() as db:
+        if created or operation == "gitlab_merge_merge_request":
+            await db.execute(publication_insert(database, scope, identity, fields, target, model=model))
+        row = await db.scalar(select(PRPublication).where(PRPublication.id == identity).with_for_update())
+        if row is None:
+            return  # An edit alone does not establish a tracked publication.
+        prior = json.loads(database.security.unseal(row.target))
+        if (prior.get("provider") != "gitlab" or prior.get("mr_id") != permanent_id
+                or row.repository_id != project or row.number != iid):
+            return
+        if created and (not prior["created"] or fields["created_at"] < row.created_at):
+            row.actor_id, row.session_id, row.turn_id, row.model = scope.actor_id, scope.session_id, scope.turn_id, model
+            row.connection_id, row.connection_revision = grant.id, grant.revision
+            row.created_at = fields["created_at"]
+        prior["created"] = prior["created"] or created
+        if target["updated_at"] >= prior["updated_at"] and (prior["state"] != "merged" or state == "merged"):
+            row.url_key = database.security.object_id(target["url"].casefold().encode())
+            prior.update(url=target["url"], repository=target["repository"], state=state, updated_at=target["updated_at"])
+        if state == "merged":
+            prior["state"] = "merged"
+            prior["merged_at"] = prior["merged_at"] or target["merged_at"]
+        row.target = database.security.seal(prior)
 
 
 def verified_status(receipt: PRPublication, value: Any) -> dict[str, Any] | None:

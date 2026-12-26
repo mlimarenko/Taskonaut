@@ -1,15 +1,17 @@
 """Pydantic-owned graph administration, publication selection and run views."""
 
 from contextlib import contextmanager
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from .agent_graph_contracts import (
+    MAX_GRAPH_BUNDLE_REQUEST_BYTES,
     MAX_GRAPH_REQUEST_BYTES,
     RETIRED_BUILTIN_TOOLS,
     AgentGraphDefinition,
@@ -18,6 +20,11 @@ from .agent_graph_contracts import (
     BuiltinToolRef,
     ConnectorToolRef,
     GraphAccessUpdate,
+    GraphBundle,
+    GraphBundleExportRequest,
+    GraphBundleImportReceipt,
+    GraphBundleImportRequest,
+    GraphBundlePreview,
     GraphCatalogPresence,
     GraphCatalogPublication,
     GraphConnectionsPreview,
@@ -55,6 +62,7 @@ from .agent_graph_delivery_return import (
     return_origin,
     start_return,
 )
+from .agent_graph_fork import GraphForkReceipt
 from .agent_graph_instance import chat_instance
 from .agent_graph_models import (
     AgentGraphAdmission,
@@ -64,12 +72,38 @@ from .agent_graph_models import (
 )
 from .agent_graph_plan import build_plan
 from .agent_graph_predicates import validate_json_value
+from .agent_graph_rollback import GraphRollbackResult
 from .contracts import ExecutionContext, Grant
 from .delivery_check_status import DeliveryCheckStatus, fetch_delivery_check_status
 from .gateway_catalog import GatewayCatalogError
 from .model_catalog import ModelDescriptor, describe_model, validate_selection
 from .models import Session, Turn, User
+from .process_evals import EvalAssertion, ProcessEvalResult, evaluate_historical_run
 from .settings_api import admin
+
+
+class GraphForkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_node_id: GraphId
+    target_visit: int | None = Field(default=None, strict=True, ge=1)
+    override_inputs: dict[str, Any] | None = None
+    request_key: str | None = Field(default=None, min_length=1, max_length=160)
+
+
+class GraphRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(strict=True, ge=1)
+    publish: bool = False
+
+
+class ProcessEvalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    turn_id: str = Field(min_length=1, max_length=200)
+    assertions: EvalAssertion
+    case_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 @contextmanager
@@ -85,13 +119,12 @@ def _authoring_validation():
         ]) from error
 
 
-def validate_graph_import(raw: bytes) -> None:
-    if len(raw) > MAX_GRAPH_REQUEST_BYTES:
+def validate_graph_import(raw: bytes, *, max_bytes: int = MAX_GRAPH_REQUEST_BYTES, max_items: int = 100010, max_size: int = 4_001_000, max_depth: int = 34) -> None:
+    if len(raw) > max_bytes:
         raise HTTPException(413, "Graph import exceeds the request size limit.")
     try:
         value = parse_persisted_content(raw)
-        # Two envelope levels surround the already bounded definition.
-        validate_json_value(value, max_items=100010, max_size=4_001_000, max_depth=34)
+        validate_json_value(value, max_items=max_items, max_size=max_size, max_depth=max_depth)
     except ValueError:
         raise HTTPException(422, "Graph import must be a bounded, unambiguous JSON object.") from None
 
@@ -99,16 +132,24 @@ def validate_graph_import(raw: bytes) -> None:
 class GraphImportRoute(APIRoute):
     """Validate the original bytes before FastAPI decodes the typed body."""
 
+    max_bytes = MAX_GRAPH_REQUEST_BYTES
+    max_items = 100010
+    max_size = 4_001_000
+    max_depth = 34
+
     def get_route_handler(self):
         handler = super().get_route_handler()
 
         async def strict_import(request: Request):
             raw = bytearray()
             async for chunk in request.stream():
-                if len(raw) + len(chunk) > MAX_GRAPH_REQUEST_BYTES:
+                if len(raw) + len(chunk) > self.max_bytes:
                     raise HTTPException(413, "Graph import exceeds the request size limit.")
                 raw.extend(chunk)
-            validate_graph_import(bytes(raw))
+            validate_graph_import(
+                bytes(raw), max_bytes=self.max_bytes, max_items=self.max_items,
+                max_size=self.max_size, max_depth=self.max_depth,
+            )
 
             sent = False
 
@@ -122,6 +163,13 @@ class GraphImportRoute(APIRoute):
             return await handler(Request(request.scope, receive))
 
         return strict_import
+
+
+class GraphBundleImportRoute(GraphImportRoute):
+    max_bytes = MAX_GRAPH_BUNDLE_REQUEST_BYTES
+    max_items = 500_000
+    max_size = 16_000_000
+    max_depth = 40
 
 
 def _validated_selection(service, definition, user, selection, *, retained):
@@ -314,6 +362,23 @@ def routes(runtime, actor) -> APIRouter:
 
     router.include_router(import_router)
 
+    @router.post("/api/settings/agent-graphs/export", operation_id="exportAgentGraphBundle")
+    async def export_bundle(body: GraphBundleExportRequest, user: User = Depends(actor)) -> GraphBundle:
+        async with database.sessions() as db:
+            return await service.export_bundle(db, body, user)
+
+    bundle_import_router = APIRouter(route_class=GraphBundleImportRoute)
+
+    @bundle_import_router.post("/api/settings/agent-graphs/import/preview", operation_id="previewAgentGraphImport")
+    async def preview_bundle_import(body: GraphBundleImportRequest, user: User = Depends(actor)) -> GraphBundlePreview:
+        return await service.preview_bundle_import(body, user)
+
+    @bundle_import_router.post("/api/settings/agent-graphs/import/bundle", operation_id="importAgentGraphBundle")
+    async def import_bundle(body: GraphBundleImportRequest, user: User = Depends(actor)) -> GraphBundleImportReceipt:
+        return await service.import_bundle(body, user)
+
+    router.include_router(bundle_import_router)
+
     @router.get("/api/settings/agent-graphs/{graph_id}/revisions", operation_id="listAgentGraphRevisions")
     async def revisions(
         graph_id: str, before: int | None = Query(None, ge=1, le=2_147_483_647), limit: int = Query(50, ge=1, le=100),
@@ -377,6 +442,24 @@ def routes(runtime, actor) -> APIRouter:
     async def publish(graph_id: str, body: GraphPublish, user: User = Depends(actor)) -> GraphPublication:
         with _authoring_validation():
             return await service.publish(graph_id, body.expected_version, user)
+
+    @router.post(
+        "/api/settings/agent-graphs/{graph_id}/revisions/{revision}/rollback",
+        operation_id="rollbackAgentGraphRevision",
+    )
+    async def rollback_graph_revision(
+        graph_id: GraphId, revision: int, body: GraphRollbackRequest, user: User = Depends(actor),
+    ) -> GraphRollbackResult:
+        if revision < 1 or revision > 2_147_483_647:
+            raise HTTPException(422, "Select a valid process revision.")
+        with _authoring_validation():
+            return await service.rollback_revision(
+                graph_id,
+                revision,
+                expected_version=body.expected_version,
+                publish=body.publish,
+                actor=user,
+            )
 
     @router.post("/api/settings/agent-graphs/{graph_id}/unpublish", operation_id="unpublishAgentGraph")
     async def unpublish(graph_id: str, body: GraphPublish, user: User = Depends(actor)) -> GraphDraft:
@@ -445,11 +528,22 @@ def routes(runtime, actor) -> APIRouter:
                     raise HTTPException(409, "The original swarm mission is unavailable.")
                 await database.swarms.require_context(db, mission, user)
                 return await preview_retained_connections(database, db, user, reference, context, instance.connection_ids)
-            return await preview_process_connections(
+            preview = await preview_process_connections(
                 database, db, user, row, definition, context,
                 initial_ids=instance.connection_ids if instance else None,
                 youtrack_issue=instance.inputs.youtrack_issue if instance else None,
             )
+            if (session_id is not None and instance is None and session.owner_id == user.id
+                    and any(p.key == "reviewed_delivery" and p.type == "boolean" for p in definition.parameters)):
+                from .acceptance_contracts import DeliveryAcceptancePolicy
+
+                binding = await database.goals.folder_delivery(db, session, reference)
+                policy = binding[0].acceptance_policy if binding else None
+                if binding and isinstance(policy, DeliveryAcceptancePolicy) and any(
+                    connection.id == policy.grant_id for connection in preview.connections
+                ):
+                    return preview.model_copy(update={"reviewed_target": binding[1]})
+            return preview
 
     @router.put("/api/agent-graphs/default", operation_id="setDefaultAgentGraph")
     async def set_default(body: GraphDefaultRequest, user: User = Depends(actor)) -> GraphDefault:
@@ -575,6 +669,37 @@ def routes(runtime, actor) -> APIRouter:
             if await db.get(AgentGraphAdmission, turn_id) is None:
                 raise HTTPException(404, "This historical turn has no agent graph run.")
             return await service.steps(db, turn_id, after=after, limit=limit, objects=runtime.objects, viewer_id=user.id)
+
+    @router.post("/api/turns/{turn_id}/agent-graph/fork", status_code=202, operation_id="forkAgentGraphRun")
+    async def fork_graph_run(
+        turn_id: str, body: GraphForkRequest, user: User = Depends(actor),
+    ) -> GraphForkReceipt:
+        async with database.sessions.begin() as db:
+            return await service.fork_run(
+                db,
+                user,
+                turn_id,
+                target_node_id=body.target_node_id,
+                target_visit=body.target_visit,
+                override_inputs=body.override_inputs,
+                request_key=body.request_key,
+            )
+
+    @router.post("/api/settings/agent-graphs/{graph_id}/eval", operation_id="runProcessEval")
+    async def eval_process(
+        graph_id: GraphId, body: ProcessEvalRequest, user: User = Depends(actor),
+    ) -> ProcessEvalResult:
+        admin(user)
+        async with database.sessions() as db:
+            admission = await db.get(AgentGraphAdmission, body.turn_id)
+            if admission is None or admission.graph_id != graph_id:
+                raise HTTPException(404, "No admitted run for this graph matches turn_id.")
+        try:
+            return await evaluate_historical_run(
+                runtime, user, body.turn_id, body.assertions, case_id=body.case_id,
+            )
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from error
 
     @router.get("/api/turns/{turn_id}/launch", operation_id="getLaunchReceipt")
     async def launch(turn_id: str, user: User = Depends(actor)) -> LaunchReceipt:

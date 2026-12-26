@@ -47,12 +47,16 @@ def approved_delivery_plan(
     ):
         raise PermissionError("The approved delivery plan does not match the authorized target.")
     if statement is not None:
-        try:
-            scope = DeliveryStatement.model_validate_json(statement) if isinstance(statement, str) else DeliveryStatement.model_validate(statement)
-        except ValueError:
-            raise PermissionError("The approved delivery statement is invalid.") from None
-        if (scope.project_id, scope.target_branch, scope.base_sha) != (
-            plan.project_id, plan.target_branch, plan.base_sha,
-        ):
-            raise PermissionError("The delivery plan does not match the approved statement.")
+        _validate_delivery_statement(plan, statement)
     return plan
+
+
+def _validate_delivery_statement(plan: DeliveryPlan, statement: object) -> None:
+    try:
+        scope = DeliveryStatement.model_validate_json(statement) if isinstance(statement, str) else DeliveryStatement.model_validate(statement)
+    except ValueError:
+        raise PermissionError("The approved delivery statement is invalid.") from None
+    if (scope.project_id, scope.target_branch, scope.base_sha) != (
+        plan.project_id, plan.target_branch, plan.base_sha,
+    ):
+        raise PermissionError("The delivery plan does not match the approved statement.")

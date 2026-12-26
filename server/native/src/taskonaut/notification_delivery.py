@@ -9,8 +9,6 @@ states, and revocation or disabling refuses a destination before its sealed
 payload is opened.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import hmac

@@ -1,7 +1,5 @@
 """Import an authenticated base bundle without changing checkout files or refs."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import pathlib

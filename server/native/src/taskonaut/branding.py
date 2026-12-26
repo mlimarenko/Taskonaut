@@ -5,12 +5,9 @@ The mark is decoded, checked and re-encoded while the settings load, so serving
 the document performs no image work and keeps no per-request decoding path.
 """
 
-from __future__ import annotations
-
 import base64
 import binascii
 import io
-import json
 import re
 import time
 import unicodedata
@@ -31,7 +28,8 @@ MARK_BYTES = 64 * 1024
 MARK_MIN_SIDE = 16
 MARK_MAX_SIDE = 512
 ICON_SIDE = 96
-BRAND_PRESET_ACCENTS = ("teal", "amber", "blue", "violet", "emerald", "rose", "cyan", "plum")
+BRAND_PRESET_ACCENTS = ("teal", "amber", "blue", "violet", "emerald", "rose", "cyan")
+_RETIRED_ACCENT_HEX = {"plum": "#794079"}
 _HEX_ACCENT = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
@@ -40,6 +38,7 @@ def checked_accent(value: str) -> str:
     if not isinstance(value, str):
         raise TypeError("The branding accent must be a preset name or #rrggbb hex color.")
     trimmed = value.strip()
+    trimmed = _RETIRED_ACCENT_HEX.get(trimmed, trimmed)
     if trimmed in BRAND_PRESET_ACCENTS:
         return trimmed
     if _HEX_ACCENT.fullmatch(trimmed):
@@ -222,7 +221,33 @@ def checked_image_data_url(value: str | None) -> str | None:
     match = _IMAGE_DATA_URL.fullmatch(trimmed)
     if not match:
         raise ValueError("The branding image must be a base64 PNG, JPEG, WebP, ICO or SVG data URL.")
-    media_type, payload = match.group(1), match.group(2)
+    _validate_branding_image_payload(match.group(1), match.group(2))
+    return trimmed
+
+
+def _validate_svg_image(raw: bytes) -> None:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("The SVG branding image must be valid UTF-8.") from None
+    if "<svg" not in text.lower() or _UNSAFE_SVG.search(text):
+        raise ValueError("The SVG branding image contains disallowed markup.")
+
+
+def _validate_raster_image(raw: bytes) -> None:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw)) as img:
+                img.load()
+    except (
+        UnidentifiedImageError, OSError, SyntaxError, ValueError,
+        Image.DecompressionBombError, Image.DecompressionBombWarning,
+    ) as error:
+        raise ValueError("The branding image could not be decoded.") from error
+
+
+def _validate_branding_image_payload(media_type: str, payload: str) -> None:
     try:
         raw = base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError):
@@ -230,25 +255,9 @@ def checked_image_data_url(value: str | None) -> str | None:
     if not raw or len(raw) > 128 * 1024:
         raise ValueError("The branding image must be between 1 byte and 128 KiB.")
     if media_type == "image/svg+xml":
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            raise ValueError("The SVG branding image must be valid UTF-8.") from None
-        if "<svg" not in text.lower() or _UNSAFE_SVG.search(text):
-            raise ValueError("The SVG branding image contains disallowed markup.")
-        return trimmed
-    if media_type in ("image/png", "image/jpeg", "image/webp"):
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", Image.DecompressionBombWarning)
-                with Image.open(io.BytesIO(raw)) as img:
-                    img.load()
-        except (
-            UnidentifiedImageError, OSError, SyntaxError, ValueError,
-            Image.DecompressionBombError, Image.DecompressionBombWarning,
-        ) as error:
-            raise ValueError("The branding image could not be decoded.") from error
-    return trimmed
+        _validate_svg_image(raw)
+    elif media_type in ("image/png", "image/jpeg", "image/webp"):
+        _validate_raster_image(raw)
 
 
 class WorkspaceBrandingPayload(BaseModel):
@@ -322,8 +331,8 @@ class WorkspaceBrandingStore:
         override: WorkspaceBrandingPayload | None = None
         if raw is not None:
             try:
-                override = WorkspaceBrandingPayload.model_validate(json.loads(raw.decode("utf-8")))
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                override = WorkspaceBrandingPayload.model_validate_json(raw)
+            except ValueError:
                 override = None
         self._cached = (now, override)
         return override

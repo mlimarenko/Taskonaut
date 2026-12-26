@@ -1,7 +1,5 @@
 """Slack Block Kit presentation and answer parsing for deferred questions."""
 
-from __future__ import annotations
-
 import html
 from typing import Any, NoReturn
 
@@ -30,11 +28,7 @@ class SlackQuestions:
 
     @classmethod
     def blocks(cls, requests: list[AskUserRequest]) -> list[dict[str, Any]]:
-        return [
-            block
-            for index, question in cls._numbered(requests)
-            for block in cls._question(index, question)
-        ]
+        return [*cls._question(index, question) for index, question in cls._numbered(requests)]
 
     @classmethod
     def _question(cls, index: int, question: Any) -> list[dict[str, Any]]:

@@ -51,7 +51,7 @@ def timestamp(value: object) -> None:
     if not isinstance(value, str) or len(value) > 64:
         raise ValueError('Invalid AWS cache expiry.')
     try:
-        parsed = datetime.fromisoformat(value.replace('Z', '+00:00').replace('UTC', '+00:00'))
+        parsed = datetime.fromisoformat(value.replace('UTC', '+00:00'))
         if parsed.tzinfo is None:
             raise ValueError()
     except ValueError:
@@ -102,5 +102,5 @@ def bundle(value: str) -> dict:
 
 def secret_values(value: object) -> list[str]:
     if isinstance(value, dict):
-        return [text for item in value.values() for text in secret_values(item)]
+        return [*secret_values(item) for item in value.values()]
     return [value] if isinstance(value, str) else []

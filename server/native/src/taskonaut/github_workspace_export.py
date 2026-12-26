@@ -1,7 +1,5 @@
 """Credential-free guest program: freeze and export explicitly staged changes."""
 
-from __future__ import annotations
-
 import base64
 import json
 import pathlib

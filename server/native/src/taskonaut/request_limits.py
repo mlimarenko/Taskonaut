@@ -1,7 +1,5 @@
 """Remove request-count caps without changing other native usage controls."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from pydantic_ai import RunContext

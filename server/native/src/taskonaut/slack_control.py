@@ -4,8 +4,6 @@ Both Slack transports deliver these from one completed control turn, so a
 repeated signed event resolves to the same reply instead of new work.
 """
 
-from __future__ import annotations
-
 import hashlib
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5

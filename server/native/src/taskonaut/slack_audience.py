@@ -1,7 +1,5 @@
 """Current Slack audience checks shared by every native read surface."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import math

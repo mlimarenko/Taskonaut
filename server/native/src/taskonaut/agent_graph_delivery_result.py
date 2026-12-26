@@ -1,7 +1,5 @@
 """Show the owner's terminal delivery in the conversation that authorized it."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Literal
 
 from cryptography.fernet import InvalidToken

@@ -1,9 +1,9 @@
 """Durable links between an ordinary conversation and its delegated sessions."""
 
-from sqlalchemy import ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import ForeignKey, Integer, String, Text, UniqueConstraint, select
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .models import Base, now
+from .models import Base, Session, now
 
 
 class DelegatedSession(Base):
@@ -31,3 +31,14 @@ class DelegatedTurn(Base):
     __tablename__ = "taskonaut_delegated_turns"
     turn_id: Mapped[str] = mapped_column(ForeignKey("taskonaut_turns.id"), primary_key=True)
     session_id: Mapped[str] = mapped_column(ForeignKey("taskonaut_delegated_sessions.session_id"), index=True)
+
+
+def session_tree(session_id: str):
+    """Select the original session and every recursively delegated session."""
+    descendants = select(DelegatedSession.session_id).where(
+        DelegatedSession.parent_session_id == session_id,
+    ).cte(recursive=True)
+    descendants = descendants.union(select(DelegatedSession.session_id).join(
+        descendants, DelegatedSession.parent_session_id == descendants.c.session_id,
+    ))
+    return select(descendants.c.session_id).union(select(Session.id).where(Session.id == session_id))

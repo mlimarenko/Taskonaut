@@ -13,6 +13,10 @@
 .process-launch-connections p, .process-launch-connections ul { margin: 0 0 8px; }
 .process-launch-connections ul { padding-inline-start: 20px; }
 .process-launch-field { display: grid; gap: 5px; min-width: 0; }
+.process-launch-advanced { border-top: 1px solid var(--ui-border); padding-top: 10px; }
+.process-launch-advanced summary { cursor: pointer; font-size: 13px; font-weight: 500; color: var(--ui-muted); }
+.process-launch-advanced summary:hover { color: var(--ui-foreground); }
+.process-launch-advanced-fields { display: grid; gap: 12px; margin-top: 10px; }
 .process-launch-details { border-top: 1px solid var(--ui-border); padding-top: 10px; font-size: 12px; color: var(--ui-muted); }
 .process-launch-details summary { cursor: pointer; font-weight: 500; color: var(--ui-muted); }
 .process-launch-details summary:hover { color: var(--ui-foreground); }

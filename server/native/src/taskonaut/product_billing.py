@@ -15,17 +15,15 @@ are source records, NOT additive report costs. PR adapters consume explicit acto
 and logical-session mappings; raw IDs across engines never establish linkage.
 """
 
-from __future__ import annotations
-
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import MAX_EMAX, MIN_EMIN, Decimal, localcontext
-from types import MappingProxyType
+from functools import lru_cache
 from typing import Any, Literal, Protocol
 
-from sqlalchemy import MetaData, Table, Text, and_, any_, bindparam, false, inspect, or_, select, text
+from sqlalchemy import Column, MetaData, Table, Text, and_, any_, bindparam, false, inspect, or_, select, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -122,18 +120,18 @@ class IdentityMappings:
     def __post_init__(self) -> None:
         if not self.version or not self.provenance:
             raise BillingReadError("mapping_provenance_required")
-        object.__setattr__(self, "actors", MappingProxyType(dict(self.actors)))
-        object.__setattr__(self, "sessions", MappingProxyType(dict(self.sessions)))
+        object.__setattr__(self, "actors", frozendict(self.actors))
+        object.__setattr__(self, "sessions", frozendict(self.sessions))
 
     def resolve(self, source: SourceRef | None, *, actor: bool) -> CanonicalRef | None:
         if source is None:
             return None
         mapping = self.actors if actor else self.sessions
-        return CanonicalRef(
-            mapping.get(source, source.namespaced_id),
-            self.provenance if source in mapping else "source_namespace",
-            self.version,
-        )
+        if mapping:
+            mapped = mapping.get(source)
+            if mapped is not None:
+                return CanonicalRef(mapped, self.provenance, self.version)
+        return CanonicalRef(source.namespaced_id, "source_namespace", self.version)
 
 
 @dataclass(frozen=True)
@@ -197,15 +195,20 @@ class ObservationLink:
             raise BillingReadError("observation_link_provenance_required")
 
 
+@lru_cache(maxsize=256)
+def _scope_fingerprint(gateway_scope: str, key_hash: str) -> str:
+    from app.spend_recovery import receipt_scope_fingerprint
+
+    return receipt_scope_fingerprint(gateway_scope, key_hash)
+
+
 @dataclass(frozen=True)
 class RecoveryPolicy:
     scope_fingerprint: str = ""
 
     def matches(self, scope: GatewayKeyScope) -> bool:
-        from app.spend_recovery import receipt_scope_fingerprint
-
         return bool(self.scope_fingerprint
-                    and self.scope_fingerprint == receipt_scope_fingerprint(scope.gateway_scope, scope.key_hash))
+                    and self.scope_fingerprint == _scope_fingerprint(scope.gateway_scope, scope.key_hash))
 
 
 async def broker_recovery_policy(reader: BillingReader) -> RecoveryPolicy:
@@ -355,25 +358,39 @@ def _source(engine: Engine, value: object) -> SourceRef | None:
     return SourceRef(engine, value) if isinstance(value, str) and value else None
 
 
-def _recovery(row: Mapping[str, Any], policy: RecoveryPolicy, clock: datetime) -> RecoveryState:
+def _recovery_values(
+    cost: Any, status: Any, gateway_scope: str, key_hash: str,
+    next_attempt_at: Any, attempts: Any, error: Any,
+    policy: RecoveryPolicy, clock: datetime,
+) -> RecoveryState:
     """Expose the existing recovery poll's eligibility without running it."""
-    next_at = utc(row.get("cost_next_attempt_at"))
-    scope = GatewayKeyScope(row.get("gateway_scope") or "", row.get("key_hash") or "")
+    next_at = utc(next_attempt_at) if next_attempt_at else None
+    scope = GatewayKeyScope(gateway_scope, key_hash)
     reason = (
-        "already_priced" if row.get("cost") is not None else
-        "in_flight" if row.get("status") == "pending" else
+        "already_priced" if cost is not None else
+        "in_flight" if status == "pending" else
         "disabled" if not policy.scope_fingerprint else
         "missing_scope" if not scope.complete else
         "scope_changed" if not policy.matches(scope) else
-        "unscheduled" if not row.get("cost_next_attempt_at") else
+        "unscheduled" if not next_attempt_at else
         "invalid_schedule" if next_at is None else
         "due" if next_at <= clock else "backoff"
     )
     return RecoveryState(
         eligible=reason in {"unscheduled", "invalid_schedule", "due", "backoff"},
         due=reason == "due", reason=reason, next_attempt_at=next_at,
-        attempts=integer(row.get("cost_recovery_attempts")) or 0,
-        error=str(row.get("cost_recovery_error") or ""),
+        attempts=integer(attempts) or 0,
+        error=str(error or ""),
+    )
+
+
+def _recovery(row: Mapping[str, Any], policy: RecoveryPolicy, clock: datetime) -> RecoveryState:
+    """Expose the existing recovery poll's eligibility without running it."""
+    return _recovery_values(
+        row.get("cost"), row.get("status"),
+        row.get("gateway_scope") or "", row.get("key_hash") or "",
+        row.get("cost_next_attempt_at"), row.get("cost_recovery_attempts"), row.get("cost_recovery_error"),
+        policy, clock,
     )
 
 
@@ -449,32 +466,39 @@ def native_observation(
     coverage_error = _text(row.get("coverage_error"))
     recovery = RecoveryState(False, False, "native_recovery_not_integrated")
     admission = row.get("_admission")
-    actor = mappings.resolve(actor_source, actor=True)
     if isinstance(admission, Mapping) and binding is not None:
-        if any(admission.get(name) != row.get(name) for name in ("actor_id", "session_id", "turn_id", "model")):
+        if (
+            admission.get("actor_id") != row.get("actor_id")
+            or admission.get("session_id") != row.get("session_id")
+            or admission.get("turn_id") != row.get("turn_id")
+            or admission.get("model") != row.get("model")
+        ):
             raise BillingReadError("native_admission_attribution_mismatch")
         # This original admission checked the canonical product account in the
         # same transaction. This is explicit scope proof, not an equal-ID guess.
         canonical = SourceRef("legacy", admission["actor_id"])
-        linked = (identity_links or {}).get(canonical.id)
+        linked = identity_links.get(canonical.id) if identity_links else None
         actor = mappings.resolve(linked.target if linked and linked.usable else canonical, actor=True)
-        source_row = {
-            "cost": row.get("cost_usd"), "status": admission["status"],
-            "gateway_scope": admission["gateway_scope"], "key_hash": admission["key_hash"],
-            "cost_recovery_error": admission.get("recovery_error") or "",
-            "cost_recovery_attempts": admission.get("recovery_attempts") or 0,
-            "cost_next_attempt_at": admission.get("next_attempt_at") or "",
-        }
-        recovery = _recovery(source_row, policy or RecoveryPolicy(), clock or datetime.now(UTC))
-        if admission["status"] == "not_dispatched" and amount is None:
+        adm_status = admission["status"]
+        adm_error = admission.get("recovery_error")
+        adm_attempts = admission.get("recovery_attempts")
+        recovery = _recovery_values(
+            row.get("cost_usd"), adm_status,
+            admission["gateway_scope"] or "", admission["key_hash"] or "",
+            admission.get("next_attempt_at") or "", adm_attempts or 0, adm_error or "",
+            policy or RecoveryPolicy(), clock or datetime.now(UTC),
+        )
+        if adm_status == "not_dispatched" and amount is None:
             recovery = RecoveryState(False, False, "not_dispatched")
-        elif admission.get("recovery_error") not in {None, "", "not_found", "gateway_unavailable"}:
+        elif adm_error not in {None, "", "not_found", "gateway_unavailable"}:
             recovery = RecoveryState(
-                False, False, "receipt_unavailable", error=str(admission["recovery_error"]),
-                attempts=integer(admission.get("recovery_attempts")) or 0,
+                False, False, "receipt_unavailable", error=str(adm_error),
+                attempts=integer(adm_attempts) or 0,
             )
         if amount is None and recovery.eligible and recovery.next_attempt_at is not None:
             state = "pending"
+    else:
+        actor = mappings.resolve(actor_source, actor=True)
     provider: InferenceTransport | None = None
     if row.get("provider") == "litellm":
         provider = "litellm"
@@ -517,7 +541,7 @@ def reconcile(
         if item.source in by_source and by_source[item.source] != item:
             raise BillingReadError("conflicting_source_versions")
         by_source[item.source] = item
-    items = sorted(by_source.values(), key=lambda item: item.source)
+    items = sorted(by_source.values(), key=lambda item: (item.source.engine, item.source.id))
     positions = {item.source: index for index, item in enumerate(items)}
     parents = list(range(len(items)))
     ambiguous: set[int] = set()
@@ -552,6 +576,8 @@ def reconcile(
             raise BillingReadError("conflicting_link_scope")
         join(positions[link.left], positions[link.right])
     for candidates in possible.values():
+        if len(candidates) <= 1:
+            continue
         if len(candidates) > 128:
             raise BillingReadError("ambiguous_provider_identity_fanout")
         for index in candidates:
@@ -573,11 +599,46 @@ def reconcile(
         grouped[root(index)].append(index)
     charges = []
     for indices in grouped.values():
+        if len(indices) == 1 and indices[0] not in ambiguous:
+            item = items[indices[0]]
+            if period and not period.contains(item.occurred_at):
+                continue
+            unbound = (
+                require_native_provenance and item.source.engine == "native"
+                and (not item.scope or not item.scope.complete or not item.identities)
+            )
+            if unbound:
+                issues_tuple = tuple(sorted(set(item.issues) | {"native_scope_unbound"}))
+                amount, state = None, "missing"
+            else:
+                issues_tuple = item.issues if len(item.issues) <= 1 else tuple(sorted(set(item.issues)))
+                if item.cost_state == "final":
+                    amount, state = item.amount, "final"
+                elif item.cost_state == "estimated":
+                    amount, state = item.amount, "estimated"
+                elif item.cost_state == "pending":
+                    amount, state = None, "pending"
+                else:
+                    amount, state = None, "missing"
+            charges.append(BillingCharge(
+                (item,), item.occurred_at, item.timestamp_basis,
+                item.actor.id if item.actor else None, item.session.id,
+                state, amount, None if unbound else 1, issues_tuple,
+                model=item.model, observed_models=(item.model,),
+                input_tokens=None if unbound else item.input_tokens,
+                output_tokens=None if unbound else item.output_tokens,
+                total_tokens=None if unbound else item.total_tokens,
+                cache_read_tokens=None if unbound else item.cache_read_tokens,
+                cache_write_tokens=None if unbound else item.cache_write_tokens,
+                reasoning_tokens=None if unbound else item.reasoning_tokens,
+                overlap_candidates=(),
+            ))
+            continue
         group = tuple(items[index] for index in indices)
         # Legacy broker owns its admission clock; hydration keeps cross-midnight
         # duplicate observations from appearing as separate daily charges.
         preferred = min(group, key=lambda item: (item.source.engine != "legacy", item.occurred_at, item.source))
-        issues = {issue for item in group for issue in item.issues}
+        issues = {*item.issues for item in group}
         actual = {item.amount for item in group if item.cost_state == "final"}
         estimates = {item.amount for item in group if item.cost_state == "estimated"}
         amount, state = None, "missing"
@@ -629,10 +690,11 @@ def reconcile(
             next(iter(sessions)) if len(sessions) == 1 else None,
             state, amount, None if uncertain or unbound else 1, tuple(sorted(issues)),
             model=models[0] if len(models) == 1 else None, observed_models=models, **tokens,
-            overlap_candidates=tuple(sorted({source for index in indices for source in candidates_by_native[index]})),
+            overlap_candidates=tuple(sorted({*candidates_by_native[index] for index in indices})),
         ))
     return tuple(sorted(charges, key=lambda item: (
-        item.occurred_at or min(row.occurred_at for row in item.observations), item.observations[0].source,
+        item.occurred_at or min(row.occurred_at for row in item.observations),
+        item.observations[0].source.engine, item.observations[0].source.id,
     )))
 
 
@@ -664,6 +726,10 @@ class BillingReader:
         if max_records is not None and not 1 <= max_records <= MAX_RECORDS:
             raise BillingReadError("invalid_read_bound")
         self.connection, self.schema, self.max_records = connection, schema, max_records
+        self._tables: dict[tuple[str, tuple[str, ...], tuple[str, ...]], Table] = {}
+        self._admission_cached = False
+        self._admission: Table | None = None
+        self._outside_has_rows: dict[tuple[str, str, str], bool] = {}
 
     async def records(
         self, statement: Executable, *, connection: AsyncConnection | None = None,
@@ -684,18 +750,26 @@ class BillingReader:
                     yield row
 
     async def table(self, name: str, fields: Iterable[str], required: Iterable[str]) -> Table:
+        key = (name, tuple(sorted(set(fields))), tuple(sorted(set(required))))
+        cached = self._tables.get(key)
+        if cached is not None:
+            return cached
+
         def reflect(connection: Any) -> Table:
             inspector = inspect(connection)
             if not inspector.has_table(name, schema=self.schema):
                 raise BillingReadError(f"missing_accounting_source:{name}")
-            available = {row["name"] for row in inspector.get_columns(name, schema=self.schema)}
-            if not set(required) <= available:
+            columns = {row["name"]: row["type"] for row in inspector.get_columns(name, schema=self.schema)}
+            if not set(required) <= set(columns):
                 raise BillingReadError(f"incompatible_accounting_source:{name}")
+            selected = sorted(set(fields) & set(columns))
             return Table(
-                name, MetaData(), schema=self.schema, autoload_with=connection,
-                include_columns=sorted(set(fields) & available), resolve_fks=False,
+                name, MetaData(), *(Column(col, columns[col]) for col in selected), schema=self.schema,
             )
-        return await self.connection.run_sync(reflect)
+
+        reflected = await self.connection.run_sync(reflect)
+        self._tables[key] = reflected
+        return reflected
 
     def _matching(
         self, table: Table, names: Iterable[str], values: list[str],
@@ -722,6 +796,24 @@ class BillingReader:
             ("id", "model", "created_at", "status", "run_id", "user_id", "cost") if engine == "legacy"
             else ("id", "model", "created_at", "status", "session_id", "actor_id", "cost_usd", "cost_status"),
         )
+        if self.max_records is not None and len(candidates) > self.max_records * 4:
+            raise BillingReadError("too_many_accounting_identities")
+        start_iso, end_iso = period.start.isoformat(), period.end.isoformat()
+        outside_cond = or_(
+            table.c.created_at < start_iso,
+            table.c.created_at >= end_iso,
+            table.c.created_at.is_(None),
+        )
+        if outside_period:
+            outside_key = (table.name, start_iso, end_iso)
+            has_outside = self._outside_has_rows.get(outside_key)
+            if has_outside is None:
+                has_outside = (
+                    await self.connection.execute(select(table.c.id).where(outside_cond).limit(1))
+                ).first() is not None
+                self._outside_has_rows[outside_key] = has_outside
+            if not has_outside:
+                return []
         admissions = None
         if engine == "native":
             admissions = await self.admission_table()
@@ -731,15 +823,26 @@ class BillingReader:
         if admissions is not None and candidates:
             for offset in range(0, len(candidates), lookup_chunk):
                 values = candidates[offset:offset + lookup_chunk]
-                async for row in self.records(select(admissions.c.request_key).where(self._matching(
+                adm_query = select(admissions.c.request_key).where(self._matching(
                     admissions, ("id", "gateway_id", "cost_receipt_id"), values,
-                ))):
+                ))
+                if outside_period:
+                    adm_query = adm_query.join(table, table.c.id == admissions.c.request_key).where(outside_cond)
+                async for row in self.records(adm_query):
                     candidates.append(row["request_key"])
             candidates = sorted(set(candidates))
         if self.max_records is not None and len(candidates) > self.max_records * 4:
             raise BillingReadError("too_many_accounting_identities")
-        statements = [] if outside_period else [select(table).where(
-            table.c.created_at >= period.start.isoformat(), table.c.created_at < period.end.isoformat(),
+        if admissions is not None:
+            adm_labels = tuple((col.name, f"_adm__{col.name}") for col in admissions.c)
+            base_select = select(
+                table, *(admissions.c[name].label(label) for name, label in adm_labels),
+            ).outerjoin(admissions, admissions.c.request_key == table.c.id)
+        else:
+            adm_labels = ()
+            base_select = select(table)
+        statements = [] if outside_period else [base_select.where(
+            table.c.created_at >= start_iso, table.c.created_at < end_iso,
         )]
         names = (
             ("id", "gateway_id", "cost_receipt_id") if engine == "legacy"
@@ -747,41 +850,58 @@ class BillingReader:
         )
         for offset in range(0, len(candidates), lookup_chunk):
             values = candidates[offset:offset + lookup_chunk]
-            statement = select(table).where(self._matching(table, names, values))
+            statement = base_select.where(self._matching(table, names, values))
             if outside_period:
-                statement = statement.where(or_(
-                    table.c.created_at < period.start.isoformat(),
-                    table.c.created_at >= period.end.isoformat(), table.c.created_at.is_(None),
-                ))
+                statement = statement.where(outside_cond)
             statements.append(statement)
         result: dict[str, dict[str, Any]] = {}
-        for statement in statements:
-            if self.max_records is not None:
-                statement = statement.limit(self.max_records + 1)
-            async for row in self.records(statement):
-                result[row["id"]] = dict(row)
-                if self.max_records is not None and len(result) > self.max_records:
-                    raise BillingReadError("too_many_accounting_records")
-        if admissions is not None:
-            identifiers = list(result)
-            for offset in range(0, len(identifiers), lookup_chunk):
-                for row in (await self.connection.execute(select(admissions).where(self._matching(
-                    admissions, ("request_key",), identifiers[offset:offset + lookup_chunk],
-                )))).mappings():
-                    result[row["request_key"]]["_admission"] = dict(row)
+        if adm_labels:
+            table_cols = tuple(table.c.keys())
+            adm_cols = tuple(name for name, _ in adm_labels)
+            n_table = len(table_cols)
+            id_idx = table_cols.index("id")
+            adm_id_idx = n_table + adm_cols.index("id")
+            for statement in statements:
+                if self.max_records is not None:
+                    statement = statement.limit(self.max_records + 1)
+                async with self.connection.stream(
+                    statement, execution_options={"yield_per": READ_BATCH_SIZE},
+                ) as cursor:
+                    async for batch in cursor.partitions(READ_BATCH_SIZE):
+                        for row in batch:
+                            item = dict(zip(table_cols, row))
+                            if row[adm_id_idx] is not None:
+                                item["_admission"] = dict(zip(adm_cols, row[n_table:]))
+                            result[row[id_idx]] = item
+                            if self.max_records is not None and len(result) > self.max_records:
+                                raise BillingReadError("too_many_accounting_records")
+        else:
+            for statement in statements:
+                if self.max_records is not None:
+                    statement = statement.limit(self.max_records + 1)
+                async for row in self.records(statement):
+                    result[row["id"]] = dict(row)
+                    if self.max_records is not None and len(result) > self.max_records:
+                        raise BillingReadError("too_many_accounting_records")
         return list(result.values())
 
     async def admission_table(self) -> Table | None:
+        if self._admission_cached:
+            return self._admission
         name = "taskonaut_product_inference_requests"
-        exists = await self.connection.run_sync(lambda conn: inspect(conn).has_table(name, schema=self.schema))
-        if not exists:
-            return None  # Historical native observations have no admission proof.
         fields = {
             "id", "request_key", "gateway_scope", "key_hash", "gateway_id", "cost_receipt_id",
             "status", "recovery_error", "recovery_attempts", "next_attempt_at",
             "actor_id", "session_id", "turn_id", "model",
         }
-        return await self.table(name, fields, fields)
+        try:
+            self._admission = await self.table(name, fields, fields)
+        except BillingReadError as error:
+            if str(error) != f"missing_accounting_source:{name}":
+                raise
+            self._admission = None  # Historical native observations have no admission proof.
+        self._admission_cached = True
+        return self._admission
 
     async def identity_links(self) -> tuple[IdentityLink, ...]:
         users = await self.table("users", ("id", "kind", "linked_user_id", "link_method", "link_status"), ("id", "kind"))
@@ -890,17 +1010,21 @@ async def read_product_billing(
     if any(ref.engine != "native" for ref in bindings):
         raise BillingReadError("invalid_native_binding_source")
     explicit = tuple(links)
-    wanted = {ref.id for link in explicit for ref in (link.left, link.right)}
+    initial_wanted = {ref.id for link in explicit for ref in (link.left, link.right)}
+    wanted_legacy: set[str] = set(initial_wanted)
+    wanted_native: set[str] = set(initial_wanted)
     # Keep evidence only for this projection and its caller-owned snapshots.
-    # Subsequent rounds fetch new aliases outside the already-complete period,
-    # rather than materializing the same period and aliases again.
+    # Subsequent rounds fetch cross-engine aliases and explicitly bound native
+    # counterparts outside the period without rescanning already-loaded native PKs.
     old_by_id: dict[str, dict[str, Any]] = {}
     new_by_id: dict[str, dict[str, Any]] = {}
     old_searched: set[str] = set()
     new_searched: set[str] = set()
     for round_index in range(MAX_RECONCILIATION_ROUNDS):
-        native_ids = {ref.id for ref, binding in bindings.items() if binding.identity.value in wanted}
-        old_matching, new_matching = wanted - old_searched, (wanted | native_ids) - new_searched
+        all_wanted = wanted_legacy | wanted_native
+        native_ids = {ref.id for ref, binding in bindings.items() if binding.identity.value in all_wanted} - set(new_by_id)
+        old_matching = wanted_legacy - old_searched
+        new_matching = (wanted_native | native_ids) - new_searched
         previous = len(old_by_id) + len(new_by_id)
         old = await legacy.rows("legacy", period, matching=old_matching, outside_period=round_index > 0)
         new = await native.rows("native", period, matching=new_matching, outside_period=round_index > 0)
@@ -926,11 +1050,16 @@ async def read_product_billing(
         if len(old_by_id) + len(new_by_id) == previous:
             break
         for row in old:
-            wanted.update(value for name in ("id", "gateway_id", "cost_receipt_id") if (value := _text(row.get(name))))
+            for name in ("id", "gateway_id", "cost_receipt_id"):
+                if value := _text(row.get(name)):
+                    wanted_legacy.add(value)
+                    wanted_native.add(value)
         for row in new:
-            wanted.update(value for name in ("id", "provider_request_id") if (value := _text(row.get(name))))
+            for name in ("id", "provider_request_id"):
+                if value := _text(row.get(name)):
+                    wanted_legacy.add(value)
             if binding := bindings.get(SourceRef("native", row["id"])):
-                wanted.add(binding.identity.value)
+                wanted_legacy.add(binding.identity.value)
     else:
         raise BillingReadError("accounting_counterpart_bound_exceeded")
     old, new = list(old_by_id.values()), list(new_by_id.values())

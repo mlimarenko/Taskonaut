@@ -1,7 +1,5 @@
 """Best-effort internal API errors sent to an explicitly configured Sentry origin."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import os
@@ -15,7 +13,8 @@ from typing import Literal
 from uuid import uuid4
 
 from dns.asyncresolver import Resolver
-from dns.exception import DNSException, Timeout as DNSTimeout
+from dns.exception import DNSException
+from dns.exception import Timeout as DNSTimeout
 from opentelemetry import trace
 
 from .structured_logging import log_event, request_id

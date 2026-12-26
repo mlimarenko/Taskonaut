@@ -79,7 +79,7 @@ def _capture(database, status):
         values={"request_key": "attempt", "status": status},
         span=trace.INVALID_SPAN,
         activity=SimpleNamespace(database=database, scope=SimpleNamespace(graph=None)),
-        admission=None, streaming=True, feed=lambda _chunk: None, end_attempt=lambda: None,
+        admission=None, included=False, streaming=True, feed=lambda _chunk: None, end_attempt=lambda: None,
         finish=AsyncMock(), persist=AsyncMock(), start_attempt=lambda _route: None,
     )
 
@@ -189,8 +189,7 @@ class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
 
                         transport = InferenceUsageTransport(httpx.MockTransport(respond))
                         activity = InferenceActivity(database, RunScope("session", "turn", "actor", "test"), "activity")
-                        token = INFERENCE_ACTIVITY.set(activity)
-                        try:
+                        with INFERENCE_ACTIVITY.set(activity):
                             with patch.object(UsageCapture, "persist", new_callable=AsyncMock):
                                 async with httpx.AsyncClient(transport=transport) as client:
                                     if succeeds:
@@ -203,8 +202,6 @@ class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
                                             await client.post("http://gateway/v1/responses", json={
                                                 "model": "test", "stream": True,
                                             })
-                        finally:
-                            INFERENCE_ACTIVITY.reset(token)
 
     async def test_complete_reasoning_only_response_retains_sdk_validation_retry(self):
         from openai import AsyncOpenAI
@@ -390,6 +387,58 @@ class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(closed.is_set())
         self.assertEqual(database.graphs.settle_output.await_args.kwargs["actual_bytes"], 6)
 
+    async def test_buffered_fragments_do_not_schedule_waits_or_bypass_revocation(self):
+        fragment = b"x" * 8192
+
+        class Backlog(_Stream):
+            async def __aiter__(self):
+                yield b"first"
+                for _ in range(10):
+                    yield fragment
+
+        database = _Database()
+        capture = _capture(database, "pending")
+        capture.graph_output = ("output", "fingerprint", 100_000)
+        stream = ObservedStream(Backlog(), capture)
+        iterator = aiter(stream)
+        with patch("taskonaut.inference_usage.asyncio.wait", wraps=asyncio.wait) as wait:
+            self.assertEqual(await anext(iterator), b"first")
+            self.assertEqual(stream.output_size, 5)
+            self.assertEqual(await anext(iterator), fragment * 8)
+            wait.assert_not_awaited()
+        database.authorize_scope.side_effect = PermissionError("revoked")
+        with self.assertRaisesRegex(PermissionError, "revoked"):
+            await anext(iterator)
+        self.assertEqual(stream._authorization_checks, 3)
+        self.assertEqual(stream._interruption, "authorization_denied")
+        capture.finish.assert_awaited_once_with(exhausted=False)
+        receipt = database.graphs.settle_output.await_args.kwargs
+        self.assertEqual(receipt["actual_bytes"], 5 + len(fragment) * 10)
+        self.assertEqual(receipt["result_digest"], hashlib.sha256(b"first" + fragment * 10).hexdigest())
+
+    async def test_backlog_allows_cancellation_before_another_delivery(self):
+        class Backlog(_Stream):
+            async def __aiter__(self):
+                yield b"first"
+                for _ in range(4096):
+                    yield b"x"
+
+        database = _Database()
+        capture = _capture(database, "pending")
+        capture.graph_output = ("output", "fingerprint", 8192)
+        stream = ObservedStream(Backlog(), capture)
+        iterator = aiter(stream)
+        self.assertEqual(await anext(iterator), b"first")
+        pending = asyncio.create_task(anext(iterator))
+        asyncio.get_running_loop().call_soon(pending.cancel)
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        self.assertEqual(stream._authorization_checks, 1)
+        self.assertGreater(stream.output_size, 5)
+        self.assertLess(stream.output_size, 4101)
+        capture.finish.assert_awaited_once_with(exhausted=False)
+        self.assertEqual(database.graphs.settle_output.await_args.kwargs["actual_bytes"], stream.output_size)
+
     async def test_read_finishing_during_authorization_does_not_double_count_processing(self):
         release = asyncio.Event()
         received = asyncio.Event()
@@ -510,7 +559,43 @@ class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
                         turn_id="turn", broker_request_id="broker-attempt", boundary=boundary,
                         boundary_at=timestamp, chunks_received=1, upstream_wait_ns=upstream_ns,
                         chunk_processing_ns=8, downstream_pause_ns=13,
+                        authorization_ns=5, authorization_checks=1, interruption=None,
                     )
+
+    async def test_transport_failure_and_cancellation_keep_distinct_content_free_evidence(self):
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                waiting = asyncio.Event()
+
+                class Broken(_Stream):
+                    async def __aiter__(self, cancel=cancel, waiting=waiting):
+                        yield b"abc"
+                        waiting.set()
+                        if cancel:
+                            await asyncio.Event().wait()
+                        raise httpx.RemoteProtocolError("private provider response")
+
+                capture = _capture(_Database(), "pending")
+                capture.activity.scope.turn_id = "turn"
+                capture.admission = SimpleNamespace(id="attempt", close=AsyncMock())
+                stream = ObservedStream(Broken(), capture)
+                iterator = aiter(stream)
+                with patch("taskonaut.inference_usage.log_event") as log:
+                    self.assertEqual(await anext(iterator), b"abc")
+                    read = asyncio.create_task(anext(iterator))
+                    await asyncio.wait_for(waiting.wait(), 1)
+                    if cancel:
+                        read.cancel()
+                    with self.assertRaises(asyncio.CancelledError if cancel else httpx.RemoteProtocolError):
+                        await read
+                    fields = log.call_args.kwargs
+                    self.assertEqual(fields["boundary"], "interrupted")
+                    self.assertEqual(fields["interruption"], "cancelled" if cancel else "upstream_transport")
+                    self.assertEqual(fields["authorization_checks"], 1)
+                    self.assertNotIn("private provider response", str(fields))
+                    capture.finish.assert_awaited_once_with(exhausted=False)
+                    await stream.aclose()
+                    log.assert_called_once()
 
     async def test_completed_stream_closed_before_exhaustion_settles_consumed_bytes(self):
         database = _Database()
@@ -571,6 +656,44 @@ class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(database.graphs.settle_output.await_args.kwargs["result_digest"],
                          hashlib.sha256(b"").hexdigest())
 
+    async def test_foreground_dispatch_is_recorded_only_after_gateway_verification(self):
+        from taskonaut.product_inference import InferenceAdmissionError
+
+        database = _Database()
+        database.tracer = SafeTracer(trace.get_tracer("test"))
+        scope = RunScope("session", "turn", "actor", "test")
+        observed = []
+
+        async def verify(_scope):
+            observed.append("verify")
+            if observed.count("verify") == 1:
+                raise InferenceAdmissionError("Catalog unavailable")
+
+        async def respond(request):
+            observed.append("transport")
+            return httpx.Response(200, request=request, stream=httpx.ByteStream(b"{}"))
+
+        database.product_inference = SimpleNamespace(remote=False, admit=AsyncMock(), verify_gateway_model=verify)
+        transport = InferenceUsageTransport(httpx.MockTransport(respond))
+        self.addAsyncCleanup(transport.aclose)
+        request = httpx.Request("POST", "http://gateway.example/v1/responses", json={"model": "test"})
+        first = InferenceActivity(database, scope, "first", foreground=True)
+        second = InferenceActivity(database, scope, "second", foreground=True)
+        with (
+            patch.object(UsageCapture, "persist", new_callable=AsyncMock),
+            patch("taskonaut.performance.record_dispatch", side_effect=lambda *_: observed.append("dispatch")) as record,
+        ):
+            with INFERENCE_ACTIVITY.set(first), self.assertRaises(InferenceAdmissionError):
+                await transport.handle_async_request(request)
+            self.assertEqual(observed, ["verify"])
+            with INFERENCE_ACTIVITY.set(second):
+                response = await transport.handle_async_request(request)
+                await response.aread()
+                await response.aclose()
+            self.assertEqual(observed, ["verify", "verify", "dispatch", "transport"])
+            record.assert_called_once()
+            self.assertEqual(json.loads(record.call_args.args[1]["content"])["attempt_id"], second.latest.values["id"])
+
     async def test_failed_dispatch_releases_the_whole_hold_with_zero_bytes(self):
         database = _Database()
         capture = _capture(database, "pending")
@@ -580,12 +703,9 @@ class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
         )
         transport = InferenceUsageTransport(_RefusingTransport())
         request = httpx.Request("POST", "http://gateway.example/v1/responses", content=b'{"model":"test"}')
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             with self.assertRaises(httpx.ConnectError):
                 await transport.handle_async_request(request)
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         database.graphs.settle_output.assert_awaited_once()
         self.assertEqual(database.graphs.settle_output.await_args.kwargs["actual_bytes"], 0)
 

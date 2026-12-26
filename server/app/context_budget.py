@@ -18,7 +18,7 @@ from app.broker_failure import provider_error, request_ids, safe_error
 from .model_selection import gateway_model
 
 if TYPE_CHECKING:
-    from .context_contracts import ContextLimits
+    from .context_policy import ContextLimits
 
 
 class ModelContextLimits(BaseModel):
@@ -336,7 +336,7 @@ class SourceContextBudgetExceeded(ValueError):
 class SourceContextBudget:
     """Account for context acquisition without performing I/O."""
 
-    def __init__(self, limits: 'ContextLimits', *, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, limits: ContextLimits, *, clock: Callable[[], float] = time.monotonic):
         self.limits = limits
         self._clock = clock
         self._start = clock()

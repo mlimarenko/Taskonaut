@@ -5,8 +5,6 @@ every dispatch. Grants carry only a reference to one exact host, namespace or
 API path prefix; the narrowed envelope never leaves the trusted worker.
 """
 
-from __future__ import annotations
-
 import base64
 import hashlib
 import json

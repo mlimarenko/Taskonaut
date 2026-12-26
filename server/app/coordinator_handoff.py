@@ -7,7 +7,7 @@ shutdown, while either replica can durably acknowledge signed incoming events.
 import asyncio
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 import hashlib
 import json
 import logging
@@ -15,6 +15,7 @@ import re
 import time
 
 from fastapi import HTTPException
+from taskonaut.background_stop import finish, pause
 
 from .db import database, now
 
@@ -43,9 +44,9 @@ class HookInbox:
         self.stopping = asyncio.Event()
 
     def prune_in(self, conn):
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        cutoff = (datetime.now(UTC) - timedelta(days=1)).isoformat()
         conn.execute("DELETE FROM coordinator_hooks WHERE status!='pending' AND created_at<?", (cutoff,))
-        pending_cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        pending_cutoff = (datetime.now(UTC) - timedelta(days=7)).isoformat()
         conn.execute("UPDATE coordinator_hooks SET status='expired',payload='',detail='Event expired after seven days without admission.' WHERE status='pending' AND created_at<?", (pending_cutoff,))
         if self.security is not None:
             # Explicit product cutovers drain old workers before new encrypted
@@ -113,7 +114,7 @@ class HookInbox:
                 # not open/send again, even after a process dies during the call.
                 raise HTTPException(409, 'This Slack action is already being processed. Reopen the action if needed.')
             self.prune_in(conn)
-            minute = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+            minute = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
             if conn.execute("SELECT COUNT(*) FROM coordinator_hooks WHERE kind='interaction' AND created_at>?", (minute,)).fetchone()[0] >= 1000:
                 raise HTTPException(429, 'Slack action limit reached. Retry later.', headers={'Retry-After': '60'})
             conn.execute("INSERT INTO coordinator_hooks VALUES(?,'interaction','','running','','',?,0)", (key, now()))
@@ -201,10 +202,7 @@ class HookInbox:
                 raise
             except Exception as exc:
                 log.warning('Coordinator event inbox will retry (%s)', type(exc).__name__)
-            try:
-                await asyncio.wait_for(self.wake.wait(), timeout=1)
-            except TimeoutError:
-                pass
+            await pause(1, self.stopping, wake=self.wake)
 
     def stop_admitting(self):
         self.stopping.set()
@@ -238,10 +236,7 @@ class CoordinatorHandoff:
                 if await database(db.acquire_coordinator):
                     acquired = True
                     break
-                try:
-                    await asyncio.wait_for(self.stop.wait(), timeout=.1)
-                except TimeoutError:
-                    pass
+                await pause(.1, self.stop)
             if not acquired:
                 return
             token = coordinator_owner.set((db.schema, db.owner_pid))
@@ -252,10 +247,7 @@ class CoordinatorHandoff:
                     # Verify the session lock and contract even when no work is
                     # queued. Losing ownership never starts a reconnecting owner.
                     await database(self.store.rows, 'SELECT 1')
-                    try:
-                        await asyncio.wait_for(self.stop.wait(), timeout=.25)
-                    except TimeoutError:
-                        pass
+                    await pause(.25, self.stop)
                 self.status = 'draining'
         except BaseException:
             self.status = 'failed'
@@ -283,24 +275,7 @@ class CoordinatorHandoff:
             self.stop.set()
             # Do not cancel supervisor: it must finish each background close
             # before releasing the singleton lock and database owner session.
-            cancelled = None
-            while True:
-                try:
-                    await asyncio.shield(self.task)
-                    break
-                except asyncio.CancelledError as exc:
-                    if self.task.cancelled():
-                        raise
-                    # A second cancellation must not reach the supervisor's
-                    # background drain or release its ownership prematurely.
-                    if cancelled is None:
-                        cancelled = exc
-                except BaseException as exc:
-                    if cancelled is not None:
-                        raise cancelled from exc
-                    raise
-            if cancelled is not None:
-                raise cancelled
+            await finish(self.task)
 
 
 class CoordinatorIngressMiddleware:
@@ -325,6 +300,3 @@ class CoordinatorIngressMiddleware:
                                  'X-Taskonaut-Role': 'coordinator', 'X-Taskonaut-Rolling-Release': '1'})(scope, receive, send)
                 return
         await self.app(scope, receive, send)
-
-
-from .schema_initializers import initialize_coordinator_handoff as initialize_schema

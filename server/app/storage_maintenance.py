@@ -1,7 +1,7 @@
 """Explicit, resumable payload migration and verified off-volume database backups."""
 import argparse
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import gzip
 import hashlib
 import json
@@ -216,7 +216,7 @@ def migrate_artifact(store, name: str, limit: int) -> bool:
             return False
         conn.execute('''INSERT INTO artifact_objects(name,reference,size,sha256,created_at)
             VALUES(?,?,?,?,?)''', (name, reference, before['size'], checksum,
-                                  datetime.now(timezone.utc).isoformat()))
+                                  datetime.now(UTC).isoformat()))
     return True
 
 
@@ -358,7 +358,7 @@ def backup(directory: Path, objects) -> dict:
         reference = objects.put_file(compressed)
         objects.verify(reference, size)
         return {'operation': 'backup', 'reference': reference, 'sha256': checksum, 'size': size,
-                'format': 'sqlite3+gzip', 'created_at': datetime.now(timezone.utc).isoformat(),
+                'format': 'sqlite3+gzip', 'created_at': datetime.now(UTC).isoformat(),
                 'scope': 'Database only; preserve referenced objects, legacy files and encryption keys separately.'}
 
 

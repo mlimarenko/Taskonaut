@@ -3,13 +3,22 @@ import test from "node:test"
 import type { AgentGraphDefinitionOutput, ConnectionPolicyView, ConnectionView } from "./generated/api"
 import {
   addGraphEntry, changeEntryKind, defaultEvent, defaultTiming, duplicateEntryIds, entryConnection, eventConnections,
-  eventLabel, graphEvent, nextEntryId, removeGraphEntry, selectEntryConnection, updateGraphEntry,
+  eventLabel, externalWaitChoices, graphEvent, nextEntryId, removeGraphEntry, selectEntryConnection, updateGraphEntry,
   type GraphEventChoices,
 } from "./agent-graph-inputs-model"
 import { createGraphNode } from "./agent-graph-fields-model"
 import { automationEventFields, automationFieldLabel, automationSourceLabel } from "./automation-helpers.js"
 import { changeAutomationEventField } from "./product-automation-data"
 import { setLocale } from "./i18n.ts"
+
+test("external waits offer concrete events without changing the automation catalog", () => {
+  const catalog: GraphEventChoices = {
+    session: [["message", "Message"]], webhook: [["custom", "Custom"]],
+    slack: [["*", "Any"]], gitlab: [["*", "Any"], ["push", "Push"]],
+  }
+  assert.deepEqual(externalWaitChoices(catalog), { gitlab: [["push", "Push"]] })
+  assert.equal(catalog.gitlab.length, 2)
+})
 
 const slack: ConnectionView = {
   id: "0b3f1c52-6f1d-4f0a-9d4e-2a1a7c5e8d90", instance_id: "slack", name: "Slack #ops", kind: "slack",
@@ -127,7 +136,7 @@ test("choosing one of two named YouTrack instances keeps that exact account and 
 test("the shared automation event definition describes the YouTrack filters and labels", () => {
   setLocale("ru")
   assert.deepEqual(automationEventFields.youtrack?.map(([field, , , required]) => [field, required === true]),
-    [["project", true], ["text_contains", false]])
+    [["project", true], ["mention", false], ["text_contains", false]])
   assert.equal(automationFieldLabel("Project"), "ID проекта")
   assert.equal(automationSourceLabel("youtrack"), "YouTrack")
   setLocale("en")

@@ -1,7 +1,5 @@
 """Bounded native maintenance transport; no runtime/agent/worker construction."""
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import json
@@ -106,10 +104,10 @@ def main() -> None:
             raise ProductDrainError("The maintenance command exceeds its bound.")
         body = DrainCommand.model_validate_json(raw)
         result = asyncio.run(execute(arguments.command, body))
-    except (ValidationError, ValueError, TypeError):
-        parser.exit(1, "Invalid native maintenance command.\n")
     except (ProductDrainError, ProductOwnershipLost, ProductConfigurationError, ProductDeploymentError) as error:
         parser.exit(1, str(error) + "\n")
+    except (ValidationError, ValueError, TypeError):
+        parser.exit(1, "Invalid native maintenance command.\n")
     except Exception:  # noqa: BLE001 - SQL/transport failures must not expose credentials
         # SQL and transport exceptions can contain credential-bearing inputs.
         parser.exit(1, "Native maintenance operation did not settle; inspect status before recovery.\n")

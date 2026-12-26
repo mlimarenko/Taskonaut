@@ -1,7 +1,5 @@
 """Pydantic-native collaboration tools, bound to server-admitted membership."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from typing import Annotated, Any

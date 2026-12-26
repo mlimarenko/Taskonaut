@@ -193,7 +193,7 @@ class ScopedEnrollmentTests(unittest.IsolatedAsyncioTestCase):
                     instance = (await create_instance(client, provider, f"QA {provider}"))["id"]
                     path = f"{root}/{instance}"
                     secret = secrets.token_urlsafe(24)
-                    token = f"reader:{secret}" if provider == "bookstack" else secret
+                    token = f"reader:{secret}" if provider in {"bookstack", "wazuh"} else secret
                     body = {"base_url": f"https://{provider}.example.test", "token": token}
                     with patch.object(ReadService, "_execute", new_callable=AsyncMock) as read:
                         self.assertEqual((await enroll(client, instance, body)).status_code, 422)

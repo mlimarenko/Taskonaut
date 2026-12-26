@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import test_gitlab_account_authority
 import test_sonarqube_project_read as sonar_fixture
-from app.remediation import (
+from app.integrations.remediation import (
     COMMIT_OPERATION,
     MERGE_REQUEST_OPERATION,
     PILOT_ARTIFACT_PATH,
@@ -156,7 +156,7 @@ class RemediationAdmissionTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(f"Unexpected synthetic GitLab path: {path}")
 
         transport = httpx.MockTransport(respond)
-        patcher = patch("app.gitlab.httpx.AsyncClient",
+        patcher = patch("app.integrations.gitlab.httpx.AsyncClient",
                         side_effect=lambda **kw: original(transport=transport, **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -528,7 +528,7 @@ class SonarRemediationGraphTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json=body)
 
         transport = httpx.MockTransport(respond)
-        patcher = patch("app.gitlab.httpx.AsyncClient", side_effect=lambda **kw: self.original_client(transport=transport, **kw))
+        patcher = patch("app.integrations.gitlab.httpx.AsyncClient", side_effect=lambda **kw: self.original_client(transport=transport, **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
 

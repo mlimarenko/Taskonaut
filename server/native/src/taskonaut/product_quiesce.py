@@ -1,7 +1,5 @@
 """Process-local release drain; never a substitute for fleet/Temporal readiness."""
 
-from __future__ import annotations
-
 import asyncio
 import os
 from datetime import UTC

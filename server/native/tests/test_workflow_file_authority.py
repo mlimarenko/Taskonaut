@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from pydantic_ai_harness.filesystem._toolset import FileSystemToolset
+from pydantic_ai_harness.file_system import FileSystemToolset
 
 from taskonaut.agent_graph_service import AgentGraphs
 from taskonaut.contracts import NativeToolInvocation

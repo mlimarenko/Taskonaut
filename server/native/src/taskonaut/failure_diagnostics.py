@@ -1,18 +1,29 @@
 """Bounded failure context without provider payloads, credentials, or reasoning."""
 
-from __future__ import annotations
-
 import json
 import re
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
-from pydantic_ai.messages import ModelRequest, ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
+from pydantic import ValidationError
+from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from sqlalchemy import select
 from temporalio.exceptions import ActivityError, ApplicationError
 
-from .agent_graph_contracts import MissingNodeOutputs
-from .history_handoff import is_turn_run, latest_turn_snapshot
+from .agent_graph_contracts import (
+    HandoffCorrection,
+    InvalidHandoff,
+    MissingNodeOutputs,
+    MissingNodeOutputsValidation,
+)
+from .agent_graph_models import (
+    AgentGraphAdmission,
+    AgentGraphClosure,
+    AgentGraphInvocation,
+    AgentGraphVisit,
+)
+from .history_handoff import is_turn_run, latest_turn_snapshot, retained_failed
 from .inference_usage import InferenceUsage
 from .models import Effect, Event, Turn
 from .presentation import private_tool, redact
@@ -29,6 +40,65 @@ FAILURE_VERSION = "taskonaut-failure-diagnostics-v1"
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.:/-]{1,200}")
 RESULT_LIMIT = 6_000
 FAILURE_LIMIT = 5
+PUBLIC_RUNTIME_FAILURE_MESSAGES = {
+    "GraphBudgetExceeded": (
+        "The process reached an execution or output budget limit. "
+        "Inspect the saved activity before continuing."
+    ),
+    "RefreshAuthorityRefused": (
+        "The current task does not authorize refreshing this merge request. "
+        "Inspect the saved activity before retrying."
+    ),
+    "PermissionError": (
+        "An operation was refused because the current task does not have the required authorization. "
+        "Inspect the saved activity before retrying."
+    ),
+    "TimeoutError": (
+        "The step exceeded its time limit before completing. "
+        "Inspect the saved activity before retrying."
+    ),
+    "ValidationError": (
+        "A step returned data that did not match the expected contract. "
+        "Inspect the saved activity before retrying."
+    ),
+    "FileNotFoundError": (
+        "A required file or resource could not be found. "
+        "Inspect the saved activity before retrying."
+    ),
+    "ConnectionError": (
+        "A required service connection was interrupted. "
+        "Inspect the saved activity before retrying."
+    ),
+}
+
+
+def public_runtime_failure_message(error: BaseException) -> str | None:
+    """Return a safe static message for whitelisted exception types without raw details."""
+    for cause in _failure_chain(error):
+        names = [type(cause).__name__]
+        if isinstance(cause, ApplicationError) and cause.type:
+            names.insert(0, cause.type)
+        for name in names:
+            message = PUBLIC_RUNTIME_FAILURE_MESSAGES.get(name)
+            if message is not None:
+                return message
+    return None
+
+
+def _node_label_from_definition(raw_definition: str | None, node_id: str) -> str | None:
+    if not raw_definition:
+        return None
+    try:
+        definition = json.loads(raw_definition)
+    except (ValueError, TypeError):
+        return None
+    for node in definition.get("nodes", ()) if isinstance(definition, dict) else ():
+        if isinstance(node, dict) and node.get("id") == node_id:
+            label = node.get("label")
+            if isinstance(label, str) and label.strip():
+                return label.strip()
+            return None
+    return None
 
 
 def safe_failure_metadata(value: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -60,12 +130,34 @@ def _failure_chain(error: BaseException) -> Iterator[BaseException]:
         current = cause if isinstance(cause, BaseException) else None
 
 
-def missing_output_notice(error: BaseException) -> str | None:
+def output_failure_notice(error: BaseException) -> str | None:
     for cause in _failure_chain(error):
+        if isinstance(cause, ApplicationError) and cause.type == InvalidHandoff.__name__ and len(cause.details) == 1:
+            try:
+                return InvalidHandoff.model_validate(cause.details[0]).notice()
+            except ValidationError:
+                continue
         if not isinstance(cause, ApplicationError) or cause.type != MissingNodeOutputs.__name__ or len(cause.details) != 2:
             continue
         return MissingNodeOutputs.notice(*cause.details)
     return None
+
+
+def exhausted_output_error(error: BaseException) -> ApplicationError | None:
+    if not isinstance(error, UnexpectedModelBehavior):
+        return None
+    if isinstance(error.__cause__, HandoffCorrection):
+        problem = error.__cause__.problem
+        return ApplicationError(problem.notice(), problem.model_dump(), type=InvalidHandoff.__name__, non_retryable=True)
+    if not isinstance(error.__cause__, ValidationError):
+        return None
+    errors = error.__cause__.errors(include_url=False, include_input=False)
+    if len(errors) != 1:
+        return None
+    marker = errors[0].get("ctx", {}).get("error")
+    if not isinstance(marker, MissingNodeOutputsValidation):
+        return None
+    return MissingNodeOutputs(marker.node, marker.fields)
 
 
 def capture_failure(error: BaseException) -> dict[str, Any] | None:
@@ -95,6 +187,44 @@ async def failure_summary(database: Database, db: AsyncSession, turn: Turn) -> s
     return f"Subagent failed: {cause}" + (f" during {activity}" if activity else "") + ". Open its conversation for failure details."
 
 
+async def require_unsent_handoff(database: Database, db: AsyncSession, turn: Turn, visit) -> None:
+    """Corroborate an admission refusal with both ledgers and the graph's reservations."""
+    from .agent_graph_models import AgentGraphReservation
+    from .product_continuation_errors import UNSENT_HANDOFF_TYPES
+    from .product_inference import ProductInferenceRequest
+
+    marker = await db.scalar(select(Event).where(
+        Event.session_id == turn.session_id, Event.turn_id == turn.id, Event.kind == FAILURE_KIND,
+        Event.identity == f"failure-diagnostics:{turn.id}",
+    ))
+    if (marker is None or turn.status != "failed" or turn.result is not None
+            or not turn.finished_at or not turn.created_at <= visit.started_at <= turn.finished_at
+            or visit.turn_id != turn.id or marker.created_at < visit.started_at):
+        raise PermissionError("The failed handoff lacks a matching failure record.")
+    raw = json.loads(database.security.unseal(marker.content))
+    metadata = safe_failure_metadata(raw)
+    chain = metadata["exception_chain"] if metadata else []
+    if (len(chain) < 2 or chain != raw["exception_chain"] or chain[0].get("type") != "ActivityError"
+            or chain[0].get("activity_type") != "agent__taskonaut__model_request_stream"
+            or chain[1].get("type") != "ApplicationError"
+            or chain[1].get("application_type") not in UNSENT_HANDOFF_TYPES):
+        raise PermissionError("The failure is not a recorded refusal before model dispatch.")
+    if await db.scalar(select(AgentGraphReservation.id).where(
+        AgentGraphReservation.turn_id == turn.id, AgentGraphReservation.visit >= visit.ordinal,
+    ).limit(1)):
+        raise PermissionError("The handoff already reserved work.")
+    for model in (ProductInferenceRequest, InferenceUsage):
+        conflict = ((model.status != "completed") | (model.finished_at.is_(None))
+                    | (model.finished_at >= visit.started_at) | (model.created_at >= visit.started_at))
+        if model is InferenceUsage:
+            conflict |= (model.graph_visit >= visit.ordinal)
+        if await db.scalar(select(model.id).where(
+            (model.turn_id == turn.id) | (model.authority_root_id == turn.id),
+            conflict,
+        ).limit(1)):
+            raise PermissionError("The failed handoff has competing inference activity.")
+
+
 async def failure_details(runtime: Runtime, turn: Turn) -> dict[str, Any]:
     secrets = progress_secrets(runtime, turn)
     async with runtime.database.sessions() as db:
@@ -113,6 +243,28 @@ async def failure_details(runtime: Runtime, turn: Turn) -> dict[str, Any]:
         actions = (await db.scalars(select(Effect.state).where(
             Effect.session_id == turn.session_id, Effect.turn_id == turn.id, Effect.actor_id == turn.actor_id,
         ))).all()
+        admission = await db.get(AgentGraphAdmission, turn.id)
+        completed_visits: list[tuple[str | None, str]] = []
+        if admission is not None:
+            visits = (await db.scalars(select(AgentGraphVisit).where(
+                AgentGraphVisit.turn_id == admission.root_turn_id,
+                AgentGraphVisit.output_digest.is_not(None),
+            ).order_by(AgentGraphVisit.ordinal))).all()
+            invocation_ids = {visit.invocation_id for visit in visits if visit.invocation_id}
+            definitions: dict[str, str] = {}
+            if invocation_ids:
+                for invocation in await db.scalars(select(AgentGraphInvocation).where(
+                    AgentGraphInvocation.id.in_(invocation_ids),
+                )):
+                    closure = await db.get(AgentGraphClosure, (
+                        invocation.root_turn_id, invocation.graph_id, invocation.revision,
+                    ))
+                    if closure is not None:
+                        definitions[invocation.id] = closure.definition
+            completed_visits = [
+                (definitions.get(visit.invocation_id) if visit.invocation_id else admission.manifest, visit.node_id)
+                for visit in visits
+            ]
     metadata = safe_failure_metadata(json.loads(runtime.security.unseal(recorded.content))) if recorded else None
     notes = [] if metadata else ["Runtime exception details were not captured for this turn."]
     calls: dict[tuple[str, str], dict[str, Any]] = {}
@@ -142,12 +294,12 @@ async def failure_details(runtime: Runtime, turn: Turn) -> dict[str, Any]:
                         calls[(active_run, part.tool_call_id)] = last_action
         elif isinstance(message, ModelRequest) and active_run:
             for part in message.parts:
-                if not isinstance(part, (ToolReturnPart, RetryPromptPart)):
+                if not isinstance(part, ToolReturnPart):
                     continue
                 call = calls.get((active_run, part.tool_call_id or ""))
                 if call is None or call["tool"] != part.tool_name:
                     continue
-                failed = isinstance(part, RetryPromptPart) or getattr(part, "outcome", None) == "failed"
+                failed = retained_failed(part)
                 call["status"] = "failed" if failed else "completed"
                 if failed:
                     restricted = private_tool(part.tool_name)
@@ -180,12 +332,18 @@ async def failure_details(runtime: Runtime, turn: Turn) -> dict[str, Any]:
             if len(values) < len(responses):
                 usage_view["partial_tokens"] = True
     last = attempts[-1] if attempts else None
+    completed_tool_calls = sum(1 for call in calls.values() if call["status"] == "completed")
+    step_labels = [_node_label_from_definition(raw, node_id) for raw, node_id in completed_visits]
+    last_completed_step = step_labels[-1] if step_labels else None
     return redact({
         "session_id": turn.session_id, "turn_id": turn.id, "workflow_id": turn.workflow_id,
         "status": turn.status, "summary": turn.error,
         "models": list(models),
         "confirmed_actions": actions.count("confirmed"),
         "unverified_actions": sum(state not in ("confirmed", "not_dispatched") for state in actions),
+        "completed_steps": len(completed_visits),
+        "completed_tool_calls": completed_tool_calls,
+        "last_completed_step": last_completed_step,
         "reasoning_only": bool(last and last.status == "interrupted" and last.output_tokens
                                and last.reasoning_tokens == last.output_tokens),
         "created_at": turn.created_at, "finished_at": turn.finished_at,

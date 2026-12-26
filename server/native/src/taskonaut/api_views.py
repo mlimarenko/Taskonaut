@@ -3,8 +3,6 @@
 These are the source of the generated frontend types (native/web/generated/api).
 """
 
-from __future__ import annotations
-
 from typing import Annotated, Any, Literal
 
 from pydantic import MISSING, BaseModel, ConfigDict, Field, JsonValue, RootModel, computed_field
@@ -75,6 +73,7 @@ class AuthConfig(ApiView):
     oidc_configured: bool
     oidc_display_name: str
     access_enabled: bool
+    telemetry_enabled: bool
 
 
 class LoginResult(ApiView):
@@ -184,6 +183,7 @@ class TurnView(TurnEvidence):
     error: str | None
     created_at: str
     finished_at: str | None
+    elapsed_seconds: float | None = None
 
 
 class GoalView(ApiView):
@@ -577,6 +577,9 @@ class TurnFailureDetails(ApiView):
     models: list[str]
     confirmed_actions: int
     unverified_actions: int
+    completed_steps: int
+    completed_tool_calls: int
+    last_completed_step: str | None
     reasoning_only: bool
     summary: str
     created_at: str
@@ -637,7 +640,7 @@ class ConnectionView(ApiView):
     @computed_field
     @property
     def supports_youtrack_issue_scope(self) -> bool:
-        from .youtrack_issue_scope import supports_youtrack_issue_scope
+        from .integrations.youtrack_issue_scope import supports_youtrack_issue_scope
 
         return (self.enabled and self.source == "product"
                 and supports_youtrack_issue_scope(self.kind, self.read_only, self.policy))

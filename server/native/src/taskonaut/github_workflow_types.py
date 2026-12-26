@@ -1,7 +1,5 @@
 """Validated inputs and provider identities for native GitHub workflows."""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Mapping
 from pathlib import PurePosixPath
@@ -10,7 +8,16 @@ from typing import Annotated, Literal, Self
 from app.github import REPOSITORY, Change, Changes, Repository
 from app.github import Publish as FilePublication
 from app.github_coding import InlineComment
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 
 
 def branch_name(value: str) -> str:
@@ -31,6 +38,7 @@ def nonzero_sha(value: str) -> str:
     return value
 
 
+JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 Branch = Annotated[str, Field(min_length=1, max_length=1024), AfterValidator(branch_name)]
 SHA = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$", strict=True), AfterValidator(nonzero_sha)]
 Identifier = Annotated[int, Field(gt=0, strict=True)]

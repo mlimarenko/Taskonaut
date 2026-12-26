@@ -4,17 +4,14 @@ This is not an execution retry. A new user turn must still pass ordinary
 admission, current authority, and unresolved-effect checks before continuation.
 """
 
-from __future__ import annotations
-
 import json
 import logging
 from typing import TYPE_CHECKING
 
-from pydantic import TypeAdapter
 from pydantic_ai import Conversation, ConversationTypeAdapter
 from pydantic_ai_harness.step_persistence import is_provider_valid
 
-from .contracts import PreparedTurn
+from .contracts import PREPARED_TURN
 from .history_handoff import latest_turn_snapshot
 from .models import Session, Turn
 from .workspace_recovery import locked_scope, require_settled
@@ -43,7 +40,7 @@ async def preserve_failed_workspace(runtime: Runtime, turn_id: str) -> None:
         if reference and reference.get("provider") in {"modal", "lambda", "docker"}:
             # Preserve the retained record and all its checkpoint bytes unchanged.
             return
-        prepared = TypeAdapter(PreparedTurn).validate_json(database.security.unseal(turn.preparation))
+        prepared = PREPARED_TURN.validate_json(database.security.unseal(turn.preparation))
     scope = prepared.scope
     try:
         snapshot = await latest_turn_snapshot(runtime, turn_id, include_interrupted=True)

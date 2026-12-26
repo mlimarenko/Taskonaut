@@ -1,17 +1,14 @@
 """Repository routing for shared canonical GitHub operations."""
 
-from __future__ import annotations
-
 import asyncio
 import copy
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from app.connector_errors import ConnectorError
 from app.db import database as source_database
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ApprovalRequired, ToolFailed
 from pydantic_ai.tools import ToolDefinition
@@ -21,7 +18,7 @@ from pydantic_core import SchemaValidator, core_schema
 
 from .connection_policy import ConnectionPolicy, approval_requirement, read_only_tool
 from .contracts import Grant, RunScope
-from .github_workflow_types import RepositorySelector, RepositoryTarget, repository_target
+from .github_workflow_types import JSON_OBJECT, RepositorySelector, RepositoryTarget, repository_target
 from .product_github_bootstrap import REPOSITORY_NOT_SELECTED
 
 if TYPE_CHECKING:
@@ -30,7 +27,7 @@ if TYPE_CHECKING:
 ROUTING = "taskonaut_github_routing"
 PROVIDER = "taskonaut_github_provider"
 SEARCHES = frozenset({"search_code", "search_issues", "search_pull_requests"})
-ARGUMENTS = TypeAdapter(dict[str, JsonValue])
+_ARGUMENT_VALIDATOR = SchemaValidator(JSON_OBJECT.core_schema)
 
 
 class RepositoryGrant(BaseModel):
@@ -119,9 +116,9 @@ class GitHubToolBinding:
 
 def search_validator(tool: ToolsetTool[RunScope]) -> SchemaValidator:
     def validate(value: object) -> dict[str, object]:
-        arguments = ARGUMENTS.validate_python(value)
+        arguments = JSON_OBJECT.validate_python(value)
         target = RepositoryTarget.model_validate(arguments)
-        provider = ARGUMENTS.validate_python(tool.args_validator.validate_python({
+        provider = JSON_OBJECT.validate_python(tool.args_validator.validate_python({
             key: item for key, item in arguments.items() if key not in {"repository", "repository_id"}
         }))
         return {**provider, **target.model_dump()}
@@ -136,7 +133,7 @@ class RoutedGitHubToolset(AbstractToolset[RunScope]):
     ) -> None:
         self.service, self.scope, self.grants = service, scope, tuple(grants)
         self.selection = selection
-        self._bindings: Mapping[str, GitHubToolBinding] = MappingProxyType({})
+        self._bindings: frozendict[str, GitHubToolBinding] = frozendict()
 
     @property
     def id(self) -> str:
@@ -165,9 +162,9 @@ class RoutedGitHubToolset(AbstractToolset[RunScope]):
                 recorded, name=operation, parameters_json_schema=schema,
                 metadata={key: value for key, value in (recorded.metadata or {}).items()
                           if key not in {ROUTING, PROVIDER}},
-            ), max_retries=1, args_validator=SchemaValidator(ARGUMENTS.core_schema),
+            ), max_retries=1, args_validator=_ARGUMENT_VALIDATOR,
         )
-        self._bindings = MappingProxyType({operation: GitHubToolBinding(original, "provider")})
+        self._bindings = frozendict({operation: GitHubToolBinding(original, "provider")})
         validator = search_validator(original) if operation in SEARCHES else original.args_validator
         return replace(original, tool_def=recorded, args_validator=validator)
 
@@ -202,7 +199,7 @@ class RoutedGitHubToolset(AbstractToolset[RunScope]):
         if isinstance(self.selection, ToolDefinition):
             return {self.selection.name: self.restore(self.selection)}
         bindings = await self.discover(ctx, self.selection)
-        self._bindings = MappingProxyType(bindings)
+        self._bindings = frozendict(bindings)
         return {f"github_{name}": self.shared(name, binding) for name, binding in bindings.items()}
 
     def shared(self, name: str, binding: GitHubToolBinding) -> ToolsetTool[RunScope]:

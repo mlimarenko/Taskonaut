@@ -1,7 +1,5 @@
 """Fence possibly completed external writes without replacing the SDK's tool ledger."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import logging
@@ -159,7 +157,7 @@ class EffectReceipts(AbstractCapability[RunScope]):
         fingerprint = hashlib.sha256(f"{name}:{serialized}".encode()).hexdigest()
         retained_arguments = serialized
         if connector is not None and connector.operation == "gitlab_api_write":
-            from app.gitlab import redacted_evidence
+            from app.integrations.gitlab import redacted_evidence
 
             # Keep the actual-call hash, but never expose credential/variable values
             # through the action inventory or retained connector evidence.

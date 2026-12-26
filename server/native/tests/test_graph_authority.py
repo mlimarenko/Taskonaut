@@ -20,8 +20,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
-from sqlalchemy import select
-
+from sqlalchemy import event, select
 from taskonaut.agent import DurableQuestions, builtin_definition_digest, builtin_definition_snapshot
 from taskonaut.agent_graph_contracts import (
     AgentEdge,
@@ -124,12 +123,16 @@ class YouTrackIssueAuthorityTests(unittest.TestCase):
 
 def authority_settings(directory: tempfile.TemporaryDirectory, *additional_models: str) -> Settings:
     aliases = (SYNTHETIC_MODEL, *additional_models)
+    # A cancelled accounting write drops the pooled in-memory connection and its schema.
     settings = Settings(
-        _env_file=None, data_dir=Path(directory.name), database_url="sqlite+aiosqlite:///:memory:",
+        _env_file=None, data_dir=Path(directory.name),
+        database_url=f"sqlite+aiosqlite:///{directory.name}/authority.sqlite",
         product_mode="standalone", database_schema="", default_model=SYNTHETIC_MODEL,
-        model_routes=[InferenceRoute(alias=alias, model=alias, transport="litellm",
-                                     supported_efforts=("high",) if alias == "deepseek-flash" else None)
-                      for alias in aliases],
+        model_routes=[InferenceRoute(
+            alias=alias, model=alias, transport="litellm",
+            supported_efforts=("high",) if alias == "deepseek-flash" else None,
+            supports_forced_tool_choice_with_thinking=alias != "deepseek-flash",
+        ) for alias in aliases],
     )
     settings.provision_models(aliases)
     return settings
@@ -163,13 +166,13 @@ class NativeToolContractTests(unittest.TestCase):
             builtin_definition_snapshot("read_text", [toolset, toolset], {})
 
     def test_filesystem_snapshot_binds_static_restrictions_without_a_workspace(self):
-        from pydantic_ai_harness.filesystem._toolset import FileSystemToolset
+        from pydantic_ai_harness.file_system import FileSystemToolset
 
         toolset = FileSystemToolset(id="filesystem-test", allowed_patterns=[], denied_patterns=[],
             max_read_lines=200, max_read_chars=10000, max_list_results=100,
             max_search_results=100, max_find_results=100, tools=("read_file",))
         _, digest = builtin_definition_snapshot("read_file", [toolset], {})
-        toolset._denied_patterns.append("secret/**")
+        toolset._patterns = replace(toolset._patterns, denied=("secret/**",))
         _, changed = builtin_definition_snapshot("read_file", [toolset], {})
         self.assertNotEqual(digest, changed)
 
@@ -452,8 +455,92 @@ class GraphAuthorityTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(GraphBudgetExceeded):
                 await graphs.authorize_authority(db, replace(scope, graph=later_binding))
 
+    async def test_large_deterministic_inputs_hash_fingerprint_for_reservation(self):
+        from taskonaut.connections import require_reservations
+
+        graphs = self.database.graphs
+        large_inputs = {"payload": "x" * 80_000}
+        expected_stored = hashlib.sha256(json.dumps(
+            ["gitlab_projects", "grant", large_inputs],
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+        ).encode("utf-8")).hexdigest()
+        runtime = SimpleNamespace(
+            product_connections=SimpleNamespace(
+                execution=SimpleNamespace(
+                    tool=AsyncMock(return_value={}),
+                    recover_host_result=AsyncMock(),
+                ),
+            ),
+        )
+        with (
+            patch.object(graphs, "resolve_inputs", return_value=large_inputs),
+            patch("taskonaut.runtime.current", return_value=runtime),
+            self.assertRaises(GraphBudgetExceeded),
+        ):
+            # Fixture policy has output_bytes=10; reservation still succeeds before output settlement.
+            await graphs.execute_deterministic(self.root, input_id=self.root.turn_id)
+        async with self.database.sessions() as db:
+            rows = (await db.scalars(select(AgentGraphReservation).where(
+                AgentGraphReservation.turn_id == self.root.turn_id,
+                AgentGraphReservation.kind == "tool",
+            ))).all()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].fingerprint, expected_stored)
+            await require_reservations(
+                db, self.root, f"{self.root.turn_id}:visit:{self.root.graph.visit}", expected_stored, None,
+            )
+
     async def test_active_deterministic_root_passes_live_authorization(self):
         self.assertEqual(len(await self.database.authorize_scope(self.root)), 1)
+
+    async def test_activity_checks_one_live_visit_per_attempt_and_observes_revocation(self):
+        from taskonaut.execution import AuthorizedActivity
+        from temporalio.exceptions import ApplicationError
+        from temporalio.worker import ExecuteActivityInput
+
+        info = SimpleNamespace(activity_type="agent__taskonaut__probe__run")
+        downstream = SimpleNamespace(execute_activity=AsyncMock(return_value="done"))
+        interceptor = AuthorizedActivity(downstream, self.database)
+        request = ExecuteActivityInput(fn=downstream.execute_activity, args=[self.root], executor=None, headers={})
+        graphs = self.database.graphs
+        with (
+            patch("taskonaut.execution.activity.info", return_value=info),
+            patch.object(graphs, "_authorize_visit", wraps=graphs._authorize_visit) as check,
+        ):
+            self.assertEqual(await interceptor.execute_activity(request), "done")
+            check.assert_awaited_once()
+            async with self.database.sessions.begin() as db:
+                (await db.get(Connection, "grant")).enabled = False
+            with self.assertRaises(ApplicationError) as denied:
+                await interceptor.execute_activity(request)
+            self.assertEqual(denied.exception.type, "TaskonautPermissionDenied")
+            downstream.execute_activity.assert_awaited_once()
+
+    async def test_live_authorization_reads_membership_once_and_rechecks_removal(self):
+        from taskonaut.swarm_models import SwarmMember, SwarmMission, SwarmTurn
+
+        scope = replace(self.root, swarm_id="session", swarm_name="lead")
+        async with self.database.sessions.begin() as db:
+            actor = await db.get(User, scope.actor_id)
+            db.add(SwarmMission(id=scope.session_id, owner_id=actor.id, auth_version=actor.auth_version,
+                                request_key="mission", fingerprint="a" * 64, source_turn_id=scope.turn_id,
+                                goal="Read projects", connections='["grant"]', grants_key=scope.grants_key))
+            await db.flush()
+            db.add(SwarmTurn(turn_id=scope.turn_id, mission_id=scope.session_id, generation=1, generated=False))
+            db.add(SwarmMember(session_id=scope.session_id, mission_id=scope.session_id, name=scope.swarm_name,
+                               model=scope.model, position=0))
+        statements = []
+
+        @event.listens_for(self.database.engine.sync_engine, "before_cursor_execute")
+        def record(_conn, _cursor, statement, _parameters, _context, _executemany):
+            statements.append(statement)
+
+        self.assertEqual(len(await self.database.authorize_scope(scope)), 1)
+        self.assertEqual(sum("taskonaut_swarm_members" in statement for statement in statements), 1)
+        async with self.database.sessions.begin() as db:
+            await db.delete(await db.get(SwarmMember, scope.session_id))
+        with self.assertRaisesRegex(PermissionError, "swarm binding"):
+            await self.database.authorize_scope(scope)
 
     async def test_search_pin_uses_configured_sdk_definition(self):
         from taskonaut.connection_catalog import ConnectionToolSearch, connection_search
@@ -635,8 +722,7 @@ class AgentFallbackAuthorityTests(_ReadOnlyCatalogAuthority):
         async with httpx.AsyncClient(transport=transport) as client:
             for attempt in ("unsent", "first-dispatch", "replay"):
                 activity = InferenceActivity(self.database, self.root, attempt, logical_identity="same-model-activity")
-                token = INFERENCE_ACTIVITY.set(activity)
-                try:
+                with INFERENCE_ACTIVITY.set(activity):
                     if attempt == "unsent":
                         with self.assertRaises(httpx.ConnectError):
                             await client.post("http://gateway.test/v1/responses", json=body)
@@ -649,8 +735,6 @@ class AgentFallbackAuthorityTests(_ReadOnlyCatalogAuthority):
                     else:
                         with self.assertRaisesRegex(PermissionError, "already has an inference attempt"):
                             await client.post("http://gateway.test/v1/responses", json=body)
-                finally:
-                    INFERENCE_ACTIVITY.reset(token)
         self.assertEqual(requests, [body, body, {**body, "model": self.fallback_model}])
         async with self.database.sessions() as db:
             rows = (await db.scalars(select(InferenceUsage).order_by(InferenceUsage.created_at))).all()
@@ -674,6 +758,49 @@ class AgentFallbackAuthorityTests(_ReadOnlyCatalogAuthority):
                         fallback=FallbackAttempt(alias, "missing"), product=False, logical_identity="unproven",
                         fingerprint="wire", responses=True, request_ordinal=1,
                     )
+
+    async def test_fallback_pair_charges_one_model_step(self):
+        requests = []
+
+        class Gateway(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                requests.append(json.loads(request.content))
+                status, body = (
+                    (503, b'{"error":{"type":"service_unavailable_error","code":"server_is_overloaded"}}')
+                    if len(requests) == 1 else (200, b'{"output":[{"type":"message"}]}')
+                )
+                return httpx.Response(status, headers={
+                    "Content-Type": "application/json", "Content-Length": str(len(body)),
+                }, stream=httpx.ByteStream(body))
+
+        settings = self.database.settings
+        route = settings.route_for(self.root.model)
+        activity = InferenceActivity(self.database, self.root, "pair", logical_identity="pair")
+        with INFERENCE_ACTIVITY.set(activity):
+            async with httpx.AsyncClient(
+                transport=InferenceUsageTransport(Gateway(), route=route, settings=settings),
+            ) as client:
+                response = await client.post("http://gateway.test/v1/responses", json={
+                    "model": route.model, "input": "Synthetic", "num_retries": 0, "disable_fallbacks": True,
+                })
+                self.assertEqual(response.status_code, 200)
+        self.assertEqual([item["model"] for item in requests], [route.model, self.fallback_model])
+        async with self.database.sessions() as db:
+            models = (await db.scalars(select(AgentGraphReservation).where(
+                AgentGraphReservation.kind == "model"))).all()
+            outputs = (await db.scalars(select(AgentGraphReservation).where(
+                AgentGraphReservation.kind == "output"))).all()
+        # The rejected primary attempt and its fallback are one logical model step.
+        self.assertEqual([row.identity for row in models], [hashlib.sha256(b"inference:pair").hexdigest()])
+        self.assertEqual(len(outputs), 2)
+        self.assertEqual(len({row.fingerprint for row in outputs}), 2)
+        graphs = self.database.graphs
+        async with self.database.sessions.begin() as db:
+            await graphs.reserve(db, self.root, "model", "inference:next-1", fingerprint="next-1")
+            await graphs.reserve(db, self.root, "model", "inference:next-2", fingerprint="next-2")
+            with self.assertRaises(GraphBudgetExceeded) as caught:
+                await graphs.reserve(db, self.root, "model", "inference:next-3", fingerprint="next-3")
+        self.assertEqual(caught.exception.resource, "model_steps")
 
 
 class _FallbackEffortAuthority(_ReadOnlyCatalogAuthority):
@@ -701,14 +828,11 @@ class _FallbackEffortAuthority(_ReadOnlyCatalogAuthority):
         body = {"model": route.model, "input": "Synthetic", "num_retries": 0, "disable_fallbacks": True,
                 "reasoning": {"summary": "auto"}}
         activity = InferenceActivity(self.database, self.root, "effort", logical_identity="effort")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             async with httpx.AsyncClient(transport=transport) as client:
                 response = await client.post("http://gateway.test/v1/responses", json=body,
                                              headers=headers)
                 self.assertEqual(response.status_code, 200)
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         self.assertEqual([item["model"] for item in requests], [route.model, self.fallback_model])
         self.assertTrue(all("max_output_tokens" not in item for item in requests))
         self.assertEqual(requests[1]["reasoning"], {"summary": "auto", "effort": "high"})
@@ -736,17 +860,47 @@ class AgentFallbackEffortTests(_FallbackEffortAuthority):
         settings = self.database.settings
         route = settings.route_for(self.root.model)
         activity = InferenceActivity(self.database, self.root, "forced", logical_identity="forced")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             async with httpx.AsyncClient(transport=InferenceUsageTransport(Gateway(), route=route, settings=settings)) as client:
                 with self.assertRaisesRegex(PermissionError, "tool choice"):
                     await client.post("http://gateway.test/v1/responses", json={
                         "model": route.model, "input": "Synthetic", "num_retries": 0,
-                        "disable_fallbacks": True, "tool_choice": "required",
+                        "disable_fallbacks": True,
+                        "tool_choice": {"type": "function", "name": "record_evidence"},
                     })
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         self.assertEqual(len(requests), 1)
+
+    async def test_required_tool_choice_downgrades_to_auto_for_flash_thinking_fallback(self):
+        requests = []
+
+        class Gateway(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                requests.append(json.loads(request.content))
+                if len(requests) == 1:
+                    body = b'{"error":{"type":"service_unavailable_error","code":"server_is_overloaded"}}'
+                    status = 503
+                else:
+                    body = b'{"output":[{"type":"message"}]}'
+                    status = 200
+                return httpx.Response(status, headers={
+                    "Content-Type": "application/json", "Content-Length": str(len(body)),
+                }, stream=httpx.ByteStream(body))
+
+        settings = self.database.settings
+        route = settings.route_for(self.root.model)
+        activity = InferenceActivity(self.database, self.root, "downgrade", logical_identity="downgrade")
+        with INFERENCE_ACTIVITY.set(activity):
+            async with httpx.AsyncClient(transport=InferenceUsageTransport(Gateway(), route=route, settings=settings)) as client:
+                response = await client.post("http://gateway.test/v1/responses", json={
+                    "model": route.model, "input": "Synthetic", "num_retries": 0,
+                    "disable_fallbacks": True, "tool_choice": "required",
+                })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]["tool_choice"], "required")
+        self.assertEqual(requests[1]["model"], self.fallback_model)
+        self.assertEqual(requests[1]["reasoning"], {"effort": "high"})
+        self.assertEqual(requests[1]["tool_choice"], "auto")
 
 
 class BrokerGraphEffortTests(_FallbackEffortAuthority):
@@ -788,6 +942,80 @@ class BrokerGraphEffortTests(_FallbackEffortAuthority):
             for row in rows:
                 self.assertEqual(row.authority_id, self.root.authority_id)
                 self.assertEqual(row.reserved_usd, str(settings.inference_budget.reservation(row.model)))
+
+    async def test_fallback_pair_charges_one_model_step_and_replay_stays_refused(self):
+        from taskonaut.product_inference import InferenceAdmissionError
+
+        config = SimpleNamespace(
+            taskonaut_separate_broker=False, max_agent_iterations=0, max_concurrent_model_requests=1,
+            litellm_api_base="http://gateway.test/v1", litellm_api_key="fixture",
+        )
+        store = SimpleNamespace(database=SimpleNamespace(check_owner=Mock()))
+        broker = ProductInferenceService(self.database, config, store)
+        broker.started = True
+        broker.slots = SimpleNamespace(capacity=1, acquire=AsyncMock(), release_async=AsyncMock(),
+                                       ownership=lambda: (1, datetime.now(UTC).isoformat()), check=Mock())
+        broker.verify_gateway_model = AsyncMock()
+        self.database.product_inference = broker
+        requests = []
+
+        class Gateway(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                requests.append(json.loads(request.content))
+                status, body = (
+                    (503, b'{"error":{"type":"service_unavailable_error","code":"server_is_overloaded"}}')
+                    if len(requests) == 1 else (200, b'{"output":[{"type":"message"}]}')
+                )
+                return httpx.Response(status, headers={
+                    "Content-Type": "application/json", "Content-Length": str(len(body)),
+                }, stream=httpx.ByteStream(body))
+
+        settings = self.database.settings
+        route = settings.route_for(self.root.model)
+
+        async def dispatch(identity):
+            activity = InferenceActivity(self.database, self.root, identity, logical_identity="pair")
+            with INFERENCE_ACTIVITY.set(activity):
+                async with httpx.AsyncClient(
+                    transport=InferenceUsageTransport(Gateway(), route=route, settings=settings),
+                ) as client:
+                    return await client.post(
+                        "http://gateway.test/v1/responses",
+                        json={"model": route.model, "input": "Synthetic",
+                              "num_retries": 0, "disable_fallbacks": True},
+                        headers={"authorization": "Bearer fixture"},
+                    )
+
+        self.assertEqual((await dispatch("pair")).status_code, 200)
+        self.assertEqual([item["model"] for item in requests], [route.model, self.fallback_model])
+        # The settled pair cannot be replayed into another fallback.
+        with self.assertRaises(InferenceAdmissionError):
+            await dispatch("replay")
+        self.assertEqual(len(requests), 2)
+        async with self.database.sessions() as db:
+            models = (await db.scalars(select(AgentGraphReservation).where(
+                AgentGraphReservation.kind == "model"))).all()
+            outputs = (await db.scalars(select(AgentGraphReservation).where(
+                AgentGraphReservation.kind == "output"))).all()
+        # The rejected primary attempt and its fallback are one logical model step.
+        self.assertEqual([row.identity for row in models], [hashlib.sha256(b"inference:pair").hexdigest()])
+        self.assertEqual(len(outputs), 2)
+        self.assertEqual(len({row.fingerprint for row in outputs}), 2)
+        graphs = self.database.graphs
+        async with self.database.sessions.begin() as db:
+            # A fallback without a settled primary rejection stays refused.
+            with self.assertRaisesRegex(PermissionError, "no settled rejection"):
+                await graphs.admit_inference(
+                    db, self.root, {"model": settings.route_for(self.fallback_model).model},
+                    {"model": self.fallback_model},
+                    fallback=FallbackAttempt(self.fallback_model, "missing"),
+                    logical_identity="pair", fingerprint="wire", responses=True, request_ordinal=1,
+                )
+            await graphs.reserve(db, self.root, "model", "inference:next-1", fingerprint="next-1")
+            await graphs.reserve(db, self.root, "model", "inference:next-2", fingerprint="next-2")
+            with self.assertRaises(GraphBudgetExceeded) as caught:
+                await graphs.reserve(db, self.root, "model", "inference:next-3", fingerprint="next-3")
+        self.assertEqual(caught.exception.resource, "model_steps")
 
 
 class ReadOnlyCatalogAuthorityTests(_ReadOnlyCatalogAuthority):
@@ -977,6 +1205,28 @@ class PhysicalRequestLimitTests(_DefaultAllWireAuthority):
         node = super().graph_node(settings)
         return node.model_copy(update={"limits": node.limits.model_copy(update={"inference_requests": 16})})
 
+    async def test_inference_retry_rechecks_live_grants_before_reusing_a_step(self):
+        await self.admit([])
+        async with self.database.sessions.begin() as db:
+            (await db.get(Connection, self.WRITABLE)).revision += 1
+        with self.assertRaisesRegex(PermissionError, "Connection access changed"):
+            await self.admit([])
+
+    async def test_inference_rechecks_grant_after_counting_attempts(self):
+        graphs = self.database.graphs
+        counts = graphs.inference_request_counts
+
+        async def revoke_during_count(db, *args, **kwargs):
+            result = await counts(db, *args, **kwargs)
+            (await db.get(Connection, self.WRITABLE)).revision += 1
+            await db.flush()
+            return result
+
+        with (patch.object(graphs, "inference_request_counts", side_effect=revoke_during_count),
+              self.assertRaisesRegex(PermissionError, "Connection access changed")):
+            await self.admit([])
+        await self.assert_no_dispatch()
+
     async def test_node_limit_is_attributed_with_other_graph_requests(self):
         async with self.database.sessions.begin() as db:
             for index in range(17):
@@ -1027,13 +1277,10 @@ class ResponsesStreamHoldTests(_ReadOnlyCatalogAuthority):
                 transport = InferenceUsageTransport(httpx.MockTransport(gateway), route=route, settings=settings)
                 activity = InferenceActivity(self.database, self.root, f"conflict-{index}",
                                              logical_identity=f"conflict-{index}")
-                token = INFERENCE_ACTIVITY.set(activity)
-                try:
+                with INFERENCE_ACTIVITY.set(activity):
                     async with httpx.AsyncClient(transport=transport) as client:
                         with self.assertRaisesRegex(RuntimeError, "without a completed response"):
                             await client.post("http://gateway.test/v1/responses", json=body)
-                finally:
-                    INFERENCE_ACTIVITY.reset(token)
                 async with self.database.sessions() as db:
                     receipt = await db.get(InferenceUsage, activity.latest.values["id"])
                     self.assertEqual(receipt.status, "interrupted")
@@ -1066,12 +1313,9 @@ class ResponsesStreamHoldTests(_ReadOnlyCatalogAuthority):
         body = {"model": route.model, "input": "Synthetic input", "stream": True, "max_output_tokens": 8192}
         transport = InferenceUsageTransport(Gateway(), route=route, settings=settings)
         activity = InferenceActivity(self.database, self.root, "stream", logical_identity="stream")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             async with httpx.AsyncClient(transport=transport) as client:
                 response = await client.post("http://gateway.test/v1/responses", json=body)
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         self.assertEqual(response.content, content)
 
         graphs = self.database.graphs
@@ -1136,12 +1380,9 @@ class ResponsesStreamGrowthTests(_ReadOnlyCatalogAuthority):
     async def test_stream_grows_unsettled_hold_past_initial_4mib(self):
         transport, body, content = self.transport()
         activity = InferenceActivity(self.database, self.root, "growth", logical_identity="growth")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             async with httpx.AsyncClient(transport=transport) as client:
                 response = await client.post("http://gateway.test/v1/responses", json=body)
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         self.assertGreater(len(content), 4 * 1024 * 1024)
         self.assertEqual(response.content, content)
         graphs = self.database.graphs

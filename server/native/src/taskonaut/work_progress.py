@@ -5,8 +5,6 @@ uses its existing lineage, lifecycle events and public response snapshots; it
 never republishes a child's text as the parent's answer.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
@@ -18,7 +16,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
-from pydantic_ai.messages import ModelRequest, ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai_harness.step_persistence import RunRecord, StepEvent
 from sqlalchemy import select
 
@@ -31,7 +29,7 @@ from .agent_graph_models import (
 from .commentary import public_text_parts
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .failure_diagnostics import failure_summary
-from .history_handoff import failed_attempts, turn_events
+from .history_handoff import failed_attempts, retained_failed, turn_events
 from .models import Session, Turn, User
 from .presentation import private_tool, redact
 from .product_identity import ProductAuthorityBusy
@@ -270,12 +268,8 @@ def retained_returns(snapshot, run_id: str, call_id: str, name: str):
                     yield part
         elif isinstance(message, ModelRequest) and own and matched:
             for part in message.parts:
-                if isinstance(part, (ToolReturnPart, RetryPromptPart)) and part.tool_call_id == call_id and part.tool_name == name:
+                if isinstance(part, ToolReturnPart) and part.tool_call_id == call_id and part.tool_name == name:
                     yield part
-
-
-def retained_failed(part: object) -> bool:
-    return isinstance(part, RetryPromptPart) or getattr(part, "outcome", None) == "failed"
 
 
 def deterministic_action(capture: dict) -> ToolProgress:

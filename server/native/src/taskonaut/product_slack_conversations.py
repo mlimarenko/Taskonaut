@@ -1,7 +1,5 @@
 """Slack thread ownership and native/historical session binding."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -21,6 +19,9 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from .product_slack import ProductSlack
+
+
+ORIGINAL_DESTINATION_UNAVAILABLE = "The original Slack destination is unavailable."
 
 
 @dataclass(frozen=True)
@@ -149,7 +150,7 @@ class SlackConversations:
             WHERE s.run_id=:id
         """), {"id": source_id})).mappings().first()
         if row is None:
-            raise HTTPException(403, "The original Slack destination is unavailable.")
+            raise HTTPException(403, ORIGINAL_DESTINATION_UNAVAILABLE)
         if provenance.get("instance_id") is not None and any(
             provenance.get(key) != row[column] for key, column in (
                 ("instance_id", "instance_id"), ("team_id", "team_id"),
@@ -158,10 +159,10 @@ class SlackConversations:
         ):
             # A signed Slack re-admission must name the stored destination; a
             # web continuation relies on the source row and its saved authority.
-            raise HTTPException(403, "The original Slack destination is unavailable.")
+            raise HTTPException(403, ORIGINAL_DESTINATION_UNAVAILABLE)
         installed = await self.slack.installation_in(db, row["instance_id"])
         if (installed["team_id"], installed["authority"]) != (row["team_id"], row["connection_authority"]):
-            raise HTTPException(403, "The original Slack destination is unavailable.")
+            raise HTTPException(403, ORIGINAL_DESTINATION_UNAVAILABLE)
         thread = SlackThread(session_id=session.id, instance_id=row["instance_id"], team_id=row["team_id"],
                              channel_id=row["channel"], thread_ts=row["thread_ts"])
         binding = ProductSlackBinding(

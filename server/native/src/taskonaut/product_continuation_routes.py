@@ -1,7 +1,5 @@
 """Explicit product continuation and authenticated retained recovery downloads."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from typing import Any, Literal

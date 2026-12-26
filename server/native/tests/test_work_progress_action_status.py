@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from pydantic_ai.messages import ModelRequest, ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai_harness.step_persistence import StepEvent
 
 from taskonaut import work_progress
@@ -76,8 +76,8 @@ class WorkProgressStatusTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_retained_tool_failure_without_finish_is_failed_in_list_and_detail(self):
         events = [started("failed-call")]
-        saved = snapshot(("failed-call", "attach_link", RetryPromptPart(
-            MISSING_FAILURE, tool_name="attach_link", tool_call_id="failed-call")))
+        saved = snapshot(("failed-call", "attach_link", ToolReturnPart(
+            outcome="retried", content=MISSING_FAILURE, tool_name="attach_link", tool_call_id="failed-call")))
         item = (await self.list_status(saved, events))["failed-call"]
         self.assertEqual((item["status"], item["finished_at"]), ("failed", None))
         self.assertEqual(await self.detail_status(saved, events, "failed-call"), "failed")

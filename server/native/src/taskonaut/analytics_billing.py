@@ -4,8 +4,6 @@ Session/turn/PR activity keeps its native lineage. Financial cards, user/model
 breakdowns, daily series and their CSVs all consume ProductBillingService.
 """
 
-from __future__ import annotations
-
 import math
 from typing import Any
 

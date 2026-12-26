@@ -11,6 +11,17 @@ import { useI18n } from "./i18n"
 
 type Definition = AgentGraphDefinitionOutput
 
+export const SUBWORKFLOW_WORKSPACE_MODES = ["none", "shared_serial", "isolated_branch"] as const
+export type SubworkflowWorkspaceMode = typeof SUBWORKFLOW_WORKSPACE_MODES[number]
+
+export function subworkflowWorkspaceLabelKey(mode: SubworkflowWorkspaceMode) {
+  switch (mode) {
+    case "shared_serial": return "graphs.rationale.workspace.shared_serial" as const
+    case "isolated_branch": return "graphs.rationale.workspace.isolated_branch" as const
+    default: return "graphs.rationale.workspace.none" as const
+  }
+}
+
 export function parentRoutesForExit(node: SubworkflowNodeOutput, parent: Definition, edgeId: string) {
   const mapped = declaredTerminalMap(node.terminal_maps[edgeId])
   if (!mapped) return []
@@ -23,8 +34,9 @@ export function SubworkflowSummary({ node, definition, onOpen, onSelect }: {
 }) {
   const { t } = useI18n()
   const pinned = node.revision !== null && Boolean(node.graph_id)
+  const workspaceMode = (node.workspace ?? "none") as SubworkflowWorkspaceMode
   return <section className="agent-graph-panel agent-graph-subworkflow">
-    <p><code>{node.graph_id}</code> · {pinned ? `r${node.revision}` : t("graphs.unpinned")} · {t(node.fan_out ? "graphs.multiCall" : "graphs.singleCall")}</p>
+    <p><code>{node.graph_id}</code> · {pinned ? `r${node.revision}` : t("graphs.unpinned")} · {t(node.fan_out ? "graphs.multiCall" : "graphs.singleCall")} · {t(subworkflowWorkspaceLabelKey(workspaceMode))}</p>
     <Button type="button" onClick={onOpen} disabled={!pinned}><Network aria-hidden="true" />{t("graphs.openChild")}</Button>
     {!pinned && <p role="status">{t("graphs.childUnavailable")}</p>}
     <h3>{t("graphs.childInputs")}</h3>

@@ -2,13 +2,13 @@
 
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from pydantic.experimental.missing_sentinel import MISSING
+from pydantic import MISSING, BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from .browser_policy import BrowserAssertion, origin_key
+from .browser_policy import BrowserAssertion, focus_target, keyboard_sequence, origin_key
 
 Identifier = Annotated[str, Field(min_length=1, max_length=512, pattern=r"^\S(?:.*\S)?$")]
 CommitSHA = Annotated[str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
+COMMIT_SHA = TypeAdapter(CommitSHA)
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 RecoveryOutcome = Literal["rollback_ready", "restore_verified"]
 
@@ -168,9 +168,11 @@ class DefaultBranchPushPolicy(AcceptanceValue):
     before review and every selected name must appear as a job. Only a selected
     allow-failure diagnostic's failed result is advisory. Only a selected
     allow-failure publication in manual state with both timestamps present and
-    null can be deferred at source. Successful jobs remain required and green;
-    all other states, started publications, and bridges remain strict. Actual
-    advisory results are retained. Omitted sets preserve existing identities.
+    null can be deferred at source. The optional manual check set contains one
+    to eight exact nonblank names and requires the explicit deploy effect on the
+    goal terms. Successful jobs remain required and green; all other states,
+    started publications, and bridges remain strict. Actual advisory results
+    are retained. Omitted sets preserve existing identities.
     """
 
     kind: Literal["default_branch_push"] = "default_branch_push"
@@ -184,15 +186,26 @@ class DefaultBranchPushPolicy(AcceptanceValue):
     deferred_publication_jobs: tuple[Identifier, ...] | MISSING = Field(
         default=MISSING, exclude_if=lambda value: value is MISSING,
     )
+    manual_check_jobs: tuple[Identifier, ...] | MISSING = Field(
+        default=MISSING, exclude_if=lambda value: value is MISSING,
+        min_length=1, max_length=8,
+    )
 
     @model_validator(mode="after")
     def unique_job_names(self):
         diagnostics = () if self.diagnostic_jobs is MISSING else self.diagnostic_jobs
         publications = () if self.deferred_publication_jobs is MISSING else self.deferred_publication_jobs
-        if len(set(diagnostics)) != len(diagnostics) or len(set(publications)) != len(publications):
+        manual = () if self.manual_check_jobs is MISSING else self.manual_check_jobs
+        if (len(set(diagnostics)) != len(diagnostics)
+                or len(set(publications)) != len(publications)
+                or len(set(manual)) != len(manual)):
             raise ValueError("Selected job names must be unique.")
         if set(diagnostics) & set(publications):
             raise ValueError("Diagnostic and deferred publication job names must be disjoint.")
+        if set(manual) & (set(diagnostics) | set(publications)):
+            raise ValueError(
+                "Manual check job names must be disjoint from diagnostic and deferred publication job names."
+            )
         return self
 
 
@@ -244,6 +257,9 @@ class DeliveryAcceptancePolicy(AcceptanceValue):
     tracker_completion_stage: Literal["review"] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    review_return: Literal["once", "repeated"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def unique_checks(self):
@@ -277,6 +293,11 @@ class DeliveryAcceptancePolicy(AcceptanceValue):
             (self.pinned_candidate.pipeline_id is None) != (self.default_branch_push is not None)
         ):
             raise ValueError("A missing pinned pipeline requires default-branch push delivery.")
+        if self.review_return is not None and (
+            self.tracker_completion_stage != "review" or not self.expected_target_protected
+            or self.pinned_candidate is not MISSING or self.structured_review is not None
+        ):
+            raise ValueError("Review return requires an unpinned direct source delivery to a protected branch in Review.")
         return self
 
 
@@ -296,6 +317,23 @@ class BrowserViewport(AcceptanceValue):
 
     width: int = Field(ge=320, le=3840, strict=True)
     height: int = Field(ge=320, le=2160, strict=True)
+
+    def matches(self, observed: object) -> bool:
+        return (isinstance(observed, dict) and all(type(value) is int for value in observed.values())
+                and observed == self.model_dump())
+
+    def key(self) -> str:
+        return f"{self.width}x{self.height}"
+
+
+class BrowserTargetBinding(AcceptanceValue):
+    """Owner-pinned target build identity for one browser verification run."""
+
+    source_sha: CommitSHA
+    deployment_target: Identifier
+    deployment_generation: int | None = Field(
+        default=None, ge=1, strict=True, exclude_if=lambda value: value is None,
+    )
 
 
 # Deterministic extension map for browser artifacts; see BrowserArtifact.
@@ -348,21 +386,37 @@ class BrowserAcceptancePolicy(AcceptanceValue):
 
     kind: Literal["browser"] = "browser"
     target_url: str = Field(min_length=1, max_length=2048)
-    allowed_origins: tuple[str, ...] = Field(min_length=1, max_length=16)
+    allowed_origins: tuple[str, ...] = Field(default=(), max_length=16)
     scenario: str = Field(min_length=1, max_length=4000)
     assertions: tuple[BrowserAssertion, ...] = Field(min_length=1, max_length=32)
     actor_ref: Identifier | None = None
     viewport: BrowserViewport = BrowserViewport(width=1280, height=720)
+    viewports: tuple[BrowserViewport, ...] | None = Field(
+        default=None, min_length=1, max_length=8, exclude_if=lambda value: value is None,
+    )
+    target_binding: BrowserTargetBinding | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     allow_mutations: bool = False
+    allow_local_preview: bool = Field(default=False, exclude_if=lambda value: not value)
     deadline_seconds: int = Field(default=300, ge=60, le=7200)
     artifacts: tuple[BrowserArtifact, ...] = (
         BrowserArtifact(name="screenshot.png", media_type="image/png"),
     )
 
+    @staticmethod
+    def _is_relative_path(value: str) -> bool:
+        return (
+            value.startswith("/")
+            and not value.startswith("//")
+            and "\\" not in value
+            and not any(ord(character) < 33 or ord(character) == 127 for character in value)
+        )
+
     @field_validator("target_url")
     @classmethod
     def http_target(cls, value: str) -> str:
-        if origin_key(value) is None:
+        if origin_key(value) is None and not cls._is_relative_path(value):
             raise ValueError("The browser target must be an absolute HTTP(S) URL without credentials.")
         return value
 
@@ -375,19 +429,40 @@ class BrowserAcceptancePolicy(AcceptanceValue):
 
     @model_validator(mode="after")
     def target_is_allowed(self) -> Self:
-        if origin_key(self.target_url) not in {origin_key(origin) for origin in self.allowed_origins}:
+        allowed = {origin_key(origin) for origin in self.allowed_origins}
+        target_origin = origin_key(self.target_url)
+        if not self.allow_local_preview:
+            if not self.allowed_origins:
+                raise ValueError("At least one allowed browser origin is required.")
+            if target_origin is None:
+                raise ValueError("The browser target must be an absolute HTTP(S) URL without credentials.")
+            if target_origin not in allowed:
+                raise ValueError("The browser target must belong to the declared origins.")
+        elif target_origin is not None and target_origin not in allowed:
             raise ValueError("The browser target must belong to the declared origins.")
         foreign = [
             item.expected for item in self.assertions
-            if item.kind == "url" and origin_key(item.expected) not in {
-                origin_key(origin) for origin in self.allowed_origins
-            }
+            if item.kind == "url"
+            and not (self.allow_local_preview and self._is_relative_path(item.expected))
+            and origin_key(item.expected) not in allowed
         ]
         if foreign:
             raise ValueError("A URL assertion must stay inside the declared origins.")
+        focus_target(self.assertions)
+        keyboard_sequence(self.assertions)
+        if self.viewports is not None and len(set(self.viewports)) != len(self.viewports):
+            raise ValueError("Browser acceptance viewports must be distinct.")
         if len({artifact.name for artifact in self.artifacts}) != len(self.artifacts):
             raise ValueError("Browser artifact names must be unique.")
         return self
+
+    def required_viewports(self) -> tuple[BrowserViewport, ...]:
+        return self.viewports if self.viewports is not None else (self.viewport,)
+
+    def matches_page(self, url: object) -> bool:
+        """Only an owner-authored final URL can replace the original target."""
+        destinations = [item.expected for item in self.assertions if item.kind == "url"]
+        return all(url == expected for expected in destinations) if destinations else url == self.target_url
 
 
 OwnerAcceptancePolicy = Annotated[
@@ -400,6 +475,20 @@ class RuntimeRequirement(AcceptanceValue):
     target: Identifier
     artifact_id: Identifier
     source_sha: CommitSHA
+
+
+class ReviewCompletion(AcceptanceValue):
+    """The accepted source submission and live checks required to complete its tracker review."""
+
+    submission_id: Digest
+    checks: tuple[Identifier, ...] = Field(min_length=1, max_length=32)
+
+    @field_validator("checks")
+    @classmethod
+    def unique_checks(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError("Review completion checks must be unique.")
+        return value
 
 
 class DeploymentAcceptancePolicy(AcceptanceValue):
@@ -419,6 +508,9 @@ class DeploymentAcceptancePolicy(AcceptanceValue):
     minimum_generation: int = Field(ge=0, strict=True)
     data_preservation: Literal[True] = True
     recovery_outcome: RecoveryOutcome
+    review_completion: ReviewCompletion | MISSING = Field(
+        default=MISSING, exclude_if=lambda value: value is MISSING,
+    )
 
 
 class OperationAcceptancePolicy(AcceptanceValue):
@@ -564,8 +656,8 @@ class ResearchReport(AcceptanceValue):
 
     def required_materials(self, coverage: tuple[str, ...], evidence: tuple[str, ...]) -> set[str]:
         owner = set(coverage)
-        claimed = {item for fact in self.facts for item in fact.coverage_items}
-        gaps = {item for gap in self.gaps for item in gap.coverage_items}
+        claimed = {*fact.coverage_items for fact in self.facts}
+        gaps = {*gap.coverage_items for gap in self.gaps}
         if (claimed | gaps) - owner:
             raise ValueError("Report coverage must name only owner policy items.")
         if owner - claimed or owner & gaps:
@@ -575,7 +667,7 @@ class ResearchReport(AcceptanceValue):
                 raise ValueError("Research source names missing retained evidence.")
             if source.evidence_index is not None and source.evidence_object != evidence[source.evidence_index]:
                 raise ValueError("Research source does not pin its retained evidence object.")
-        required = {source_id for fact in self.facts for source_id in fact.source_ids}
+        required = {*fact.source_ids for fact in self.facts}
         return {evidence[source.evidence_index] for source in self.sources
                 if source.id in required and source.evidence_index is not None}
 

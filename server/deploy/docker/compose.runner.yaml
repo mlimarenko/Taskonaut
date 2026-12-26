@@ -1,3 +1,29 @@
+x-runner-unified: &runner-unified
+  image: ${TASKONAUT_RUNNER_IMAGE:?Select the verified runner image digest}
+  command: ["--mode", "unified"]
+  depends_on:
+    runner-signer:
+      condition: service_healthy
+  networks: [runner-control]
+  read_only: true
+  ipc: none
+  # No init: true — the unified supervisor must run as PID 1 in its private PID namespace.
+  cap_drop: [ALL]
+  cap_add: [SETUID, SETGID, KILL, DAC_OVERRIDE]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 512
+  mem_limit: 2g
+  cpus: 2
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=134217728,nr_inodes=16384,mode=1777
+    - /dev/shm:rw,nosuid,nodev,noexec,size=268435456,nr_inodes=4096,mode=1777
+  healthcheck:
+    test: ["CMD", "python3", "-I", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+  restart: unless-stopped
+
 services:
   runner-prepare:
     profiles: [runner-preparation]
@@ -46,36 +72,25 @@ services:
       start_period: 5s
     restart: unless-stopped
   runner:
-    image: ${TASKONAUT_RUNNER_IMAGE:?Select the verified runner image digest}
-    command: ["--mode", "shell"]
-    depends_on:
-      runner-signer:
-        condition: service_healthy
-    networks: [runner-control]
-    read_only: true
-    ipc: none
-    init: true
-    cap_drop: [ALL]
-    cap_add: [SETUID, SETGID, KILL, DAC_OVERRIDE]
-    security_opt: [no-new-privileges:true]
-    pids_limit: 128
-    mem_limit: 512m
-    cpus: 1
-    tmpfs:
-      - /tmp:rw,nosuid,nodev,size=67108864,nr_inodes=8192,mode=1777
-      - /dev/shm:rw,nosuid,nodev,noexec,size=16777216,nr_inodes=2048,mode=1777
+    <<: *runner-unified
     volumes:
       - *projects
       - *downloads
       - *home
       - *journal
+      - runner-cache:/var/cache/taskonaut
       - runner-public:/etc/taskonaut:ro
-    healthcheck:
-      test: ["CMD", "python3", "-I", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()"]
-      interval: 5s
-      timeout: 3s
-      retries: 12
-    restart: unless-stopped
+  # To run an N-slot unified warm pool, add runner-2, runner-3, ... extending
+  # *runner-unified with per-slot external volumes and matching TASKONAUT_RUNNER_CAPACITY entries:
+  # runner-2:
+  #   <<: *runner-unified
+  #   volumes:
+  #     - {type: volume, source: runner-2-projects, target: /workspace, volume: {nocopy: true}}
+  #     - {type: volume, source: runner-2-downloads, target: /downloads, volume: {nocopy: true}}
+  #     - {type: volume, source: runner-2-home, target: /home/taskonaut, volume: {nocopy: true}}
+  #     - {type: volume, source: runner-2-journal, target: /var/lib/taskonaut-runtime, volume: {nocopy: true}}
+  #     - runner-cache:/var/cache/taskonaut
+  #     - runner-public:/etc/taskonaut:ro
   worker:
     networks: [default, runner-control]
     environment:
@@ -101,6 +116,7 @@ volumes:
   runner-signer:
   runner-public:
   runner-assertion:
+  runner-cache:
   runner-projects:
     name: ${COMPOSE_PROJECT_NAME}-runner-projects
     external: true

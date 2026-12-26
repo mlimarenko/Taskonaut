@@ -8,8 +8,6 @@ and refuses a decision from the producing visit, the authoring entry or a model
 the author required to be distinct.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 from dataclasses import dataclass

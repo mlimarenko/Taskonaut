@@ -92,9 +92,9 @@ class ContextReuseTests(ContextCollectionMixin, test_host_connector_invocation.H
         with (patch.object(objects, 'put', side_effect=AssertionError('inspection must not store objects')),
               patch.object(self.service.execution, 'tool', side_effect=AssertionError('connector dispatch')),
               patch.object(self.database.graphs, 'execute_deterministic', side_effect=AssertionError('graph dispatch')),
-              patch('app.gitlab.GitLab.request', side_effect=AssertionError('GitLab HTTP')),
-              patch('app.youtrack_tools.YouTrack.request', side_effect=AssertionError('YouTrack HTTP')),
-              patch('app.ironrag.IronRAG.request', side_effect=AssertionError('IronRAG HTTP')),
+              patch('app.integrations.gitlab.GitLab.request', side_effect=AssertionError('GitLab HTTP')),
+              patch('app.integrations.youtrack.YouTrack.request', side_effect=AssertionError('YouTrack HTTP')),
+              patch('app.integrations.ironrag.IronRAG.request', side_effect=AssertionError('IronRAG HTTP')),
               patch('app.github.GitHub.request', side_effect=AssertionError('GitHub HTTP')),
               patch('app.github.GitHub.installation_token', side_effect=AssertionError('token mint')),
               patch('pydantic_ai.Agent.run', side_effect=AssertionError('model execution')),
@@ -177,7 +177,7 @@ class ContextReuseTests(ContextCollectionMixin, test_host_connector_invocation.H
 
         with (patch('taskonaut.context.preparation.datetime', Clock),
               patch.object(service, '_refresh_visit', side_effect=visit_then_expire),
-              patch('app.gitlab.GitLab.request', side_effect=AssertionError('provider reread'))):
+              patch('app.integrations.gitlab.GitLab.request', side_effect=AssertionError('provider reread'))):
             with self.assertRaisesRegex(ValueError, 'fresh|refresh'):
                 await service.refresh(self.scope, 'turn', requirements, {'file': ref}, boundary='input')
             self.assertEqual(checks, 3)
@@ -194,7 +194,7 @@ class ContextReuseTests(ContextCollectionMixin, test_host_connector_invocation.H
 
         with (patch('taskonaut.context.preparation.datetime', Clock),
               patch.object(service, '_load_manifest', side_effect=load_then_expire),
-              patch('app.gitlab.GitLab.request', side_effect=AssertionError('provider reread')),
+              patch('app.integrations.gitlab.GitLab.request', side_effect=AssertionError('provider reread')),
               self.assertRaisesRegex(ValueError, 'fresh|refresh')):
             await service.refresh(self.scope, 'turn', requirements, {'file': ref}, boundary='input')
         self.assertTrue(Clock.expired)
@@ -369,7 +369,7 @@ class ContextOptionalBudgetTests(test_host_connector_invocation.RepositoryContex
         before = len(self.calls)
         async with self.database.sessions() as db:
             count = len(list(await db.scalars(select(Artifact))))
-        with (patch('app.gitlab.GitLab.request', side_effect=AssertionError('provider reread')),
+        with (patch('app.integrations.gitlab.GitLab.request', side_effect=AssertionError('provider reread')),
               patch.object(objects, 'put', side_effect=AssertionError('inspection write'))):
             decision = await service.inspect(self.scope, 'turn', requirements, manifest, boundary='input')
         self.assertEqual(decision.status, 'refresh_required')

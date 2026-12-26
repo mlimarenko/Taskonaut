@@ -3,8 +3,8 @@
 CDP is private loopback plumbing. Callers supply operations, never JavaScript,
 CDP methods, debugger URLs, shell fragments, or filesystem paths.
 """
-from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -19,6 +19,30 @@ CDP = "http://127.0.0.1:9222"
 STATEFUL_ACTIONS = frozenset({"click", "fill", "type", "key", "scroll"})
 CAPTURE_KEEP = 32
 IDENTITY = re.compile(r"[0-9a-f]{64}")
+FOCUS_ROLES = frozenset({
+    "button", "link", "textbox", "checkbox", "radio", "combobox", "tab", "menuitem",
+})
+KEYBOARD_KEYS = frozenset({
+    "Tab",
+    "Shift+Tab",
+    "Enter",
+    "Space",
+    "Escape",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Home",
+    "End",
+})
+ARIA_NODE_LINE = re.compile(r'^- ([a-z]+)(?:\s+"((?:\\.|[^"\\])*)")?')
+OBSERVATION_SCRIPT = """() => {
+    const element = document.scrollingElement || document.documentElement;
+    return {
+        viewport: {width: window.innerWidth, height: window.innerHeight},
+        horizontal_overflow: Math.max(0, element.scrollWidth - element.clientWidth),
+    };
+}"""
 
 
 def origin_key(url):
@@ -50,9 +74,36 @@ def require_action(action, policy):
         raise ValueError("This browser command is outside the task's prepared policy.")
 
 
+def is_loopback_url(url):
+    """True when URL targets localhost or any loopback IP literal."""
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def require_origin(action, url, policy):
-    """Refuse page-content input unless the page belongs to a prepared site."""
-    if policy is None or action not in STATEFUL_ACTIONS:
+    """Refuse page-content input off prepared sites and loopback open outside them."""
+    if policy is None:
+        return
+    if action == "open":
+        if is_loopback_url(url):
+            allowed = policy.get("allowed_origins")
+            origin = origin_key(url)
+            if not isinstance(allowed, list) or origin is None or origin not in allowed:
+                raise ValueError("Loopback navigation is outside the task's prepared sites.")
+        return
+    if action not in STATEFUL_ACTIONS:
         return
     allowed = policy.get("allowed_origins")
     origin = origin_key(url)
@@ -164,6 +215,216 @@ async def page_title(page):
     return value[:300] if isinstance(value, str) else ""
 
 
+def parse_focus_target(value):
+    """Validate an exact role/accessibility-name target for inspect."""
+    if not isinstance(value, dict) or set(value) != {"role", "name"}:
+        raise ValueError("focus_target must contain exactly role and name.")
+    role, name = value["role"], value["name"]
+    if not isinstance(role, str) or role not in FOCUS_ROLES:
+        raise ValueError("focus_target role is not supported.")
+    if not isinstance(name, str) or not name.strip() or len(name) > 300:
+        raise ValueError("focus_target name must be a non-empty accessible name.")
+    return role, name
+
+
+def parse_keyboard_sequence(value):
+    """Validate a bounded list of allowlisted keyboard steps for inspect."""
+    if not isinstance(value, list) or not (1 <= len(value) <= 16):
+        raise ValueError("keyboard_sequence must contain 1 to 16 steps.")
+    allowed_fields = {"key", "role", "expected", "expected_pattern", "require_in_view"}
+    parsed = []
+    for item in value:
+        if not isinstance(item, dict) or not set(item).issubset(allowed_fields) or "key" not in item:
+            raise ValueError("Each keyboard_sequence step must specify an allowlisted key.")
+        key = item["key"]
+        if not isinstance(key, str) or key not in KEYBOARD_KEYS:
+            raise ValueError("keyboard_sequence key is not allowlisted.")
+        require_in_view = item.get("require_in_view", False)
+        if type(require_in_view) is not bool:
+            raise ValueError("keyboard_sequence require_in_view must be a boolean.")
+        parsed.append({"key": key, "require_in_view": require_in_view})
+    return parsed
+
+
+def parse_aria_node(snapshot):
+    """Extract the root role and accessible name from a single-element aria snapshot."""
+    if not isinstance(snapshot, str) or not snapshot.strip():
+        return None, ""
+    first_line = snapshot.splitlines()[0].strip()
+    match = ARIA_NODE_LINE.match(first_line)
+    if not match:
+        return None, ""
+    role = match.group(1)
+    raw_name = match.group(2)
+    if raw_name is None:
+        return role, ""
+    try:
+        name = json.loads(f'"{raw_name}"')
+    except ValueError:
+        name = raw_name
+    return role, name[:300] if isinstance(name, str) else ""
+
+
+def require_same_url(page, url):
+    if page.url != url:
+        raise ValueError("The inspected page navigated during observation. Inspect it again.")
+
+
+async def measure_observation(page):
+    raw = await page.evaluate(OBSERVATION_SCRIPT)
+    try:
+        viewport = raw["viewport"]
+        width, height = viewport["width"], viewport["height"]
+        overflow = raw["horizontal_overflow"]
+    except (KeyError, TypeError) as error:
+        raise ValueError("The page observation could not be measured.") from error
+    if any(type(item) is not int for item in (width, height, overflow)) or min(width, height) <= 0 or overflow < 0:
+        raise ValueError("The page observation could not be measured.")
+    return {
+        "viewport": {"width": width, "height": height},
+        "horizontal_overflow": overflow,
+    }
+
+
+async def observe_focus(page, target, geometry=False):
+    role, name = target
+    locator = page.get_by_role(role, name=name, exact=True)
+    if await locator.count() != 1 or not await locator.is_visible():
+        return False, False
+    if not geometry:
+        return await locator.evaluate("element => element.ownerDocument.hasFocus() && element.matches(':focus')") is True, None
+    handle = await locator.element_handle()
+    if handle is None:
+        return False, False
+    try:
+        focused = await handle.evaluate("element => element.ownerDocument.hasFocus() && element.matches(':focus')") is True
+        return focused, focused and await observe_focus_geometry(handle)
+    finally:
+        await handle.dispose()
+
+
+async def observe_focus_geometry(handle):
+    return await handle.evaluate("""element => {
+        const doc = element.ownerDocument, win = doc.defaultView;
+        if (!win || !doc.hasFocus() || !element.matches(':focus') ||
+            element.getRootNode() !== doc || !win.visualViewport) return false;
+        const style = win.getComputedStyle(element);
+        const width = parseFloat(style.outlineWidth), offset = parseFloat(style.outlineOffset);
+        // The bounding rectangle contains rounded outlines; other indicators are not proof.
+        if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(offset) || offset < 0 ||
+            !['solid', 'dashed', 'dotted', 'double'].includes(style.outlineStyle) ||
+            !/^rgb\\(\\s*\\d+\\s*,\\s*\\d+\\s*,\\s*\\d+\\s*\\)$/.test(style.outlineColor)) return false;
+        const rect = element.getBoundingClientRect(), outset = width + offset;
+        const box = {left: rect.left - outset, top: rect.top - outset,
+                     right: rect.right + outset, bottom: rect.bottom + outset};
+        if (![rect.left, rect.top, rect.right, rect.bottom, rect.width, rect.height,
+              ...Object.values(box)].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) return false;
+        const vv = win.visualViewport;
+        if (![vv.offsetLeft, vv.offsetTop, vv.width, vv.height].every(Number.isFinite) ||
+            vv.width <= 0 || vv.height <= 0 ||
+            box.left < Math.max(0, vv.offsetLeft) || box.top < Math.max(0, vv.offsetTop) ||
+            box.right > Math.min(doc.documentElement.clientWidth, vv.offsetLeft + vv.width) ||
+            box.bottom > Math.min(doc.documentElement.clientHeight, vv.offsetTop + vv.height)) return false;
+        for (let node = element; node; node = node.parentElement) {
+            const s = win.getComputedStyle(node);
+            if (s.transform !== 'none' || s.perspective !== 'none' || s.clipPath !== 'none' ||
+                s.maskImage !== 'none' || s.filter !== 'none' || s.opacity !== '1' ||
+                s.translate !== 'none' || s.rotate !== 'none' || s.scale !== 'none' ||
+                s.zoom !== '1' || s.contentVisibility !== 'visible' ||
+                /\\b(paint|strict|content)\\b/.test(s.contain) ||
+                s.visibility !== 'visible' || s.clip !== 'auto') return false;
+            if (node === element) continue;
+            if ((s.overflowX !== 'visible' || s.overflowY !== 'visible') &&
+                ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomLeftRadius',
+                 'borderBottomRightRadius'].some(key => parseFloat(s[key]) !== 0)) return false;
+            const r = node.getBoundingClientRect();
+            const left = r.left + node.clientLeft, top = r.top + node.clientTop;
+            const right = left + node.clientWidth, bottom = top + node.clientHeight;
+            if (![left, top, right, bottom].every(Number.isFinite)) return false;
+            if (s.overflowX !== 'visible' && (box.left < left || box.right > right)) return false;
+            if (s.overflowY !== 'visible' && (box.top < top || box.bottom > bottom)) return false;
+        }
+        return true;
+    }""") is True
+
+
+async def observe_active_focus(page):
+    """Read the currently focused element's role, accessible name, and in-view geometry."""
+    locator = page.locator(":focus")
+    if await locator.count() != 1:
+        return {"focused": False, "role": None, "name": "", "focus_geometry_in_view": False}
+    handle = await locator.element_handle()
+    if handle is None:
+        return {"focused": False, "role": None, "name": "", "focus_geometry_in_view": False}
+    try:
+        focused = await handle.evaluate(
+            "element => element.ownerDocument.hasFocus() && element.matches(':focus')"
+        ) is True
+        if not focused:
+            return {"focused": False, "role": None, "name": "", "focus_geometry_in_view": False}
+        in_view = await observe_focus_geometry(handle)
+    finally:
+        await handle.dispose()
+    try:
+        snapshot = await locator.aria_snapshot(timeout=2000)
+    except Exception:  # noqa: BLE001 - detached or transient focus fails closed with empty role/name
+        snapshot = ""
+    role, name = parse_aria_node(snapshot)
+    return {
+        "focused": True,
+        "role": role,
+        "name": name,
+        "focus_geometry_in_view": in_view,
+    }
+
+
+async def observe_keyboard_sequence(page, steps, policy=None):
+    """Press each allowlisted key and record the resulting focused element mechanically."""
+    results = []
+    for step in steps:
+        require_origin("key", page.url, policy)
+        await page.keyboard.press(step["key"])
+        # A press can navigate or open a blank page; refuse further input
+        # once the page has left the prepared sites.
+        require_origin("key", page.url, policy)
+        observed = await observe_active_focus(page)
+        results.append({"key": step["key"], **observed})
+    return results
+
+
+async def inspect_observation(page, focus_target=None, focus_geometry=False, keyboard_sequence=None, policy=None):
+    inspected_url = page.url
+    snapshot = await page.locator("body").aria_snapshot(timeout=5000)
+    require_same_url(page, inspected_url)
+    title = await page_title(page)
+    require_same_url(page, inspected_url)
+    observation = await measure_observation(page)
+    require_same_url(page, inspected_url)
+    focused = None
+    geometry = None
+    if focus_target is not None:
+        focused, geometry = await observe_focus(page, focus_target, focus_geometry)
+        require_same_url(page, inspected_url)
+    values = {
+        "title": title, "url": inspected_url[:2048], "url_truncated": len(inspected_url) > 2048,
+        "snapshot": snapshot[:16000], "snapshot_truncated": len(snapshot) > 16000,
+        "coordinate_space": "page viewport CSS pixels; no browser chrome",
+        **observation,
+    }
+    if focus_target is not None:
+        values["focused"] = focused
+    if focus_geometry:
+        values["focus_geometry_in_view"] = geometry
+    if keyboard_sequence is not None:
+        values["keyboard_results"] = await observe_keyboard_sequence(page, keyboard_sequence, policy=policy)
+        # A key press may navigate; report the final address so host
+        # validation checks where the sequence actually landed.
+        final_url = page.url
+        values["url"] = final_url[:2048]
+        values["url_truncated"] = len(final_url) > 2048
+    return values
+
+
 async def tabs(pages, trace=None):
     values = []
     for identity, page in list(pages.items())[:32]:
@@ -256,6 +517,21 @@ async def perform(browser, body, deadline, env, trace):
     action = body["action"]
     policy = body.get("policy")
     require_action(action, policy)
+    focus_target = None
+    if action == "inspect" and "focus_target" in body:
+        focus_target = parse_focus_target(body["focus_target"])
+    focus_geometry = body.get("focus_geometry", False)
+    if type(focus_geometry) is not bool or (focus_geometry and (action != "inspect" or focus_target is None)):
+        raise ValueError("Focus geometry requires an inspect focus target.")
+    keyboard_steps = None
+    if "keyboard_sequence" in body:
+        if action != "inspect":
+            raise ValueError("keyboard_sequence is only supported for inspect.")
+        keyboard_steps = parse_keyboard_sequence(body["keyboard_sequence"])
+        # Keyboard input is stateful: even though the carrier action is
+        # "inspect", the prepared policy must permit "key". Fail closed
+        # before any browser access when it does not.
+        require_action("key", policy)
     if policy is not None:
         await route_downloads(browser, policy)
     context = browser.contexts[0]
@@ -285,7 +561,11 @@ async def perform(browser, body, deadline, env, trace):
     await apply_viewport(page, policy, action)
     identity = await tab_id(context, page)
     require_origin(action, page.url, policy)
-    if action not in {"inspect", "screenshot"}:
+    if action == "open":
+        require_origin("open", body.get("url") or "about:blank", policy)
+    if keyboard_steps is not None:
+        require_origin("key", page.url, policy)
+    if action not in {"inspect", "screenshot"} or keyboard_steps is not None:
         trace("focus")
         await page.bring_to_front()
         trace("focused")
@@ -374,12 +654,9 @@ async def perform(browser, body, deadline, env, trace):
     if navigation_error:
         result["navigation_error"] = navigation_error
     if action == "inspect":
-        snapshot = await page.locator("body").aria_snapshot(timeout=5000)
-        result.update({
-            "title": await page_title(page), "url": page.url[:2048],
-            "snapshot": snapshot[:16000], "snapshot_truncated": len(snapshot) > 16000,
-            "coordinate_space": "page viewport CSS pixels; no browser chrome",
-        })
+        result.update(await inspect_observation(
+            page, focus_target, focus_geometry, keyboard_sequence=keyboard_steps, policy=policy,
+        ))
     trace("result_ready")
     return result
 

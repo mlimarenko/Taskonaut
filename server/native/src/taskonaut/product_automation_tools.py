@@ -1,7 +1,5 @@
 """Typed native automation tools; trusted identity is never a model argument."""
 
-from __future__ import annotations
-
 from datetime import timedelta
 from functools import wraps
 from typing import Any, Literal

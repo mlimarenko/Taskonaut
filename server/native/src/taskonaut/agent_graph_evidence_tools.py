@@ -6,8 +6,6 @@ whose ``deciders`` contain the active visit, recomputes the reviewed version fro
 retained producer receipts, checks independence and retains the decision.
 """
 
-from __future__ import annotations
-
 from dataclasses import replace
 from typing import Annotated, Literal
 

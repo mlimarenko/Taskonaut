@@ -3,8 +3,6 @@
 This module imports no agent framework. A legacy process retains its exact old
 fingerprint; native participants add the reviewed core and storage contract.
 """
-from __future__ import annotations
-
 import hashlib
 import re
 

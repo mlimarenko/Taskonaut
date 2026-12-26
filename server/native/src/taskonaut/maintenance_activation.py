@@ -5,8 +5,6 @@ This transport replaces only the second provider deployment. Durable receipts
 belong to a unique staging attempt; private local copies avoid repeated DB reads.
 """
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import fcntl
@@ -16,7 +14,7 @@ import re
 import socket
 import stat
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
@@ -397,7 +395,7 @@ class StagedActivation:
             self.clients.discard(task)
 
     @asynccontextmanager
-    async def lifespan(self, _application) -> AsyncIterator[None]:
+    async def lifespan(self, _application) -> AsyncGenerator[None]:
         private_directory(self.path.parent, create=True)
         descriptor = os.open(self.path.parent / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

@@ -37,6 +37,9 @@ from .github_ci import GitHubCI
 from .github_coding import GitHubCoding, TOOLS as CODING_TOOLS, SCOPES as CODING_SCOPES, clean
 from .repository_context import RepositoryContext, TOOLS as CONTEXT_TOOLS
 
+GITHUB_CONNECTION_CHANGED = 'The GitHub connection changed. Restart the operation.'
+GITHUB_APP_INSTANCE_QUERY = 'SELECT encrypted FROM github_app WHERE instance_id=?'
+
 API = 'https://api.github.com'
 _source_budgets: ContextVar[tuple[SourceContextBudget, ...]] = ContextVar('github_source_budgets', default=())
 _source_secrets: ContextVar[list[str] | None] = ContextVar('github_source_secrets', default=None)
@@ -339,7 +342,7 @@ class GitHub(GitHubCoding, GitHubCI, GitHubWriteAccess, GitHubRepositories):
             f"UPDATE connections SET {update} WHERE instance_id=? AND provider='github' AND generation=?",
             (instance_id, expected))
         if result.rowcount != 1:
-            raise ConnectorError('The GitHub connection changed. Restart the operation.', dispatched=False)
+            raise ConnectorError(GITHUB_CONNECTION_CHANGED, dispatched=False)
 
     @staticmethod
     def app_identity(config):
@@ -347,12 +350,12 @@ class GitHub(GitHubCoding, GitHubCI, GitHubWriteAccess, GitHubRepositories):
         return json.dumps({k: (config or {}).get(k) for k in ('id', 'pem', 'owner_id')}, sort_keys=True)
 
     def app_revision(self):
-        rows = self.store.rows('SELECT encrypted FROM github_app WHERE instance_id=?',
+        rows = self.store.rows(GITHUB_APP_INSTANCE_QUERY,
                                (self.require_instance(),))
         return rows[0]['encrypted'] if rows else None
 
     def app_config(self, *, connection=None):
-        rows = self.store.rows('SELECT encrypted FROM github_app WHERE instance_id=?',
+        rows = self.store.rows(GITHUB_APP_INSTANCE_QUERY,
                                (self.require_instance(),), connection=connection)
         return json.loads(self.security.decrypt(rows[0]['encrypted'])) if rows else {}
 
@@ -411,8 +414,7 @@ class GitHub(GitHubCoding, GitHubCI, GitHubWriteAccess, GitHubRepositories):
         selected = SourceIdentity(provider='github', resource_type='repository', id=str(repository_id))
         observations = []
         secrets = []
-        marker = _source_secrets.set(secrets)
-        try:
+        with _source_secrets.set(secrets):
             for facet in requirements.facets:
                 started = datetime.now(UTC)
                 facet_budget = SourceContextBudget(facet.limits)
@@ -693,8 +695,6 @@ class GitHub(GitHubCoding, GitHubCI, GitHubWriteAccess, GitHubRepositories):
                     coverage=ContextCoverage(state=state, scope=(facet.operation,), continuation=continuation),
                     gaps=tuple(gaps), usage=ContextUsage.model_validate(facet_budget.usage()), body=body,
                 ))
-        finally:
-            _source_secrets.reset(marker)
         result = ContextCollection(observations=tuple(observations), usage=ContextUsage.model_validate(overall.usage()))
         data = result.model_dump(mode='json')
         for secret in secrets:
@@ -717,7 +717,7 @@ class GitHub(GitHubCoding, GitHubCI, GitHubWriteAccess, GitHubRepositories):
         with self.store.connect() as conn:
             self.fence_instance(conn, bump=rotates, expected=expected)
             if expected_app is not ...:
-                rows = self.store.rows('SELECT encrypted FROM github_app WHERE instance_id=?',
+                rows = self.store.rows(GITHUB_APP_INSTANCE_QUERY,
                                        (instance_id,), connection=conn)
                 if (rows[0]['encrypted'] if rows else None) != expected_app:
                     raise ConnectorError('The GitHub App changed. Restart the operation.', dispatched=False)
@@ -833,7 +833,7 @@ class GitHub(GitHubCoding, GitHubCI, GitHubWriteAccess, GitHubRepositories):
         instance_id = self.require_instance()
         instance = self.connectors.instance(instance_id)
         if not instance or instance.get('provider') != 'github' or instance.get('generation') != self.enrollment_generation:
-            raise ConnectorError('The GitHub connection changed. Restart the operation.', dispatched=False)
+            raise ConnectorError(GITHUB_CONNECTION_CHANGED, dispatched=False)
         epoch = self.connectors.connection_revision(instance_id)
         key = (instance_id, self.enrollment_generation, epoch, config.get('id'), installation,
                target, write, rules, ci, workflows, coding, protection)
@@ -842,7 +842,7 @@ class GitHub(GitHubCoding, GitHubCI, GitHubWriteAccess, GitHubRepositories):
             if (not current or current.get('provider') != 'github'
                     or current.get('generation') != self.enrollment_generation
                     or self.connectors.connection_revision(instance_id) != epoch):
-                raise ConnectorError('The GitHub connection changed. Restart the operation.', dispatched=False)
+                raise ConnectorError(GITHUB_CONNECTION_CHANGED, dispatched=False)
             cached = self.tokens.get(key)
             if not fresh and cached and cached[0] > time.time():
                 return cached[1]
@@ -894,9 +894,9 @@ class GitHub(GitHubCoding, GitHubCI, GitHubWriteAccess, GitHubRepositories):
             if (not current or current.get('provider') != 'github'
                     or current.get('generation') != self.enrollment_generation
                     or self.connectors.connection_revision(instance_id) != epoch):
-                raise ConnectorError('The GitHub connection changed. Restart the operation.', dispatched=False)
+                raise ConnectorError(GITHUB_CONNECTION_CHANGED, dispatched=False)
             from datetime import datetime
-            expiry = datetime.fromisoformat(result['expires_at'].replace('Z', '+00:00')).timestamp() - 90
+            expiry = datetime.fromisoformat(result['expires_at']).timestamp() - 90
             self.tokens[key] = (expiry, result['token'])
             return result['token']
 

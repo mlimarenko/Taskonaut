@@ -182,7 +182,7 @@ class GatewayMaxReasoningWireTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.text, "Draft ready.")
         body = json.loads(requests[-1].content)
         self.assertEqual(body["model"], route.model)
-        self.assertEqual(body["reasoning"], {"effort": "max"})
+        self.assertEqual(body["reasoning"], {"effort": "max", "context": "all_turns"})
 
 
 class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
@@ -240,7 +240,10 @@ class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         route = InferenceRoute(alias="flash", model="deepseek-flash", transport="litellm", roles=("admin",),
-                               supported_efforts=("none", "low", "high", "max"))
+                               supported_efforts=("none", "low", "high", "max"),
+                               thinking_enabled_by_default=True,
+                               supports_forced_tool_choice_with_thinking=False,
+                               send_reasoning_ids=True)
         settings = Settings(
             _env_file=None, data_dir=Path(directory.name), default_model=route.alias,
             gateway_url="http://127.0.0.1:4141/v1", gateway_key=SecretStr("local-catalog-fixture"),
@@ -289,13 +292,10 @@ class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
         async with db.sessions.begin() as session:
             session.add(admin)
         async def dispatch(scope, configured, identity, messages):
-            token = INFERENCE_ACTIVITY.set(InferenceActivity(db, scope, identity, logical_identity=identity))
-            try:
+            with INFERENCE_ACTIVITY.set(InferenceActivity(db, scope, identity, logical_identity=identity)):
                 return await runtime.models[scope.model].request(
                     messages, configured.model_settings, configured.model_request_parameters,
                 )
-            finally:
-                INFERENCE_ACTIVITY.reset(token)
 
         for effort in (ReasoningEffort.NONE, ReasoningEffort.LOW, ReasoningEffort.HIGH, ReasoningEffort.MAX, None):
             with self.subTest(effort=effort):
@@ -447,14 +447,11 @@ class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scope.graph.selection.model, "writer")
         ctx = SimpleNamespace(run_id=scope.root_run_id, deps=scope)
         activity = InferenceActivity(database, scope, "writer-request", logical_identity="writer-visit")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             response = await runtime.models[scope.model].request(
                 [ModelRequest.user_text_prompt(prepared.prompt)], Authority(database).get_model_settings()(ctx),
                 ModelRequestParameters(),
             )
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         self.assertEqual(response.text, "Draft ready.")
         self.assertEqual(dispatched, ["proxy/writer"])
         async with database.sessions() as db:

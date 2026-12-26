@@ -1,7 +1,5 @@
 """Coordinate sibling effects within Temporal's existing workflow owner."""
 
-from __future__ import annotations
-
 import asyncio
 
 from temporalio import workflow

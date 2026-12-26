@@ -1,13 +1,12 @@
 """Fresh-baseline maintenance fences for future release upgrades."""
 
-from __future__ import annotations
-
 import asyncio
 import fcntl
 import os
 import re
 import stat
 from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -142,6 +141,104 @@ async def split_guard(
             yield version
         finally:
             await engine.dispose()
+
+
+@asynccontextmanager
+async def compatible_owners(
+    values: dict, owners: dict[str, str], worker: dict, *, expected: list[dict] | None = None,
+    pin: PausePin | None = None,
+):
+    """Allow only the four observed, mutually compatible owners during a no-DDL switch."""
+    from sqlalchemy import text
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    from .postgres import create_engine
+    from .product_config import load_product_config
+    from .product_deployment import candidate_role_fingerprint
+    from .product_drain import PLANNED_PREFIX, ProductDrainError, ProductDrainService
+    from .product_drain_cli import ExpectedWorker
+    from .product_role_authority import ProductOwnershipLost, observe_main_owners
+    from .runtime_verification_contracts import NativeRoleOwner
+
+    roles = ("api", "broker", "coordinator", "worker")
+    if (set(owners) != set(roles)
+            or any(not isinstance(pid, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", pid)
+                   or int(pid) > 2147483647 for pid in owners.values())
+            or len(set(owners.values())) != len(roles)):
+        raise InstallationError("Four distinct native role owners are required.")
+    try:
+        identity = ExpectedWorker.model_validate(worker)
+        worker_start = datetime.fromisoformat(identity.backend_start)
+        configs = {role: load_product_config({**values, "TASKONAUT_RUNTIME_ROLE": role}) for role in roles}
+        fingerprints = {role: candidate_role_fingerprint(config) for role, config in configs.items()}
+    except (ValueError, RuntimeError):
+        raise InstallationError("The candidate runtime contract is invalid.") from None
+    config = configs["worker"]
+    schema, native = config.product_schema, config.native_schema
+    if (not schema or not native or config.product_mode != "existing" or worker_start.tzinfo is None
+            or int(owners["worker"]) != identity.pid or fingerprints["worker"] != identity.worker_policy
+            or any(cfg.role != role for role, cfg in configs.items())):
+        raise InstallationError("The candidate does not match the installed worker contract.")
+    if pin is not None and (pin.native_schema != native or pin.task_queue != config.native_task_queue
+                            or type(pin.generation) is not int or pin.generation < 1
+                            or not re.fullmatch(r"[0-9a-f]{64}", pin.fingerprint)):
+        raise InstallationError("The pinned maintenance scope changed.")
+
+    async def observe(connection):
+        async with AsyncSession(bind=connection, expire_on_commit=False) as session:
+            await session.execute(text("SELECT pg_stat_clear_snapshot()"))
+            starts = dict((await session.execute(text(
+                "SELECT pid, backend_start FROM pg_stat_activity WHERE pid = ANY(CAST(:pids AS int[]))"
+            ), {"pids": [int(pid) for pid in owners.values()]})).all())
+            if len(starts) != len(roles) or starts.get(identity.pid) != worker_start:
+                raise InstallationError("The serving process identities changed.")
+            observed = [NativeRoleOwner(
+                role=role, pid=int(owners[role]), backend_start=starts[int(owners[role])].isoformat(),
+                source_policy=identity.source_policy, role_policy=fingerprints[role],
+            ) for role in roles]
+            await observe_main_owners(session, schema, observed, final=True)
+            live = await ProductDrainService._live_workers(session)
+            if (len(live) != 1 or live[0].requested_drain or live[0].owner_pid != identity.pid
+                    or datetime.fromisoformat(live[0].owner_started) != worker_start
+                    or live[0].source_policy != identity.source_policy or live[0].worker_policy != identity.worker_policy):
+                raise InstallationError("The registered worker changed during the compatible upgrade.")
+            if pin is not None:
+                service = ProductDrainService(sessions=lambda: async_sessionmaker(connection), authority=lambda: None,
+                                              native_schema=native, task_queue=config.native_task_queue)
+                status = await service.observe_locked(connection, pin, allow_workers=True)
+                if (not status["request_key"].startswith(PLANNED_PREFIX)
+                        or status["requester"] != {"pid": identity.pid, "backend_start": identity.backend_start}
+                        or status["source_policy"] != identity.source_policy or any(status["counts"].values())):
+                    raise InstallationError("The planned pause must be idle and owned by the original worker.")
+            return [owner.model_dump(mode="json") for owner in observed]
+
+    engine = create_engine(config.database_url, connect_args={"server_settings": {
+        "search_path": f'"{native}",pg_catalog', "statement_timeout": "5000", "lock_timeout": "5000",
+    }}, pool_size=1, max_overflow=0)
+    try:
+        async with engine.begin() as connection:
+            # This observer is a subordinate connection, not a fifth serving process.
+            await connection.execute(text("SELECT pg_advisory_xact_lock_shared(726948, pg_backend_pid())"))
+            if not await connection.scalar(text(
+                "SELECT pg_try_advisory_xact_lock_shared(726940, CAST(CAST(:schema AS regnamespace) AS oid)::int)"
+            ), {"schema": schema}):
+                raise InstallationError("An exclusive schema operation is active.")
+            initial = await observe(connection)
+            if expected is not None and initial != expected:
+                raise InstallationError("The original serving processes were replaced.")
+
+            async def confirm():
+                # Publish only after this check, while the policy and pause rows are still locked.
+                if await observe(connection) != initial:
+                    raise InstallationError("A serving process changed during verification.")
+                return initial
+
+            yield confirm
+    except (SQLAlchemyError, ProductOwnershipLost, ProductDrainError, ValueError, TimeoutError, OSError):
+        raise InstallationError("Unable to verify the four live roles and their policies.") from None
+    finally:
+        await engine.dispose()
 
 
 def require_upgrade_work_settled(status: dict, request_key: object) -> None:

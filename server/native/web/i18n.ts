@@ -10,12 +10,15 @@ import { en as graphRunEn, ru as graphRunRu } from "./locales/graph-run.ts"
 import { en as usageEn, ru as usageRu } from "./locales/usage.ts"
 import { en as shellEn, ru as shellRu } from "./locales/shell.ts"
 import { en as runOutcomeEn, ru as runOutcomeRu } from "./locales/run-outcome.ts"
+import { en as retryEn, ru as retryRu } from "./locales/connector-retry.ts"
+import { en as routesEn, ru as routesRu } from "./locales/step-routes.ts"
+import { en as previewEn, ru as previewRu } from "./locales/task-preview.ts"
 import { publicStorage } from "./browser-preferences.ts"
 import { isLocale, preferredLanguages, readPublicLocale, resolveLocale, type Locale } from "./locale-preference.ts"
 
 export const catalogs = {
-  en: { ...commonEn, ...chatEn, ...settingsEn, ...workspaceEn, ...parametersEn, ...graphRunEn, ...usageEn, ...shellEn, ...runOutcomeEn },
-  ru: { ...commonRu, ...chatRu, ...settingsRu, ...workspaceRu, ...parametersRu, ...graphRunRu, ...usageRu, ...shellRu, ...runOutcomeRu },
+  en: { ...commonEn, ...chatEn, ...settingsEn, ...workspaceEn, ...parametersEn, ...graphRunEn, ...usageEn, ...shellEn, ...runOutcomeEn, ...retryEn, ...routesEn, ...previewEn },
+  ru: { ...commonRu, ...chatRu, ...settingsRu, ...workspaceRu, ...parametersRu, ...graphRunRu, ...usageRu, ...shellRu, ...runOutcomeRu, ...retryRu, ...routesRu, ...previewRu },
 } as const
 
 declare module "i18next" {
@@ -91,13 +94,62 @@ export class InterfaceError extends Error {
 // Exact application-owned turn messages only; unknown diagnostics stay verbatim.
 export const inferenceRateLimitMessage = "Check Activity to see what already ran before another request. The model gateway reported a rate limit for this step, so it may have stopped before or during the model response." as const
 export const inferenceOverloadMessage = "Check Activity to see what already ran before another request. The model gateway reported an overload for this step, so it may have stopped before or during the model response." as const
+export const inferenceUnavailableMessage = "Check Activity to see what already ran before another request. The model gateway reported that the selected model route is unavailable for this step, so it may have stopped before or during the model response." as const
+export const inferenceQuotaExceededMessage = "Check Activity to see what already ran before another request. The model gateway reported an exhausted provider quota for this step, so it may have stopped before or during the model response." as const
 export const inferenceNonTextInputMessage = "This installation sends only text to models. The request was not sent. Start a new conversation and describe the attachment in text instead." as const
+export const gatewayBudgetExhaustedMessage = "The model gateway reported that its budget is exhausted. Check the gateway budget and review saved activity before continuing." as const
+export const inferenceBudgetExhaustedMessage = "The installation's standing inference budget is exhausted. The next model request was not sent. Increase the budget before retrying." as const
+export const inferenceBudgetHoldsMessage = "Other active requests are holding the inference budget. The next model request was not sent after waiting for capacity. Check Activity before continuing." as const
+export const inferenceIncompleteCoverageMessage = "An earlier model request has an unresolved cost record, so new paid model requests are blocked. The next model request was not sent. Ask an administrator to review and resolve the cost record before continuing." as const
+export const inferenceAdmissionDeniedMessage = "The installation refused the next model request before dispatch, so it was not sent. Check the inference budget and the model route, then try again." as const
+export const inferencePriorDispatchMessage = "An earlier model request for this step was already dispatched. No repeat request was sent, and the earlier result or charge may remain unknown. Check the current Activity and its receipt before another request." as const
+export const inferenceGraphModelStepsMessage = "This task reached the process model-step limit. The next model request was not sent. Check Activity to see what already ran before another request." as const
+export const inferenceGraphRequestsMessage = "This process reached its physical model-request limit. The next model request was not sent. Check Activity to see what already ran." as const
+export const inferenceNodeRequestsMessage = "This process step reached its physical model-request limit. The next model request was not sent. Check Activity to see what already ran." as const
+export const inferenceAuthorityRequestsMessage = "This task reached its retained authority's physical model-request limit. The next model request was not sent. Check Activity to see what already ran." as const
+export const pendingEffectMessage = "An earlier action is still pending reconciliation before another write can run. Check Activity before continuing." as const
+export const runtimeGraphBudgetMessage = "The process reached an execution or output budget limit. Inspect the saved activity before continuing." as const
+export const runtimeRefreshRefusedMessage = "The current task does not authorize refreshing this merge request. Inspect the saved activity before retrying." as const
+export const runtimePermissionRefusedMessage = "An operation was refused because the current task does not have the required authorization. Inspect the saved activity before retrying." as const
+export const runtimeTimeoutMessage = "The step exceeded its time limit before completing. Inspect the saved activity before retrying." as const
+export const runtimeValidationMessage = "A step returned data that did not match the expected contract. Inspect the saved activity before retrying." as const
+export const runtimeNotFoundMessage = "A required file or resource could not be found. Inspect the saved activity before retrying." as const
+export const runtimeConnectionMessage = "A required service connection was interrupted. Inspect the saved activity before retrying." as const
+
+export const admissionNotices = {
+  catalog_unavailable: "The next model request was not sent because the model catalog could not be verified. Check gateway availability and review Activity before continuing.",
+  inference_access_denied: "The next model request was not sent because access is no longer valid. Check the task, model and connection permissions before continuing.",
+  admission_timeout: "The next model request timed out before dispatch and was not sent. Review Activity and check available capacity before continuing.",
+} as const
 
 const turnFailureKeys = {
+  [admissionNotices.catalog_unavailable]: "runOutcome.catalogUnavailableHelp",
+  [admissionNotices.inference_access_denied]: "runOutcome.inferenceAccessDeniedHelp",
+  [admissionNotices.admission_timeout]: "runOutcome.admissionTimeoutHelp",
   "The agent could not complete this turn. Inspect the saved activity before repeating a possibly completed action.": "workspace.turnFailureGeneric",
   [inferenceRateLimitMessage]: "workspace.turnFailureRateLimit",
   [inferenceOverloadMessage]: "workspace.turnFailureOverload",
+  [inferenceUnavailableMessage]: "workspace.turnFailureUnavailable",
+  [inferenceQuotaExceededMessage]: "workspace.turnFailureQuotaExceeded",
+  [gatewayBudgetExhaustedMessage]: "runOutcome.gatewayBudgetHelp",
   [inferenceNonTextInputMessage]: "workspace.turnFailureNonTextInput",
+  [inferenceBudgetExhaustedMessage]: "workspace.turnFailureBudgetExhausted",
+  [inferenceBudgetHoldsMessage]: "workspace.turnFailureBudgetHolds",
+  [inferenceIncompleteCoverageMessage]: "workspace.turnFailureIncompleteCoverage",
+  [inferenceAdmissionDeniedMessage]: "workspace.turnFailureAdmissionDenied",
+  [inferencePriorDispatchMessage]: "workspace.turnFailurePriorDispatch",
+  [inferenceGraphModelStepsMessage]: "workspace.turnFailureGraphModelSteps",
+  [inferenceGraphRequestsMessage]: "workspace.turnFailureGraphRequests",
+  [inferenceNodeRequestsMessage]: "workspace.turnFailureNodeRequests",
+  [inferenceAuthorityRequestsMessage]: "workspace.turnFailureAuthorityRequests",
+  [pendingEffectMessage]: "workspace.turnFailurePendingEffect",
+  [runtimeGraphBudgetMessage]: "workspace.turnFailureGraphBudget",
+  [runtimeRefreshRefusedMessage]: "workspace.turnFailureRefreshRefused",
+  [runtimePermissionRefusedMessage]: "workspace.turnFailurePermissionRefused",
+  [runtimeTimeoutMessage]: "workspace.turnFailureTimeout",
+  [runtimeValidationMessage]: "workspace.turnFailureValidation",
+  [runtimeNotFoundMessage]: "workspace.turnFailureNotFound",
+  [runtimeConnectionMessage]: "workspace.turnFailureConnection",
 } as const
 
 /** Localize a known application-owned turn failure without rewriting other diagnostics. */
@@ -107,9 +159,11 @@ export function localizedTurnError(message: string | null | undefined): string {
 }
 
 /** The exact notices own a distinct safe next step from unknown outcomes. */
-export function turnFailureNotice(message: string | null | undefined): "rate-limit" | "overload" | "non-text-input" | null {
+export function turnFailureNotice(message: string | null | undefined): "rate-limit" | "overload" | "unavailable" | "quota-exceeded" | "non-text-input" | null {
   if (message === inferenceRateLimitMessage) return "rate-limit"
   if (message === inferenceOverloadMessage) return "overload"
+  if (message === inferenceUnavailableMessage) return "unavailable"
+  if (message === inferenceQuotaExceededMessage) return "quota-exceeded"
   if (message === inferenceNonTextInputMessage) return "non-text-input"
   return null
 }

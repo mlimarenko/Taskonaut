@@ -24,6 +24,8 @@ from .mcp_tools import (
     catalog_names,
 )
 
+TOOLS_LIST_METHOD = "tools/list"
+
 PROVIDER = "piping"
 MCP_OPERATION = MCP_OPERATIONS[PROVIDER]
 PROTOCOL_VERSION = "2025-06-18"
@@ -202,7 +204,7 @@ class PipingMCP:
 
                 async def page(cursor: str | None) -> tuple[list[str], str | None]:
                     result = await self._rpc(
-                        config, "tools/list", {} if cursor is None else {"cursor": cursor},
+                        config, TOOLS_LIST_METHOD, {} if cursor is None else {"cursor": cursor},
                         before_send=before_send,
                     )
                     return self._names_and_cursor(result)
@@ -227,7 +229,7 @@ class PipingMCP:
             async with asyncio.timeout(OPERATION_TIMEOUT_SECONDS):
                 await self._initialize(config)
                 result = await self._rpc(config, method, params, before_send=claim)
-                if method == "tools/list":
+                if method == TOOLS_LIST_METHOD:
                     self._names_and_cursor(result)
                 elif result.get("isError") is True:
                     raise ConnectorError(
@@ -247,7 +249,7 @@ class PipingMCP:
 
     async def verify(self, credentials) -> str:
         config = piping_mcp_connection(credentials)
-        await self._run(config, "tools/list", {})
+        await self._run(config, TOOLS_LIST_METHOD, {})
         return "Piping · token permissions"
 
     async def call(self, name, arguments, *, instance_id: str, run=None) -> dict:
@@ -255,7 +257,7 @@ class PipingMCP:
             raise ConnectorError("Piping MCP requires an admitted tool call.", dispatched=False)
         request = MCPToolArgs.model_validate(arguments)
         config = piping_mcp_connection(await self.connectors.credentials(instance_id))
-        if request.method == "tools/list":
+        if request.method == TOOLS_LIST_METHOD:
             params = {} if request.cursor is None else {"cursor": request.cursor}
         else:
             params = {"name": request.name, "arguments": request.arguments or {}}

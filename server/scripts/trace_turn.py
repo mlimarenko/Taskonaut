@@ -1,6 +1,4 @@
 """Read a Temporal history and export payload-free timing evidence. Never run a worker."""
-from __future__ import annotations
-
 import argparse
 import asyncio
 import csv

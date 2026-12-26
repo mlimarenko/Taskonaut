@@ -1,6 +1,4 @@
 """Pydantic workspace adapter for installation-bound runners."""
-from __future__ import annotations
-
 import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
@@ -10,7 +8,14 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef, WorkspaceUnavailableError
 
 from .contracts import RunScope
-from .runner_contracts import RunnerBinding, RunnerHealth, RunnerMode, RunnerScope
+from .runner_contracts import (
+    RunnerBinding,
+    RunnerHealth,
+    RunnerMode,
+    RunnerScope,
+    endpoint_key,
+    read_control_token,
+)
 from .runner_control import ObservationError, RunnerComputer, RunnerControl
 from .workspace_providers import GuestCommandBackend, GuestComputer, ProductComputer
 
@@ -19,10 +24,12 @@ class RunnerBackend(GuestCommandBackend):
     def __init__(
         self, settings: Any, *, scope: RunnerScope, ref: WorkspaceRef | None = None, mode: RunnerMode = "shell",
         database: Any = None, session_id: str | None = None, authority: RunScope | None = None,
+        invocation_id: str | None = None,
     ):
         self.settings, self.scope, self._ref = settings, scope, ref
         self.mode: RunnerMode = mode
         self.database, self.session_id, self.authority = database, session_id, authority
+        self.invocation_id = invocation_id
         self.control = RunnerControl(settings, database=database, session_id=session_id)
         self.lock = asyncio.Lock()
         self.vm: RunnerComputer | None = None
@@ -48,10 +55,20 @@ class RunnerBackend(GuestCommandBackend):
                     if self.database is not None and self.session_id is not None:
                         binding = await RunnerCapacity(self.database).resolve(
                             self.session_id, self.scope, workspace_id=self._ref.id,
+                            invocation_id=self.invocation_id,
                         )
                     else:
                         binding = RunnerCapacity.configured(self.settings, self.scope, self._ref.id)
-                vm = await self.control.get(binding.workspace_id, scope=self.scope, mode=self.mode)
+                if self.invocation_id is not None:
+                    binding.identity.require_scope(self.scope)
+                    vm = RunnerComputer(binding, self.mode, self.settings.runner_identity_token_file)
+                    try:
+                        read_control_token(self.settings.runner_identity_token_file)
+                    except (OSError, TypeError, ValueError) as exc:
+                        raise WorkspaceUnavailableError("Runner control authentication unavailable") from exc
+                    await vm.alive()
+                else:
+                    vm = await self.control.get(binding.workspace_id, scope=self.scope, mode=self.mode)
                 if self.authority is not None:
                     if self.database is None:
                         raise WorkspaceUnavailableError("Native runner authority is unavailable")
@@ -74,12 +91,21 @@ class RunnerBackend(GuestCommandBackend):
                 raise WorkspaceUnavailableError("The admitted runner capability is unavailable")
             modes = report.runner.modes
         binding = await capacity.resolve(self.session_id, self.scope, allocate=True, authority=self.authority,
-                                         modes=modes)
-        allocation = await capacity.allocation(self.session_id, self.scope, binding.workspace_id)
+                                         modes=modes, invocation_id=self.invocation_id)
+        allocation = await capacity.allocation(self.session_id, self.scope, binding.workspace_id,
+                                               invocation_id=self.invocation_id)
         if allocation is None:
             raise WorkspaceUnavailableError("The prepared slot reservation is unavailable")
         await self.database.authorize_scope(self.authority)
+        seen_endpoints: set[str] = set()
         for mode in allocation.slot.supported_modes():
+            url = allocation.slot.endpoint_for(mode)
+            if url is None:
+                continue
+            key = endpoint_key(url)
+            if key in seen_endpoints:
+                continue
+            seen_endpoints.add(key)
             assigned = await self.control.assignment(allocation.slot, allocation.reservation_id, binding,
                                                      mode=mode, observe=True)
             if not assigned:
@@ -122,14 +148,44 @@ class RunnerSandbox(AbstractCapability[RunScope]):
     def __init__(self, settings: Any, database: Any = None):
         self.settings, self.database = settings, database
 
-    def get_workspace(self, ctx: RunContext[RunScope], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+    def get_workspace(
+        self, ctx: RunContext[RunScope], *, ref: WorkspaceRef | None, invocation_id: str | None = None,
+    ) -> WorkspaceBackend | None:
+        resolved_invocation = invocation_id
+        if (
+            resolved_invocation is None
+            and ctx.deps.graph is not None
+            and getattr(ctx.deps.graph, "isolated_workspace", False)
+        ):
+            resolved_invocation = ctx.deps.graph.invocation_id
         return RunnerBackend(
             self.settings, scope=RunnerScope(actor_id=ctx.deps.actor_id, workspace_key=ctx.deps.workspace_key), ref=ref,
             database=self.database, session_id=ctx.deps.session_id, authority=ctx.deps,
+            invocation_id=resolved_invocation,
         )
 
-    async def destroy(self, ref: WorkspaceRef) -> None:
-        raise WorkspaceUnavailableError("Prepared runners are not allocated or destroyed by sessions")
+    async def destroy(
+        self, ref: WorkspaceRef, *, session_id: str | None = None,
+        scope: RunnerScope | None = None, invocation_id: str | None = None,
+        turn_id: str | None = None,
+    ) -> None:
+        if self.database is None or session_id is None:
+            raise WorkspaceUnavailableError("Prepared runners are not allocated or destroyed by sessions")
+        from .runner_capacity import RunnerCapacity
+
+        capacity = RunnerCapacity(self.database)
+        async with self.database.sessions.begin() as db:
+            if scope is not None:
+                allocation = await capacity.allocation(
+                    session_id, scope, ref.id, db=db, invocation_id=invocation_id,
+                )
+                if allocation is None or allocation.binding.workspace_id != ref.id:
+                    raise WorkspaceUnavailableError("Prepared runner reservation not found for workspace")
+            released = await capacity.release(
+                db, session_id, invocation_id=invocation_id, turn_id=turn_id,
+            )
+        if not released:
+            raise WorkspaceUnavailableError("Prepared runner reservation could not be released")
 
 
 class RunnerProductComputer(ProductComputer):

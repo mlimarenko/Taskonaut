@@ -28,7 +28,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="./server/docs/assets/native/home.png">
-    <img src="./server/docs/assets/native/home.gif" width="1180" alt="Taskonaut connector catalog, adding a block to a release process and opening its code review subprocess.">
+    <img src="./server/docs/assets/native/home.gif" width="1180" alt="Switching chats, adjusting the session list, adding a wait block to a release review graph and choosing a GitLab connection in Taskonaut.">
   </picture>
 </p>
 
@@ -77,7 +77,7 @@ Run this in a Linux terminal with Docker Compose, curl and a LiteLLM-compatible
 model gateway. The installer creates `taskonaut-docker/` in the current directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.13/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.1.0/install.sh | bash
 ```
 
 The installer asks for the model gateway URL, key and model alias,
@@ -108,7 +108,7 @@ does not migrate data or configuration from an older product. Maintenance upgrad
 preserve protected installation state and require the documented stopped/drained
 runtime. Release notes are in [CHANGELOG.md](./CHANGELOG.md).
 
-Development with Python 3.13, uv, Node.js and npm:
+Development with Python 3.15, uv, Node.js 26 and npm 12:
 
 ```sh
 uv sync --frozen --group server-dev

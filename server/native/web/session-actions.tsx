@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from "react"
 import { useEditorEscape } from "./disclosure"
-import { Archive, Check, ChevronRight, Copy, Folder, FolderPlus, History, Mail, MoreHorizontal, PanelRightOpen, Pencil, Pin, RotateCcw, Trash2, X } from "lucide-react"
+import { Archive, ArrowDown, ArrowUp, Check, ChevronRight, Copy, Folder, FolderPlus, History, Mail, MoreHorizontal, PanelRightOpen, Pencil, Pin, RotateCcw, Trash2, X } from "lucide-react"
 import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Popover, PopoverContent, PopoverTrigger } from "@/components/ui"
 import { createSession, createSessionFolder, deleteSessionFolder, renameSessionFolder, type PullRequestStatus, type SessionFolderView } from "./generated/api"
 import { deleteSession, restoreSession, updateSession, type SessionDetailSession, type SessionEdit } from "./generated/api"
@@ -10,6 +10,7 @@ import { ApiError } from "./api"
 import { folderChatConfirmed } from "./folder-chat"
 import { readChatVisibility } from "./chat-visibility-preference"
 import { useI18n, t as translate, localizedError, formatNumber, InterfaceError } from "./i18n"
+import { sessionTitleText } from "./session-title-text"
 
 export type SidebarSession = {
   id: string; title: string; owner_id: string; status: string; archived: boolean; deleted?: boolean
@@ -104,7 +105,8 @@ export function ParentChatLink({ session, onShowParent, close }: {
   </Button>
 }
 
-export function SessionMenu({ session, header = false, onOpenSideChat, onOpenPanel, onPinChange, fallbackFocus }: {
+export function SessionMenu({ session, header = false, onOpenSideChat, onOpenPanel, onPinChange, fallbackFocus, orderActions }: {
+  orderActions?: { first: boolean; last: boolean; move: (delta: -1 | 1) => void }
   session: SidebarSession; header?: boolean; onOpenSideChat?: () => void
   onOpenPanel?: (opener: HTMLButtonElement) => void
   onPinChange?: () => void; fallbackFocus?: Editor["fallbackFocus"]
@@ -112,9 +114,15 @@ export function SessionMenu({ session, header = false, onOpenSideChat, onOpenPan
   const { t } = useI18n()
   const actions = useSessionActions()
   const row = actions.optimisticSession(session)
+  const title = sessionTitleText(row.title, t('nav.newSession'))
   const owner = row.can_manage ?? row.owner_id === actions.userId
-  return <ActionMenu header={header} caption={row.title} label={t('nav.sessionActionsFor', { name: row.title })}>{(close, getOpener) => {
+  return <ActionMenu header={header} caption={title} label={t('nav.sessionActionsFor', { name: title })}>{(close, getOpener) => {
+    const reorder = orderActions && <>
+      <ActionItem disabled={orderActions.first} onClick={() => { close(); orderActions.move(-1) }}><ArrowUp />{t("nav.moveUp")}</ActionItem>
+      <ActionItem disabled={orderActions.last} onClick={() => { close(); orderActions.move(1) }}><ArrowDown />{t("nav.moveDown")}</ActionItem>
+    </>
     if (sessionIsReadOnly(row)) return <>
+      {reorder}
       <ActionItem disabled={row.deleted || row.deleting} onClick={() => { close(); location.hash = sessionHash(row) }}><History />{t('nav.openHistory')}</ActionItem>
       <ActionItem onClick={() => { close(); actions.copy(row) }}><Copy />{t('nav.copySessionLink')}</ActionItem>
     </>
@@ -130,6 +138,7 @@ export function SessionMenu({ session, header = false, onOpenSideChat, onOpenPan
         <PanelRightOpen aria-hidden="true" />{t('chat.openSidePanel')}
       </ActionItem>}
       {header && <ParentChatLink session={session} close={close} />}
+      {reorder}
       {row.deleted ? <ActionItem disabled={!owner || actions.busy} onClick={() => editor("restore")}><RotateCcw />{t('nav.restoreSession')}</ActionItem> : <>
         {onOpenSideChat && <ActionItem onClick={() => { close(); onOpenSideChat() }}><PanelRightOpen />{t('nav.openSideChat')}</ActionItem>}
         <ActionItem disabled={!owner || actions.busy} onClick={() => editor("rename")}><Pencil />{t('nav.rename')}</ActionItem>

@@ -1,7 +1,5 @@
 """Read, invoke and edit the canonical skill library."""
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import json
@@ -19,6 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .models import now
 from .product_identity import ProductGrant, ProductIdentityAdapter, ProductPrincipal
 from .product_mcp_library import mcp_product_principal
+
+SKILL_NOT_FOUND = "Skill not found."
+SKILL_LIBRARY_UNAVAILABLE = "The canonical skill library is unavailable."
 
 NOTE = "Select a skill with / in chat. The original library, revisions and supporting files are retained."
 METADATA = ("id", "name", "description", "scope", "icon", "revision", "archived", "created_at", "updated_at")
@@ -238,7 +239,7 @@ class ProductSkillCatalog:
             ), {"id": skill_id})).mappings().first()
             if (row is None or not self._visible(dict(row), principal)
                     or (row["scope"] == "personal" and not permits_context("personal"))):
-                raise HTTPException(404, "Skill not found.")
+                raise HTTPException(404, SKILL_NOT_FOUND)
             if not self.can_manage(dict(row), principal) or not permits_context(row["scope"]):
                 raise HTTPException(403, "You cannot manage this skill.")
             if row["revision"] != revision:
@@ -297,7 +298,7 @@ class ProductSkillCatalog:
 
     async def _row(self, grant: ProductGrant, skill_id: str) -> tuple[ProductPrincipal, dict[str, Any]]:
         if not re.fullmatch(r"[0-9a-f]{32}", skill_id):
-            raise HTTPException(404, "Skill not found.")
+            raise HTTPException(404, SKILL_NOT_FOUND)
         principal = await self.identity.require_current(grant)
         try:
             async with self.identity._reader(self.identity.source_engine) as db:
@@ -305,9 +306,9 @@ class ProductSkillCatalog:
                     f"SELECT * FROM {self._table('skills')} WHERE id=:id"
                 ), {"id": skill_id})).mappings().first()
         except SQLAlchemyError:
-            raise HTTPException(503, "The canonical skill library is unavailable.") from None
+            raise HTTPException(503, SKILL_LIBRARY_UNAVAILABLE) from None
         if row is None or not self._visible(dict(row), principal):
-            raise HTTPException(404, "Skill not found.")
+            raise HTTPException(404, SKILL_NOT_FOUND)
         return principal, dict(row)
 
     async def _release(self, grant: ProductGrant, original: dict[str, Any]) -> None:
@@ -388,7 +389,7 @@ class ProductSkillCatalog:
                 and (effective_scope == "all" or row["scope"] == effective_scope)
             ]
         except SQLAlchemyError:
-            raise HTTPException(503, "The canonical skill library is unavailable.") from None
+            raise HTTPException(503, SKILL_LIBRARY_UNAVAILABLE) from None
         await self.identity.require_current(grant)
         return {
             "skills": selected, "can_publish": self.can_create("organization", principal),
@@ -555,7 +556,7 @@ def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
                     )
                 else:
                     if not skill_id or not re.fullmatch(r"[0-9a-f]{32}", skill_id):
-                        raise HTTPException(404, "Skill not found.")
+                        raise HTTPException(404, SKILL_NOT_FOUND)
                     result = await catalog.write(
                         db, principal,
                         action=("skill_archive" if body.archived else "skill_restore")
@@ -570,7 +571,7 @@ def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
         except IntegrityError:
             raise HTTPException(409, "A skill with this name already exists in that scope.") from None
         except SQLAlchemyError:
-            raise HTTPException(503, "The canonical skill library is unavailable.") from None
+            raise HTTPException(503, SKILL_LIBRARY_UNAVAILABLE) from None
 
     @router.post("", operation_id="createProductSkill", status_code=201)
     async def create_skill(body: ProductSkillCreate, request: Request) -> ProductSkillMutation:
@@ -585,9 +586,9 @@ def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
             async with catalog.identity._reader(catalog.identity.source_engine) as db:
                 skill_id = await catalog.creation_id(db, principal.id, creation_key(request_key))
         except SQLAlchemyError:
-            raise HTTPException(503, "The canonical skill library is unavailable.") from None
+            raise HTTPException(503, SKILL_LIBRARY_UNAVAILABLE) from None
         if skill_id is None:
-            raise HTTPException(404, "Skill not found.")
+            raise HTTPException(404, SKILL_NOT_FOUND)
         response.headers["Cache-Control"] = "no-store"
         return ProductSkillDetail.model_validate(await catalog.detail(principal.grant, skill_id))
 

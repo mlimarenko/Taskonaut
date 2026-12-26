@@ -5,8 +5,6 @@ Existing encrypted event rows form the outbox, so an RPC acknowledgment never
 counts as consumption and a lost signal can be retried without another model turn.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 from collections.abc import Sequence
@@ -14,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import HTTPException
-from pydantic import Field, TypeAdapter
+from pydantic import Field
 from pydantic_ai import ConversationTypeAdapter
 from pydantic_ai.messages import ModelMessage, ModelRequest, TextContent, UserPromptPart
 from sqlalchemy import func, literal, select, update
@@ -22,7 +20,7 @@ from sqlalchemy.orm import aliased
 from temporalio import activity
 from temporalio.service import RPCError
 
-from .contracts import PreparedTurn, RunScope
+from .contracts import PREPARED_TURN, RunScope
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .models import Event, Session, Turn, User
 
@@ -307,7 +305,7 @@ async def dispatch_mail(runtime: Runtime, state: MailDispatch, *, limit: int = 1
     for row, turn in watches:
         if turn.preparation is None:
             continue
-        scope = TypeAdapter(PreparedTurn).validate_json(database.security.unseal(turn.preparation)).scope
+        scope = PREPARED_TURN.validate_json(database.security.unseal(turn.preparation)).scope
         child = json.loads(database.security.unseal(row.content))["child"]
         try:
             report = await DelegationService(database).report(scope, child)

@@ -14,6 +14,7 @@ import httpx
 import httpx2
 from mcp.client import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from sqlalchemy import event as sql_event
 from sqlalchemy import select
 from test_graph_historical_integrity import OLD_GRAPH, historical_digest
 
@@ -50,11 +51,30 @@ class ProductCatalogTests(unittest.TestCase):
             mcp = next(route.endpoint for route in app.routes if isinstance(getattr(route, "endpoint", None), PersonalMcp))
             actions = mcp.portal.actions
             self.assertTrue({name for name, _ in PRODUCT_ACTIONS.values()} <= actions.keys())
+            bundle = {
+                "export_process_bundle": "exportAgentGraphBundle",
+                "preview_process_import": "previewAgentGraphImport",
+                "import_process_bundle": "importAgentGraphBundle",
+            }
+            for name, operation in bundle.items():
+                self.assertEqual(actions[name].route.operation_id, operation)
+            wave3_bindings = {
+                "answer_questions": "answerSessionQuestions",
+                "start_session_run": "startSessionRun",
+                "replay_from_node": "forkAgentGraphRun",
+                "get_repo_knowledge": "getRepoKnowledge",
+                "upsert_repo_knowledge": "upsertRepoKnowledge",
+                "run_process_eval": "runProcessEval",
+                "get_operator_inbox": "getOperatorInbox",
+                "rollback_process_revision": "rollbackAgentGraphRevision",
+            }
+            for name, operation in wave3_bindings.items():
+                self.assertEqual(actions[name].route.operation_id, operation)
             for action in actions.values():
                 self.assertFalse({"user", "request", "response", "principal"} & action.arguments.model_fields.keys())
                 self.assertNotIn(action.route.operation_id, {
                     "issuePersonalMcpToken", "createSettingsSecret", "createSessionAnswer",
-                    "updateProductUserRole", "configureProductAutomationWebhook",
+                    "resumeProductRun", "updateProductUserRole", "configureProductAutomationWebhook",
                 })
 
 
@@ -130,7 +150,8 @@ class PersonalMcpTests(unittest.IsolatedAsyncioTestCase):
         issued = await self.issue()
         async with self.mcp(issued["token"]) as session:
             self.assertEqual({tool.name for tool in (await session.list_tools()).tools}, {
-                "list_processes", "get_process", "list_sessions", "get_session_summary", "get_analytics_summary",
+                "list_processes", "get_process", "list_sessions", "get_session_summary",
+                "get_analytics_summary", "get_operational_status",
             })
             processes = await session.call_tool("list_processes", {})
             self.assertFalse(processes.is_error)
@@ -164,6 +185,13 @@ class PersonalMcpTests(unittest.IsolatedAsyncioTestCase):
                 denied = await session.call_tool(name, args)
                 self.assertTrue(denied.is_error)
                 self.assertIsNone(denied.structured_content)
+            bad_limit = await session.call_tool("list_sessions", {"limit": 51})
+            self.assertIn("Invalid tool arguments:", bad_limit.content[0].text)
+            self.assertIn("limit", bad_limit.content[0].text)
+            self.assertNotIn("51", bad_limit.content[0].text)
+            extra = await session.call_tool("list_sessions", {"user_id": "secret-val"})
+            self.assertIn("user_id", extra.content[0].text)
+            self.assertNotIn("secret-val", extra.content[0].text)
 
     async def test_personal_workspace_changes_are_scoped_to_the_owner(self):
         issued = await self.issue("member", portal_access=True)
@@ -272,6 +300,14 @@ class PersonalMcpTests(unittest.IsolatedAsyncioTestCase):
                 }}),
             ):
                 self.assertTrue((await session.call_tool(name, args)).is_error, name)
+            bundle_calls = {
+                "export_process_bundle": {"body": {"graph_ids": ["example"]}},
+                "preview_process_import": {"body": {"document": {}}},
+                "import_process_bundle": {"body": {"document": {}}},
+            }
+            for name, args in bundle_calls.items():
+                self.assertNotIn(name, names)
+                self.assertTrue((await session.call_tool(name, args)).is_error, name)
 
         async with self.client(portal["token"]) as session:
             async def result(name, args):
@@ -285,6 +321,9 @@ class PersonalMcpTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(tools["run_process"].annotations.read_only_hint)
             self.assertFalse(tools["save_process"].annotations.read_only_hint)
             self.assertTrue(tools["get_process_draft"].annotations.read_only_hint)
+            self.assertTrue(tools["export_process_bundle"].annotations.read_only_hint)
+            self.assertTrue(tools["preview_process_import"].annotations.read_only_hint)
+            self.assertFalse(tools["import_process_bundle"].annotations.read_only_hint)
             chat_schema = await result("get_input_schema", {"tool": "create_session", "definition": "McpNewSession"})
             self.assertIn("visibility", chat_schema["required"])
             self.assertTrue((await session.call_tool("create_session", {"body": {}})).is_error)
@@ -412,13 +451,13 @@ class PersonalMcpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await browser.patch(path, json=edit)).status_code, 409)
                 await result("cancel_queued_task", {"turn_id": run["id"]})
                 self.assertEqual((await result("get_run", {"run_id": run["id"]}))["status"], "stopped")
-                for name, args in (
+                for name, invalid_args in (
                     ("create_session", {"body": {"visibility": "private"}, "user_id": "member"}),
                     ("create_session", {"body": {"visibility": "private", "owner_id": "member"}}),
                     ("run_process", {**args, "role": "admin"}),
                     ("create_process", {"expected_version": 0, "definition": definition}),
                 ):
-                    self.assertTrue((await session.call_tool(name, args)).is_error, name)
+                    self.assertTrue((await session.call_tool(name, invalid_args)).is_error, name)
                 async with self.db.sessions.begin() as db:
                     (await db.get(User, "admin")).role = "member"
                 self.assertEqual((await browser.post("/mcp", headers={
@@ -476,3 +515,148 @@ class PersonalMcpTests(unittest.IsolatedAsyncioTestCase):
                 (await db.get(User, "admin")).enabled = True
                 (await db.get(PersonalMcpToken, issued["credential"]["id"])).expires_at = datetime.now(UTC) - timedelta(days=1)
             self.assertEqual((await client.post("/mcp", headers=bearer)).status_code, 401)
+
+    async def test_run_overview_recent_messages_batch_sources_and_handle_invalid_content(self):
+        from taskonaut.models import Message, MessageSource
+
+        created = datetime.now(UTC).isoformat()
+        async with self.db.sessions.begin() as db:
+            db.add(Turn(
+                id="overview-run", session_id="shared", actor_id="admin",
+                request_key="overview-key", request_fingerprint="c" * 64,
+                prompt="test", model="test", status="completed",
+                workflow_id="overview-workflow", created_at=created,
+            ))
+            await db.flush()
+            rows = []
+            for index, content in enumerate(("excluded", "short", "x" * 4001, b"\xff", "last")):
+                row = Message(
+                    session_id="shared", turn_id="overview-run", author_id="admin",
+                    role="user" if index % 2 else "assistant",
+                    content=self.runtime.security.seal(content), created_at=created,
+                    identity=f"overview-{index}",
+                )
+                db.add(row)
+                rows.append(row)
+            await db.flush()
+            ids = [row.id for row in rows]
+            db.add_all([
+                MessageSource(message_identity=row.identity, kind="web", mirror=True,
+                              data=self.runtime.security.seal({"kind": "web"}))
+                for row in rows
+            ])
+
+        issued = await self.issue(portal_access=True, admin_access=True)
+        reads = []
+
+        def capture(_conn, _cursor, statement, _params, _context, _many):
+            if "taskonaut_message_sources" in statement.lower():
+                reads.append(statement)
+
+        engine = self.db.engine.sync_engine
+        sql_event.listen(engine, "before_cursor_execute", capture)
+        self.addCleanup(sql_event.remove, engine, "before_cursor_execute", capture)
+        async with self.mcp(issued["token"]) as session:
+            args = {"session_id": "shared", "run_id": "overview-run"}
+            hidden = await session.call_tool("get_run_overview", {**args, "include_messages": False})
+            self.assertFalse(hidden.is_error)
+            self.assertEqual(hidden.structured_content["recent_messages"], [])
+            self.assertEqual(len(reads), 0)
+
+            result = await session.call_tool("get_run_overview", {**args, "message_limit": 4})
+            self.assertFalse(result.is_error)
+            messages = result.structured_content["recent_messages"]
+            self.assertEqual([message["id"] for message in messages], ids[1:])
+            self.assertEqual([message["role"] for message in messages],
+                             ["user", "assistant", "user", "assistant"])
+            self.assertEqual([message["content"] for message in messages], ["short", "x" * 4000, "", "last"])
+            self.assertEqual([message["content_truncated"] for message in messages], [False, True, True, False])
+
+            # Use two valid messages for the SQL-count assertion, independent of the malformed row.
+            reads.clear()
+            async with self.db.sessions.begin() as db:
+                (await db.get(Message, ids[-2])).content = self.runtime.security.seal("repaired")
+            valid = await session.call_tool("get_run_overview", {**args, "message_limit": 2})
+            self.assertFalse(valid.is_error)
+            self.assertEqual([message["content"] for message in valid.structured_content["recent_messages"]],
+                             ["repaired", "last"])
+            self.assertEqual(len(reads), 1)
+
+    async def test_orchestration_tools_overview_wait_and_operational_status(self):
+        from taskonaut.models import Message
+        from taskonaut.product_inference import ProductInferenceRequest
+        now_iso = datetime.now(UTC).isoformat()
+        finished_iso = (datetime.now(UTC) + timedelta(seconds=2)).isoformat()
+        async with self.db.sessions.begin() as db:
+            db.add(Turn(
+                id="turn-done", session_id="shared", actor_id="admin",
+                request_key="rk-done", request_fingerprint="a" * 64,
+                prompt="ping", model="test", status="completed",
+                workflow_id="wf-done", created_at=now_iso, finished_at=finished_iso,
+                usage='{"requests": 1}',
+            ))
+            db.add(Turn(
+                id="turn-private", session_id="private", actor_id="admin",
+                request_key="rk-priv", request_fingerprint="b" * 64,
+                prompt="secret", model="test", status="running",
+                workflow_id="wf-priv", created_at=now_iso,
+            ))
+            await db.flush()
+            db.add(Message(
+                session_id="shared", turn_id="turn-done", author_id="admin",
+                role="assistant", content=self.runtime.security.seal(b"pong"),
+                created_at=finished_iso, identity="msg-done-1",
+            ))
+            for index, (status, cost) in enumerate((
+                ("completed", "0.000000000000000001"),
+                ("failed", "0.000000000000000002"),
+                ("not_dispatched", None),
+            )):
+                db.add(ProductInferenceRequest(
+                    id=f"req-{index}", request_key=f"request-{index}", logical_key=f"logical-{index}",
+                    session_id="shared", turn_id="turn-done", actor_id="admin",
+                    authority_version="1", model="test-model", gateway_scope="scope", key_hash="hash",
+                    status=status, created_at=now_iso, finished_at=finished_iso if index != 2 else None,
+                    cost_usd=cost, owner_pid=1, owner_started=now_iso,
+                ))
+
+        admin_portal = await self.issue(portal_access=True, admin_access=True)
+        member_portal = await self.issue("member", portal_access=True)
+        async with self.app.router.lifespan_context(self.app):
+            async with self.client(admin_portal["token"]) as session:
+                ops = await session.call_tool("get_operational_status", {"window_hours": 24})
+                self.assertFalse(ops.is_error)
+                self.assertEqual(ops.structured_content["active_runs"], 1)
+                self.assertEqual(ops.structured_content["window_hours"], 24)
+                self.assertEqual(ops.structured_content["model_health"], [{
+                    "model": "test-model", "total": 3, "completed": 1, "failed": 1,
+                    "not_dispatched": 1, "avg_latency_ms": 2000,
+                    "cost_usd": "3E-18",
+                }])
+
+                waited = await session.call_tool("wait_for_run", {
+                    "session_id": "shared", "run_id": "turn-done", "timeout_seconds": 3,
+                })
+                self.assertFalse(waited.is_error)
+                self.assertTrue(waited.structured_content["reached_terminal"])
+                overview = waited.structured_content["overview"]
+                self.assertEqual(overview["status"], "completed")
+                self.assertEqual(overview["inference"], {
+                    "requests": 3, "completed": 1, "failed": 1, "not_dispatched": 1,
+                    "models": ["test-model"], "total_cost_usd": "3E-18",
+                })
+                self.assertEqual(overview["elapsed_ms"], 2000)
+                self.assertEqual(overview["recent_messages"][0]["content"], "pong")
+
+                mismatch = await session.call_tool("get_run_overview", {
+                    "session_id": "shared", "run_id": "turn-private",
+                })
+                self.assertTrue(mismatch.is_error)
+
+            async with self.client(member_portal["token"]) as session:
+                denied = await session.call_tool("get_operational_status", {})
+                self.assertTrue(denied.is_error)
+                private_denied = await session.call_tool("get_run_overview", {
+                    "session_id": "private", "run_id": "turn-private",
+                })
+                self.assertTrue(private_denied.is_error)

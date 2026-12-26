@@ -1,7 +1,5 @@
 """Authorized materialization of retained native artifacts."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 

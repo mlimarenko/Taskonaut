@@ -1,10 +1,9 @@
 """Encrypted task credentials, their authorization, and durable access requests."""
 from . import slack_secrets
-import asyncio
 import hmac
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from typing import Literal
 from uuid import uuid4
 
@@ -14,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, model_val
 
 from .database import Connection, DatabaseRow
 from .db import database, now
-from .identities import PROFILE_MAX_AGE_SECONDS
 from .aws_login import AWSLogin, AWS_LOGIN_DESCRIPTION, login_required
 from app.aws_credentials import bundle as aws_bundle
 
@@ -56,10 +54,10 @@ def expiry(value):
     if not value:
         return ''
     try:
-        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        parsed = datetime.fromisoformat(value)
         if parsed.tzinfo is None:
             raise ValueError()
-        return parsed.astimezone(timezone.utc).isoformat()
+        return parsed.astimezone(UTC).isoformat()
     except ValueError:
         raise ValueError('Expiry must include a timezone.') from None
 

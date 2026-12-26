@@ -1,7 +1,5 @@
 """Conservative preflight of default, classic-protected and ruleset branches."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 

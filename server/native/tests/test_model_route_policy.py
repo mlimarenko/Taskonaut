@@ -107,20 +107,28 @@ class ModelRoutePolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_selection(unnamed, ModelSelection(model="x", effort="max"))
 
-    def test_effort_configuration_is_bounded_and_flash_forced_choice_stays_restricted(self):
+    def test_effort_configuration_is_bounded_and_route_forced_choice_capability_is_enforced(self):
         for efforts in ((), ("high", "high"), ("unsupported",)):
             with self.subTest(efforts=efforts), self.assertRaises(ValueError):
                 InferenceRoute(alias="x", model="x", transport="litellm", supported_efforts=efforts)
         with self.assertRaises(ValueError):
             InferenceRoute(alias="x", model="x", transport="litellm", protocol="decisions",
                            supported_efforts=("high",))
+        with self.assertRaises(ValueError):
+            InferenceRoute(alias="x", model="x", transport="litellm", protocol="decisions",
+                           supports_images=True)
         with patch("taskonaut.inference_routes.SDK_EFFORTS", frozenset({"low"})), self.assertRaises(ValueError):
             InferenceRoute(alias="x", model="x", transport="litellm", supported_efforts=("high",))
-        flash = InferenceRoute(alias="flash", model="deepseek-flash", transport="litellm",
-                               supported_efforts=("none", "low", "max"))
-        validate_selection(flash, ModelSelection(model="flash", effort="none"), requires_forced_tool_choice=True)
+        default = InferenceRoute(alias="default", model="vendor/default", transport="litellm",
+                                 supported_efforts=("low", "max"))
+        validate_selection(default, ModelSelection(model="default", effort="low"), requires_forced_tool_choice=True)
+        restricted = InferenceRoute(alias="restricted", model="vendor/restricted", transport="litellm",
+                                    supported_efforts=("none", "low", "max"),
+                                    supports_forced_tool_choice_with_thinking=False)
+        validate_selection(restricted, ModelSelection(model="restricted", effort="none"), requires_forced_tool_choice=True)
         with self.assertRaises(ValueError):
-            validate_selection(flash, ModelSelection(model="flash", effort="low"), requires_forced_tool_choice=True)
+            validate_selection(restricted, ModelSelection(model="restricted", effort="low"),
+                               requires_forced_tool_choice=True)
 
     def test_policy_validation_is_offline_and_grants_no_inference(self):
         declared = InferenceRoute(alias="primary", model="gpt-a", transport="litellm")

@@ -4,8 +4,6 @@ No legacy executor is instantiated. The product definition and occurrence
 receipts remain canonical. A native binding stores routing/authority only.
 """
 
-from __future__ import annotations
-
 import base64
 import hashlib
 import json
@@ -925,6 +923,7 @@ class ProductAutomationService:
         last = await db.scalar(select(Occurrence).where(
             Occurrence.automation_id == row["id"],
         ).order_by(Occurrence.created_at.desc(), Occurrence.occurrence.desc()).limit(1))
+        last_status = await self._occurrence_turn_status(db, last) if last is not None else None
         refused = await db.scalar(select(Occurrence).where(
             Occurrence.automation_id == row["id"], Occurrence.status.in_(("skipped", "blocked")),
         ).order_by(Occurrence.created_at.desc(), Occurrence.occurrence.desc()).limit(1))
@@ -940,7 +939,7 @@ class ProductAutomationService:
             "jitter_seconds": int(SCHEDULE_JITTER.total_seconds()),
             "overlap": definition.overlap, "missed_catchup": missed, "skipped_overlap": skipped,
             "last_outcome": None if last is None else {
-                "occurrence": last.occurrence, "outcome": last.status, "status": last.status,
+                "occurrence": last.occurrence, "outcome": last.status, "status": last_status or last.status,
                 "scheduled_at": self._occurrence_scheduled(last.occurrence),
                 "admitted_at": last.created_at if last.status in {"admitted", "started"} else None,
                 "recorded_at": last.created_at,
@@ -1645,7 +1644,7 @@ class ProductAutomationService:
                     await self.identity.require_current(original)
                 except HTTPException:
                     authorized = False
-                if not valid or not authorized:
+                if desired != "deleted" and (not valid or not authorized):
                     for schedule_id in previous_ids:
                         await self._pause_remote(client, schedule_id)
                     async with self.database.sessions.begin() as db:
@@ -1732,10 +1731,16 @@ class ProductAutomationService:
                     await self._writer(db)
                     current = await db.get(Binding, identity)
                     fresh = await self._row(db, identity)
-                    if current and current.generation == generation and fresh["revision"] == row["revision"]:
+                    if current and current.generation == generation and (
+                        desired == "deleted" or fresh["revision"] == row["revision"]
+                    ):
                         current.schedule_ids = json.dumps(desired_ids)
-                        current.synced_generation, current.sync_state = generation, "ready"
-                        current.last_error, current.updated_at = "", now()
+                        if desired == "deleted":
+                            current.acknowledge_retirement()
+                        else:
+                            current.synced_generation, current.sync_state = generation, "ready"
+                            current.last_error = ""
+                        current.updated_at = now()
                         return {"status": "ready", "generation": generation}
             return {"status": "pending"}
 
@@ -1908,6 +1913,20 @@ class ProductAutomationService:
         await self.identity.require_current(grant)
         return result
 
+    @staticmethod
+    async def _occurrence_turn_status(db: AsyncSession, link: Occurrence | None) -> str | None:
+        """Resolve the current execution status of an admitted native occurrence."""
+        if link is None:
+            return None
+        turn = await db.get(Turn, link.turn_id) if link.turn_id else None
+        if turn and turn.status == "resumed":
+            turn = await db.scalar(select(Turn).join(
+                ProductAutomationTurn, ProductAutomationTurn.turn_id == Turn.id,
+            ).where(ProductAutomationTurn.origin_turn_id == link.turn_id).order_by(
+                Turn.created_at.desc(), Turn.id.desc(),
+            ).limit(1)) or turn
+        return turn.status if turn else link.status
+
     async def history(
         self, grant: ProductGrant, identity: str, *, limit: int = 20, cursor: str = "",
         shared_library: bool = False,
@@ -1940,20 +1959,14 @@ class ProductAutomationService:
             values = []
             for row in rows[:limit]:
                 link = await db.get(Occurrence, row["occurrence"])
-                turn = await db.get(Turn, link.turn_id) if link and link.turn_id else None
-                if turn and turn.status == "resumed":
-                    turn = await db.scalar(select(Turn).join(
-                        ProductAutomationTurn, ProductAutomationTurn.turn_id == Turn.id,
-                    ).where(ProductAutomationTurn.origin_turn_id == link.turn_id).order_by(
-                        Turn.created_at.desc(), Turn.id.desc(),
-                    ).limit(1)) or turn
+                status = await self._occurrence_turn_status(db, link)
                 session = await db.get(Session, link.session_id) if link and link.session_id else None
                 if session and (session.visibility == "private" or session.deleted):
                     continue
                 values.append({
                     "occurrence": row["occurrence"], "revision": row["revision"], "outcome": row["outcome"],
                     "created_at": row["created_at"], "engine": CORE_IDENTITY if link else "legacy",
-                    "status": turn.status if turn else link.status if link else row["legacy_status"] or row["outcome"],
+                    "status": status if status is not None else row["legacy_status"] or row["outcome"],
                     "session_id": link.session_id if link else row["run_id"], "turn_id": link.turn_id if link else None,
                     "detail": link.detail if link else "",  # Historical provider diagnostics are not exported.
                 })

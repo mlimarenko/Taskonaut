@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import tempfile
+import traceback
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,11 @@ import httpx2
 import test_gitlab_account_authority
 from app.capabilities import CapabilityDescriptor
 from app.connectors import TOOLS, Connectors, published_dispatch_authorization
-from app.gitlab import PREPARE_COMMIT_OPERATION
+from app.integrations.gitlab import (
+    PREPARE_CI_REPAIR_OPERATION,
+    PREPARE_COMMIT_OPERATION,
+    PREPARE_REPAIR_OPERATION,
+)
 from native.tests.asyncio_debug import configure_loop_debug
 from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
 from pydantic_ai.exceptions import ToolFailed
@@ -63,6 +68,8 @@ from taskonaut.product_connector_execution import HostInvocation
 
 
 class HostConnectorFixture(unittest.IsolatedAsyncioTestCase):
+    fixture_operation: str | None = None
+
     async def asyncSetUp(self):
         configure_loop_debug()
         task_tmpdir = os.environ.get("TMPDIR", tempfile.gettempdir())
@@ -74,13 +81,17 @@ class HostConnectorFixture(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(tempdir.stop)
         await test_gitlab_account_authority.AccountAuthorityFixture.asyncSetUp(self)
         self.database.settings.artifact_bucket = ""
-        writes = ("write", "confirmed", "retains", "changed_original", "oversized", "uncertain")
-        operation = ("gitlab_create_merge_request" if any(part in self._testMethodName for part in writes)
-                     else "gitlab_projects")
-        if "unknown_and_inference" in self._testMethodName or "refusal_preserves" in self._testMethodName:
-            operation = "gitlab_api_read"
-        if "repository_file_context" in self._testMethodName:
-            operation = "gitlab_context_read"
+        operation = self.fixture_operation
+        if operation is None:
+            writes = ("write", "confirmed", "retains", "changed_original", "oversized", "uncertain")
+            operation = ("gitlab_create_merge_request" if any(part in self._testMethodName for part in writes)
+                         else "gitlab_projects")
+            if "commit_workspace" in self._testMethodName:
+                operation = "gitlab_create_commit"
+            if "unknown_and_inference" in self._testMethodName or "refusal_preserves" in self._testMethodName:
+                operation = "gitlab_api_read"
+            if "repository_file_context" in self._testMethodName:
+                operation = "gitlab_context_read"
         if "unknown_and_inference" not in self._testMethodName and "refusal_preserves" not in self._testMethodName:
             # This suite exercises host authority, not capability classification.
             # The generic API read has no confirmed mechanical policy in production,
@@ -99,6 +110,10 @@ class HostConnectorFixture(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.url.host, "git.example.test")
             self.assertEqual(request.headers["PRIVATE-TOKEN"], self.credential)
             path = request.url.path.removeprefix("/installation/api/v4")
+            if hasattr(self, "ci_route"):
+                response = self.ci_route(path, request)
+                if response is not None:
+                    return response
             if path == "/user" and request.method == "GET":
                 return httpx.Response(200, json={"id": 918, "username": "synthetic", "name": "Synthetic"})
             if path == "/projects" and request.method == "GET":
@@ -125,22 +140,27 @@ class HostConnectorFixture(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(f"Unexpected synthetic GitLab request: {request.method} {path}")
 
         transport = httpx.MockTransport(respond)
-        client_patch = patch("app.gitlab.httpx.AsyncClient", side_effect=lambda **kw: self.original_client(transport=transport, **kw))
+        client_patch = patch("app.integrations.gitlab.httpx.AsyncClient", side_effect=lambda **kw: self.original_client(transport=transport, **kw))
         client_patch.start()
         self.addCleanup(client_patch.stop)
         await self.admit(operation, grant_id="other" if "graph_grant_mismatch" in self._testMethodName else None)
 
     async def admit(self, operation, *, grant_id=None):
-        output = "observations" if operation == "gitlab_context_read" else "projects" if operation == "gitlab_projects" else "data"
-        arguments = (self.context_arguments() if operation == "gitlab_context_read" else
+        output = ("state" if operation == "gitlab_merge_request_ci" else
+                  "observations" if operation == "gitlab_context_read" else
+                  "projects" if operation == "gitlab_projects" else "data")
+        arguments = (self.ci_arguments() if operation == "gitlab_merge_request_ci" else
+                     self.context_arguments() if operation == "gitlab_context_read" else
                      {"path": "/user"} if operation == "gitlab_api_read" else
                      {"project_id": "9876", "file_path": "readme.txt", "ref": "main"}
                      if operation == "gitlab_repository_file" else
                      self.write_args() if "write_target_busy" in self._testMethodName else {})
+        outputs = (("state", "complete", "owner_checks_ready")
+                   if operation == "gitlab_merge_request_ci" else (output,))
         busy_test = "write_target_busy" in self._testMethodName
         fetch = DeterministicNode(id="fetch", label="Fetch", operation=operation, grant_id=grant_id or self.grant.id,
                                   inputs={key: LiteralBinding(value=value) for key, value in arguments.items()},
-                                  outputs=(output,), outcomes=("success", "failure") if busy_test else ("success",),
+                                  outputs=outputs, outcomes=("success", "failure") if busy_test else ("success",),
                                   error_outcome="failure" if busy_test else None)
         check = ConditionNode(id="check", label="Check", predicate="len(item) > 0",
                               inputs={"item": ReferenceBinding(node_id="fetch", field=output)},
@@ -177,6 +197,11 @@ class HostConnectorFixture(unittest.IsolatedAsyncioTestCase):
         return {"project_id": "9876", "source_branch": "feature", "target_branch": "main", "title": title}
 
     @staticmethod
+    def ci_arguments():
+        return {"project_id": "9876", "iid": 33, "mr_id": 71, "sha": "a" * 40,
+                "source_branch": "feat/ci", "target_branch": "main"}
+
+    @staticmethod
     def context_arguments():
         limits = {"requests": 10, "pages": 10, "items": 10, "bytes": 100000, "seconds": 60}
         facet = {"name": "file", "operation": "gitlab_repository_file",
@@ -186,6 +211,66 @@ class HostConnectorFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class HostInvocationChecks:
+    async def test_commit_workspace_size_limit_keeps_redacted_draft(self):
+        from sqlalchemy import select
+
+        from taskonaut.models import Artifact
+        from taskonaut.product_connector_execution import HostRefusal
+        from taskonaut.storage import ObjectStore
+
+        args = {
+            "project_id": "9876", "start_sha": "a" * 40,
+            "commit_message": f"Publish notes {self.credential}",
+            "actions": [{"action": "create", "file_path": "notes.txt", "workspace_path": "notes.txt"}],
+        }
+
+        async def read(path):
+            self.assertEqual(path, "notes.txt")
+            return b"x" * (1024 * 1024 + 1)
+
+        identity = self.identity("gitlab_create_commit", args)
+        with (
+            patch.object(self.service.execution, "_workspace_commit_reader", AsyncMock(return_value=read)),
+            self.assertRaises(HostRefusal) as caught,
+        ):
+            await self.service.execution.tool(
+                self.scope, self.grant, "gitlab_create_commit", args, host_invocation=identity,
+            )
+        self.assertEqual(caught.exception.reason, "commit_file_size_limit")
+        self.assertEqual(self.calls, [])
+        async with self.database.sessions() as db:
+            artifacts = list(await db.scalars(select(Artifact).where(
+                Artifact.session_id == self.scope.session_id,
+            )))
+        drafts = [item for item in artifacts if item.name.startswith("commit-draft-")]
+        self.assertEqual(len(drafts), 1)
+        draft = drafts[0]
+        raw = await ObjectStore(self.database.settings, self.database.security).get(draft.digest)
+        text = raw.decode()
+        self.assertNotIn(self.credential, text)
+        self.assertIn("[redacted]", text)
+        payload = json.loads(text)
+        self.assertEqual(payload["reason"], "commit_file_size_limit")
+        self.assertEqual(payload["files"][0]["workspace_path"], "notes.txt")
+        self.assertEqual(payload["files"][0]["workspace_bytes"], 1024 * 1024 + 1)
+        self.assertLessEqual(len(raw), 256 * 1024)
+
+        # A repeated pre-dispatch refusal reuses the same bounded artifact.
+        with (
+            patch.object(self.service.execution, "_workspace_commit_reader", AsyncMock(return_value=read)),
+            self.assertRaises(HostRefusal) as repeated,
+        ):
+            await self.service.execution.tool(
+                self.scope, self.grant, "gitlab_create_commit", args, host_invocation=identity,
+            )
+        self.assertEqual(repeated.exception.reason, "commit_file_size_limit")
+        async with self.database.sessions() as db:
+            artifacts = list(await db.scalars(select(Artifact).where(
+                Artifact.session_id == self.scope.session_id,
+            )))
+        self.assertEqual(len([item for item in artifacts if item.name.startswith("commit-draft-")]), 1)
+        self.assertEqual(self.calls, [])
+
     async def test_host_unknown_and_inference_refused_before_provider(self):
         from app.capabilities import CapabilityDescriptor
         from app.connectors import TOOLS
@@ -258,11 +343,65 @@ class HostInvocationChecks:
         return calls, patch.object(self.database, "authorize_scope", new=counted)
 
     async def test_normal_read_authorize_reads_live_scope_once(self):
+        await self.assert_single_live_check("gitlab_projects", {})
+
+    async def test_host_write_authorize_reads_live_scope_once(self):
+        await self.assert_single_live_check("gitlab_create_merge_request", self.write_args())
+
+    async def test_host_read_reuses_one_binding_snapshot_for_credentials(self):
+        self.projects[42] = {"id": 42, "name": "Sample", "path_with_namespace": "group/sample"}
         host = self.identity("gitlab_projects", {})
+        snapshots = []
+        original_snapshot = self.service._read_grant_snapshot
+
+        async def counted_snapshot(db, read):
+            if db is None:
+                snapshots.append(read)
+            return await original_snapshot(db, read)
+
+        with (
+            patch.object(
+                self.service, "instance_id_for_grant", wraps=self.service.instance_id_for_grant,
+            ) as bindings,
+            patch.object(self.service, "_read_grant_snapshot", new=counted_snapshot),
+            patch.object(self.service, "check", wraps=self.service.check) as check,
+        ):
+            result = await self.service.execution.tool(
+                self.scope, self.grant, "gitlab_projects", {}, host_invocation=host,
+            )
+        self.assertEqual(result["projects"][0]["id"], 42)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(bindings.await_count, 1)
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(check.await_count, 3)
+
+    async def test_host_read_revocation_after_binding_denies_before_provider_io(self):
+        from fastapi import HTTPException
+
+        self.projects[42] = {"id": 42, "name": "Sample", "path_with_namespace": "group/sample"}
+        host = self.identity("gitlab_projects", {})
+        original = self.service.credentials
+
+        async def revoked(scope, grant, *, write=False):
+            self.store.execute(
+                "UPDATE connections SET encrypted=NULL,generation=generation+1 WHERE instance_id=?",
+                (self.gitlab,),
+            )
+            return await original(scope, grant, write=write)
+
+        with patch.object(self.service, "credentials", new=revoked), \
+                self.assertRaises((HTTPException, PermissionError)):
+            await self.service.execution.tool(
+                self.scope, self.grant, "gitlab_projects", {}, host_invocation=host,
+            )
+        self.assertEqual(self.calls, [])
+
+    async def assert_single_live_check(self, operation, arguments):
+        host = self.identity(operation, arguments)
         calls, scope_check = self.counted_scope_checks()
         with scope_check:
             await self.service.execution._authorize(
-                self.scope, self.grant, "gitlab_projects", {}, "turn", host, None,
+                self.scope, self.grant, operation, arguments, "turn", host, None,
             )
         self.assertEqual(calls, [(self.scope, "turn")])
         self.assertEqual(self.calls, [])
@@ -457,6 +596,30 @@ class HostInvocationChecks:
     async def test_native_publication_and_ci_repair_keep_the_same_merge_request(self):
         await self._publish_and_repair()
 
+    async def test_materialized_limit_reaches_host_only_before_dispatch(self):
+        with patch("app.integrations.gitlab.MATERIALIZED_COMMIT_BYTES", 1):
+            await self._publish_and_repair(refusal="commit_size_limit")
+
+    async def test_commit_size_refusal_preserves_redacted_draft_artifact(self):
+        from sqlalchemy import select
+
+        from taskonaut.models import Artifact
+        from taskonaut.storage import ObjectStore
+
+        with patch("app.integrations.gitlab.MATERIALIZED_COMMIT_BYTES", 1):
+            await self._publish_and_repair(refusal="commit_size_limit")
+        async with self.database.sessions() as db:
+            drafts = list(await db.scalars(select(Artifact).where(
+                Artifact.name.like("commit-draft-%"),
+            )))
+        self.assertEqual(len(drafts), 1)
+        raw = await ObjectStore(self.database.settings, self.database.security).get(drafts[0].digest)
+        text = raw.decode()
+        payload = json.loads(text)
+        self.assertEqual(payload["reason"], "commit_size_limit")
+        self.assertEqual(payload["files"][0]["file_path"], "probe.txt")
+        self.assertNotIn(self.credential, text)
+
     async def test_moved_base_reports_unsent_commit_without_publishing(self):
         # SQLite tolerates a loop switch that invalidates a pooled asyncpg connection.
         loops = set()
@@ -467,12 +630,12 @@ class HostInvocationChecks:
 
         event.listen(engine, "before_cursor_execute", record_loop)
         try:
-            await self._publish_and_repair(moved=True)
+            await self._publish_and_repair(refusal="stale_before_image")
         finally:
             event.remove(engine, "before_cursor_execute", record_loop)
         self.assertEqual(loops, {asyncio.get_running_loop()})
 
-    async def _publish_and_repair(self, *, moved=False):
+    async def _publish_and_repair(self, *, refusal=None):
         from pydantic_ai import Conversation, ConversationTypeAdapter
 
         base, initial, repaired = ("a" * 40, "b" * 40, "c" * 40)
@@ -510,7 +673,8 @@ class HostInvocationChecks:
             if path == "":
                 return response({"id": int(project), "default_branch": target})
             if path == "/repository/branches/main":
-                return response({"name": target, "protected": True, "commit": {"id": repaired if moved else base}})
+                current = repaired if refusal == "stale_before_image" else base
+                return response({"name": target, "protected": True, "commit": {"id": current}})
             if path.startswith("/repository/branches/"):
                 return response({"name": branch, "protected": False, "commit": {"id": head}}) if branch else httpx.Response(404)
             if path.startswith("/repository/commits/"):
@@ -572,7 +736,7 @@ class HostInvocationChecks:
         first = deterministic("commit", "gitlab_create_commit", {
             "project_id": lit(project), "start_sha": lit(base),
             "commit_message": ref(prepare.id, "commit_message"), "actions": ref(prepare.id, "actions"),
-        }, commit_outputs).model_copy(update={"outcomes": ("success", "blocked"), "error_outcome": "blocked"})
+        }, (*commit_outputs, "failure_reason")).model_copy(update={"outcomes": ("success", "blocked"), "error_outcome": "blocked"})
         publish = deterministic("publish", "gitlab_create_merge_request", {
             "project_id": ref("commit", "project_id"), "source_branch": ref("commit", "branch"),
             "target_branch": lit(target), "title": ref(prepare.id, "title"), "description": ref(prepare.id, "description"),
@@ -584,15 +748,32 @@ class HostInvocationChecks:
         gate = ConditionNode(id="required-failed", label="Required failed", outcomes=("true", "false", "missing", "error"),
                              inputs={"state": ref("ci", "state"), "complete": ref("ci", "complete")},
                              predicate="complete is True and state == 'failed'")
+        checked = deterministic("check-repair", PREPARE_REPAIR_OPERATION, {
+            "project_id": ref("publish", "project_id"), "start_sha": ref("ci", "sha"), "issue_key": lit("TSK-1"),
+            "review": lit([{"state": "failed", "error_code": "child_failure", "mapped_data": {
+                "reviewed_head_sha": initial, "finding": {"file": "probe.txt", "related_files": []},
+            }}]),
+            "commit_message": lit(commit(repaired)["message"]),
+            "actions": lit([{"action": "update", "file_path": "probe.txt",
+                             "replace_exact": {"anchor": contents[initial], "replacement": contents[repaired]}}]),
+        }, ("actions", "commit_message"))
+        ci_checked = deterministic("check-ci-repair", PREPARE_CI_REPAIR_OPERATION, {
+            "project_id": lit(project), "start_sha": lit(initial), "issue_key": lit("TSK-1"),
+            "ci": lit({"project_id": project, "sha": initial, "complete": True, "state": "failed",
+                       "required": [{"id": 41, "kind": "job", "status": "failed",
+                                     "allow_failure": False, "failure_reason": "script_failure"}],
+                       "advisory": []}),
+            "bucket": lit("required"), "job_index": lit(0), "job_id": lit(41), "finding": lit("CI error"),
+            "commit_message": ref(checked.id, "commit_message"), "actions": ref(checked.id, "actions"),
+        }, ("actions", "commit_message"))
         repair = deterministic("repair", "gitlab_create_commit", {
             "project_id": ref("publish", "project_id"), "branch": ref("ci", "source_branch"),
-            "start_sha": ref("ci", "sha"), "commit_message": lit(commit(repaired)["message"]),
-            "actions": lit([{"action": "update", "file_path": "probe.txt", "content": contents[repaired],
-                             "last_commit_id": initial}]),
+            "start_sha": ref("ci", "sha"), "commit_message": ref(ci_checked.id, "commit_message"),
+            "actions": ref(ci_checked.id, "actions"),
         }, commit_outputs)
         recheck = deterministic("recheck", "gitlab_merge_request_ci", {**ci_inputs, "sha": ref("repair", "id")},
                                 ("state", "complete", "sha", "pipeline"))
-        nodes = (prepare, first, publish, ci, gate, repair, recheck)
+        nodes = (prepare, first, publish, ci, gate, checked, ci_checked, repair, recheck)
         edges = tuple(AgentEdge(id=f"next-{node.id}", source_node_id=node.id,
                                 on_outcome="true" if node is gate else "success",
                                 target_node_id=nodes[index + 1].id if index + 1 < len(nodes) else None)
@@ -650,10 +831,12 @@ class HostInvocationChecks:
         results = {}
         transport = httpx.MockTransport(respond)
         with (patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)),
-              patch("app.gitlab.httpx.AsyncClient", side_effect=lambda **kw: self.original_client(transport=transport, **kw))):
+              patch("app.integrations.gitlab.httpx.AsyncClient", side_effect=lambda **kw: self.original_client(transport=transport, **kw))):
             turn, refused, conversation = await admit("incomplete", {"title": title})
             connection = next(item for item in selected_connections(refused.scope) if item.grant.id == self.grant.id)
             self.assertIsNone(admitted_catalog_operation(connection, PREPARE_COMMIT_OPERATION))
+            self.assertIsNone(admitted_catalog_operation(connection, PREPARE_REPAIR_OPERATION))
+            self.assertIsNone(admitted_catalog_operation(connection, PREPARE_CI_REPAIR_OPERATION))
             stopped = await execute_prepare(refused, turn)
             self.assertEqual((stopped.outcome, stopped.data), ("blocked", {"failure_reason": "invalid_prepared_patch"}))
             self.assertTrue(await graphs.complete(refused.scope, stopped, conversation, objects))
@@ -675,16 +858,18 @@ class HostInvocationChecks:
                     result = await graphs.execute_deterministic(scope, turn.id)
                 results[node.id] = result.data
                 finished = await graphs.complete(scope, result, conversation, objects)
-                if moved and node is first:
+                if refusal and node is first:
                     self.assertTrue(finished)
-                    self.assertEqual((result.outcome, result.data), ("blocked", {"failure_reason": "stale_before_image"}))
-                    self.assertIn("before the commit was sent", result.summary)
+                    self.assertEqual((result.outcome, result.data), ("blocked", {"failure_reason": refusal}))
+                    self.assertIn("before the commit was sent" if refusal == "stale_before_image"
+                                  else "No commit was sent", result.summary)
                     self.assertNotIn(repaired, result.model_dump_json())
                     self.assertFalse(posted)
                     return
                 if not finished:
                     prepared = await graphs.begin(prepared, objects)
         self.assertTrue(finished)
+        self.assertIsNone(results["commit"]["failure_reason"])
         self.assertEqual([path for path, _ in posted],
                          ["/repository/commits", "/merge_requests", "/repository/commits"])
         self.assertEqual((results["publish"]["source_sha"], results["repair"]["start_sha"]), (initial, initial))
@@ -906,13 +1091,10 @@ class HostInvocationChecks:
 
         async def send(scope, identity, payload):
             activity = InferenceActivity(self.database, scope, identity, logical_identity=identity)
-            token = INFERENCE_ACTIVITY.set(activity)
-            try:
+            with INFERENCE_ACTIVITY.set(activity):
                 request = httpx2.Request("POST", "https://synthetic.invalid/v1/responses", json=payload)
                 response = await transport.handle_async_request(request)
                 return await response.aread()
-            finally:
-                INFERENCE_ACTIVITY.reset(token)
 
         self.assertIn(b"synthetic", await send(child_scope, "operation", {"model": route.model}))
         self.assertEqual(len(calls), 1)
@@ -965,6 +1147,30 @@ class HostInvocationChecks:
         prepared.scope = replace(prepared.scope, authority_id=child.id)
         return turn, prepared
 
+    async def test_predicate_wait_rechecks_actor_before_recording_pending_attempt(self):
+        from taskonaut.agent_graph_wait import GraphWaits
+
+        turn, prepared = await self.prepare_predicate_wait()
+        graphs = self.database.graphs
+        inputs = graphs.resolve_node_inputs
+
+        async def revoke_during_inputs(db, scope, *args, **kwargs):
+            result = await inputs(db, scope, *args, **kwargs)
+            await db.execute(update(User).where(User.id == scope.actor_id).values(auth_version=2))
+            return result
+
+        waits = GraphWaits(self.database)
+        with (patch.object(graphs, "resolve_node_inputs", side_effect=revoke_during_inputs),
+              patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)),
+              self.assertRaises(PermissionError)):
+            await waits.advance(prepared.scope, turn.id)
+        self.assertEqual(self.calls, [])
+        async with self.database.sessions() as db:
+            self.assertIsNone(await waits.progress(db, prepared.scope.graph))
+            self.assertIsNone(await db.scalar(select(AgentGraphReservation).where(
+                AgentGraphReservation.turn_id == turn.id,
+            )))
+
     async def test_predicate_wait_revocation_after_reservation_refuses_before_read(self):
         from app.connection_authority import set_policy
         from fastapi import HTTPException
@@ -1016,6 +1222,74 @@ class HostInvocationChecks:
             self.assertEqual({row.kind for row in rows}, {"tool", "output"})
             self.assertEqual(len(rows), 2)
             self.assertGreater(next(row.settled_units for row in rows if row.kind == "output"), 0)
+
+    async def test_predicate_wait_reuses_one_transaction_local_scope_per_transaction(self):
+        from taskonaut.agent_graph_wait import GraphWaits
+
+        turn, prepared = await self.prepare_predicate_wait()
+        graphs = self.database.graphs
+        original_scope = self.database._authorize_scope
+        original_authorize = graphs.authorize
+        original_visit = graphs._authorize_visit
+        visits = 0
+        direct_scope_visits: list[int] = []
+        direct_authorize_calls: list[bool] = []
+
+        async def visit(*args, **kwargs):
+            nonlocal visits
+            visits += 1
+            return await original_visit(*args, **kwargs)
+
+        async def scope_result(*args, **kwargs):
+            caller = traceback.extract_stack(limit=2)[-2].name
+            before = visits
+            result = await original_scope(*args, **kwargs)
+            if caller == "advance":
+                direct_scope_visits.append(visits - before)
+            return result
+
+        async def authorize(*args, **kwargs):
+            if traceback.extract_stack(limit=2)[-2].name == "advance":
+                direct_authorize_calls.append(True)
+            return await original_authorize(*args, **kwargs)
+
+        with (
+            patch.object(graphs, "_authorize_visit", new=visit),
+            patch.object(self.database, "_authorize_scope", new=scope_result),
+            patch.object(graphs, "authorize", new=authorize),
+            patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)),
+        ):
+            decision = await GraphWaits(self.database).advance(prepared.scope, turn.id)
+        self.assertEqual((decision.kind, decision.result.outcome), ("complete", "satisfied"))
+        self.assertEqual(len(self.calls), 1)
+        # Each of advance's two transactions takes one transaction-local scope
+        # result whose single visit authorization includes policy verification.
+        # The former extra graphs.authorize calls at open and settlement are gone.
+        self.assertEqual(direct_scope_visits, [1, 1])
+        self.assertEqual(direct_authorize_calls, [])
+
+    async def test_predicate_wait_rechecks_live_authority_after_provider_io(self):
+        from taskonaut.agent_graph_wait import GraphWaits
+
+        turn, prepared = await self.prepare_predicate_wait()
+        original = self.service.execution.tool
+
+        async def revoke_after_read(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            async with self.database.sessions.begin() as db:
+                await db.execute(update(User).where(User.id == "actor").values(auth_version=2))
+            return result
+
+        with (
+            patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)),
+            patch.object(self.service.execution, "tool", side_effect=revoke_after_read),
+            self.assertRaises(PermissionError),
+        ):
+            await GraphWaits(self.database).advance(prepared.scope, turn.id)
+        self.assertEqual(len(self.calls), 1)
+        async with self.database.sessions() as db:
+            progress = await GraphWaits(self.database).progress(db, prepared.scope.graph)
+        self.assertNotEqual(progress.state, "satisfied")
 
     async def test_agent_connector_uses_one_retained_invocation(self):
         from pydantic_ai import RunContext
@@ -1759,3 +2033,233 @@ class HostConnectorTests(HostInvocationChecks, RepositoryContextChecks, HostConn
             await self.service.execution.recover_host_result(self.scope, self.grant, "gitlab_create_merge_request", args,
                                                               host_invocation=identity)
         self.assertEqual(sum(method == "POST" for method, _, _ in self.calls), 1)
+
+
+class DeliveryCiOwnerChecksTests(HostConnectorFixture):
+    fixture_operation = "gitlab_merge_request_ci"
+    SHA = "a" * 40
+    SOURCE = "feat/ci"
+    MR_REF = "refs/merge-requests/33/head"
+    PIPELINE_ID = 100
+
+    async def install_delivery_contract(self, **overrides):
+        from taskonaut.acceptance_contracts import AdvisoryCIPolicy, DeliveryAcceptancePolicy
+        from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
+        from taskonaut.goal_models import Goal, GoalTurn
+
+        fields = {
+            "grant_id": self.grant.id, "project_id": "9876", "target_branch": "main",
+            "extra_required_checks": ("sealed-extra", "deploy-extra"),
+            "advisory_ci": AdvisoryCIPolicy(),
+        }
+        fields.update(overrides)
+        policy = DeliveryAcceptancePolicy(**fields)
+        terms = EngineeringGoalTerms(
+            version=1, allowed_targets=(f"grant:{self.grant.id}",), allowed_effects=("read",),
+            deadline=None, acceptance_phase="source", acceptance_policy=policy,
+        )
+        snapshot = GoalContractSnapshot(
+            generation=1, session_id="session", objective="Check delivery CI", terms=terms,
+        )
+        async with self.database.sessions.begin() as db:
+            db.add(Goal(
+                session_id="session", owner_id="actor", auth_version=1,
+                objective=self.database.security.seal("Check delivery CI"), status="active", generation=1,
+                model="test", connections=json.dumps([self.grant.id]), grants_key=self.scope.grants_key,
+                contract_terms=self.database.security.seal(terms.model_dump_json()),
+            ))
+            db.add(GoalTurn(
+                turn_id="turn", session_id="session", generation=1,
+                contract_snapshot=self.database.security.seal(snapshot.model_dump_json()),
+            ))
+        self.scope = replace(self.scope, goal_generation=1, goal_contract=snapshot)
+        return policy
+
+    def install_ci_route(self, jobs, triggers, *, pipeline_status="success"):
+        sha, source, ref = self.SHA, self.SOURCE, self.MR_REF
+        pipeline_value = {
+            "id": self.PIPELINE_ID, "project_id": 9876, "sha": sha, "ref": ref,
+            "source": "merge_request_event", "status": pipeline_status,
+            "web_url": "https://git.example.test/pipelines/100",
+            "updated_at": "2026-01-02T01:00:00+00:00",
+        }
+        merge_request = {
+            "id": 71, "iid": 33, "project_id": 9876, "source_project_id": 9876,
+            "target_project_id": 9876, "state": "opened", "sha": sha,
+            "source_branch": source, "target_branch": "main", "head_pipeline": pipeline_value,
+        }
+
+        def route(path, request):
+            if path == f"/projects/9876/repository/commits/{source}":
+                return httpx.Response(200, json={"id": sha})
+            if path == "/projects/9876/pipelines":
+                return httpx.Response(200, json=[pipeline_value], headers={"x-next-page": ""})
+            if path == f"/projects/9876/pipelines/{self.PIPELINE_ID}":
+                return httpx.Response(200, json=pipeline_value)
+            if path == f"/projects/9876/pipelines/{self.PIPELINE_ID}/jobs":
+                return httpx.Response(200, json=jobs, headers={"x-next-page": ""})
+            if path == f"/projects/9876/pipelines/{self.PIPELINE_ID}/trigger_jobs":
+                return httpx.Response(200, json=triggers, headers={"x-next-page": ""})
+            if path == "/projects/9876/merge_requests/33":
+                return httpx.Response(200, json=merge_request)
+            return None
+
+        self.ci_route = route
+
+    def ci_check(self, identifier, name, status, *, allow_failure=True, downstream=None, bridge=False):
+        row = {
+            "id": identifier, "name": name, "stage": "deploy" if bridge else "test", "status": status,
+            "allow_failure": allow_failure, "started_at": "2026-01-02T00:00:00+00:00",
+            "finished_at": "2026-01-02T00:01:00+00:00",
+            "pipeline": {"id": self.PIPELINE_ID, "project_id": 9876, "sha": self.SHA, "ref": self.MR_REF},
+        }
+        if bridge:
+            row["downstream_pipeline"] = downstream
+        return row
+
+    async def read_ci(self):
+        args = self.ci_arguments()
+        return await self.service.execution.tool(
+            self.scope, self.grant, "gitlab_merge_request_ci", args,
+            host_invocation=self.identity("gitlab_merge_request_ci", args),
+        )
+
+    async def test_owner_checks_ready_success_reaches_deterministic_and_wait_predicate(self):
+        jobs = [
+            self.ci_check(1, "sealed-extra", "success"),
+            self.ci_check(2, "unrelated-advisory", "failed"),
+        ]
+        triggers = [self.ci_check(
+            3, "deploy-extra", "success", bridge=True,
+            downstream={"id": 101, "project_id": 9876, "sha": self.SHA, "ref": self.MR_REF, "status": "success"},
+        )]
+        self.install_ci_route(jobs, triggers)
+        await self.install_delivery_contract()
+        result = await self.read_ci()
+        self.assertIs(result["owner_checks_ready"], True)
+        self.assertEqual(
+            (result["state"], result["complete"], result["pipeline"]["id"]),
+            ("advisory_only", True, self.PIPELINE_ID),
+        )
+        self.assertEqual(result["required"], [])
+        self.assertEqual(
+            [(row["name"], row["status"], row["allow_failure"]) for row in result["advisory"]],
+            [("sealed-extra", "success", True), ("unrelated-advisory", "failed", True),
+             ("deploy-extra", "success", True)],
+        )
+        self.assertEqual(
+            result["job_states"],
+            {"sealed-extra": {"id": 1, "status": "success"},
+             "unrelated-advisory": {"id": 2, "status": "failed"}},
+        )
+        self.assertIs(result["advisory_clear"], False)
+
+        node = DeterministicNode(
+            id="ci", label="CI", operation="gitlab_merge_request_ci", grant_id=self.grant.id,
+            inputs={key: LiteralBinding(value=value) for key, value in self.ci_arguments().items()},
+            outputs=("state", "complete", "owner_checks_ready"), outcomes=("success",),
+        )
+        projected = self.database.graphs.deterministic_result(node, result)
+        self.assertEqual(projected.outcome, "success")
+        self.assertEqual(projected.data, result)
+        from taskonaut.agent_graph_predicates import evaluate_predicate
+
+        self.assertTrue(evaluate_predicate(
+            'result["owner_checks_ready"] is True and result["complete"] is True '
+            'and result["state"] == "advisory_only"',
+            {"result": result},
+        ))
+
+    async def test_owner_checks_ready_named_failure_on_successful_pipeline_is_false(self):
+        jobs = [
+            {**self.ci_check(1, "sealed-extra", "failed"), "failure_reason": "script_failure"},
+            self.ci_check(2, "unrelated-advisory", "success"),
+        ]
+        triggers = [self.ci_check(
+            3, "deploy-extra", "success", bridge=True,
+            downstream={"id": 101, "project_id": 9876, "sha": self.SHA, "ref": self.MR_REF, "status": "success"},
+        )]
+        self.install_ci_route(jobs, triggers)
+        await self.install_delivery_contract()
+        result = await self.read_ci()
+        self.assertEqual(
+            (result["state"], result["complete"], result["owner_checks_ready"]),
+            ("advisory_only", True, False),
+        )
+        self.assertEqual(result["required"], [])
+        self.assertEqual(result["failed_required_job_ids"], [1])
+        self.assertIs(result["advisory_clear"], False)
+        self.assertEqual(
+            [(row["name"], row["status"]) for row in result["advisory"]],
+            [("sealed-extra", "failed"), ("unrelated-advisory", "success"),
+             ("deploy-extra", "success")],
+        )
+        from taskonaut.agent_graph_predicates import evaluate_predicate
+
+        self.assertFalse(evaluate_predicate(
+            'result["owner_checks_ready"] is True', {"result": result},
+        ))
+
+    async def test_only_required_script_failures_are_repairable(self):
+        jobs = [
+            {**self.ci_check(1, "sealed-extra", "failed"), "failure_reason": "runner_system_failure"},
+            {**self.ci_check(2, "unrelated", "failed"), "failure_reason": "script_failure"},
+        ]
+        self.install_ci_route(jobs, [])
+        await self.install_delivery_contract(extra_required_checks=("sealed-extra",))
+        result = await self.read_ci()
+        self.assertFalse(result["owner_checks_ready"])
+        self.assertEqual(result["failed_required_job_ids"], [])
+
+    async def test_owner_checks_ready_missing_named_check_is_false(self):
+        jobs = [{**self.ci_check(1, "sealed-extra", "failed"), "failure_reason": "script_failure"}]
+        triggers = [self.ci_check(
+            3, "deploy-extra", "success", bridge=True,
+            downstream={"id": 101, "project_id": 9876, "sha": self.SHA, "ref": self.MR_REF, "status": "failed"},
+        )]
+        self.install_ci_route(jobs, triggers)
+        await self.install_delivery_contract(extra_required_checks=("sealed-extra", "missing-extra"))
+        result = await self.read_ci()
+        self.assertEqual(result["failed_required_job_ids"], [])
+        self.assertEqual((result["state"], result["complete"], result["owner_checks_ready"]),
+                         ("advisory_only", True, False))
+
+    async def test_owner_checks_ready_requires_applicable_bound_delivery_policy(self):
+        jobs = [self.ci_check(1, "sealed-extra", "success")]
+        triggers = [self.ci_check(
+            2, "deploy-extra", "success", bridge=True,
+            downstream={"id": 101, "project_id": 9876, "sha": self.SHA, "ref": self.MR_REF, "status": "success"},
+        )]
+        self.install_ci_route(jobs, triggers)
+        ordinary = await self.read_ci()
+        self.assertEqual((ordinary["state"], ordinary["complete"], ordinary["owner_checks_ready"]),
+                         ("advisory_only", True, False))
+        await self.install_delivery_contract(target_branch="other")
+        mismatched = await self.read_ci()
+        self.assertEqual((mismatched["state"], mismatched["complete"], mismatched["owner_checks_ready"]),
+                         ("advisory_only", True, False))
+
+    async def test_empty_owner_checks_policy_is_ready_for_exact_target_even_failed_ci(self):
+        jobs = [
+            self.ci_check(1, "required-failed", "failed", allow_failure=False),
+            self.ci_check(2, "advisory-failed", "failed", allow_failure=True),
+        ]
+        self.install_ci_route(jobs, [], pipeline_status="failed")
+        await self.install_delivery_contract(extra_required_checks=(), advisory_ci=None)
+        result = await self.read_ci()
+        self.assertEqual((result["state"], result["complete"], result["owner_checks_ready"]),
+                         ("failed", True, True))
+        self.assertEqual(result["pipeline"]["status"], "failed")
+        self.assertEqual([row["name"] for row in result["required"]], ["required-failed"])
+        self.assertEqual([row["name"] for row in result["advisory"]], ["advisory-failed"])
+        self.assertIs(result["advisory_clear"], False)
+
+    async def test_empty_owner_checks_policy_is_false_on_mismatched_target(self):
+        jobs = [self.ci_check(1, "required-ok", "success", allow_failure=False)]
+        self.install_ci_route(jobs, [])
+        await self.install_delivery_contract(
+            extra_required_checks=(), advisory_ci=None, target_branch="other",
+        )
+        result = await self.read_ci()
+        self.assertEqual((result["state"], result["complete"], result["owner_checks_ready"]),
+                         ("ready", True, False))

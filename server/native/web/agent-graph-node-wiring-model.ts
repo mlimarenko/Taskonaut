@@ -79,7 +79,7 @@ export function artifactIdFor(handoff: GraphHandoff, name: string): string {
  * a dependency row from the producer; clearing the last artifact from a row
  * keeps the row as a completion-only wait.
  */
-export function connectArtifactOutput(definition: AgentGraphDefinitionOutput, artifact: GraphArtifactOutput, recipients: readonly string[]): AgentGraphDefinitionOutput {
+export function connectArtifactOutput(definition: AgentGraphDefinitionOutput, artifact: GraphArtifactOutput, recipients: readonly string[], required?: boolean): AgentGraphDefinitionOutput {
   const handoff = readGraphHandoff(definition)
   const exists = handoff.artifact_outputs.some(item => item.id === artifact.id)
   const artifact_outputs = exists
@@ -97,14 +97,25 @@ export function connectArtifactOutput(definition: AgentGraphDefinitionOutput, ar
     if (needs.some(need => need.node_id === nodeId && need.source_node_id === artifact.node_id)) continue
     needs.push({ node_id: nodeId, source_node_id: artifact.node_id, artifact_ids: [artifact.id] })
   }
-  return withGraphHandoff(definition, { artifact_outputs, needs })
+  const next = withGraphHandoff(definition, { artifact_outputs, needs })
+  if (required === undefined) return next
+  return { ...next, nodes: next.nodes.map(node => {
+    if (node.id !== artifact.node_id || node.kind !== "agent" || node.outputs.includes(artifact.id) === required) return node
+    return { ...node, outputs: required ? [...node.outputs, artifact.id] : node.outputs.filter(key => key !== artifact.id) }
+  }) }
 }
 
 /** A declaration that a dependency still names is never dropped silently. */
 export function removeArtifactOutput(definition: AgentGraphDefinitionOutput, artifactId: string): AgentGraphDefinitionOutput {
   const handoff = readGraphHandoff(definition)
   if (artifactIsUsed(handoff, artifactId)) return definition
-  return withGraphHandoff(definition, { artifact_outputs: handoff.artifact_outputs.filter(artifact => artifact.id !== artifactId) })
+  const owner = artifactById(handoff, artifactId)?.node_id
+  return {
+    ...definition,
+    artifact_outputs: handoff.artifact_outputs.filter(artifact => artifact.id !== artifactId),
+    nodes: definition.nodes.map(node => node.kind === "agent" && node.id === owner
+      ? { ...node, outputs: node.outputs.filter(key => key !== artifactId) } : node),
+  }
 }
 
 export function upsertNeed(definition: AgentGraphDefinitionOutput, need: GraphNeed): AgentGraphDefinitionOutput {
@@ -314,6 +325,7 @@ export function outcomeTargetWouldViolateCycle(definition: AgentGraphDefinitionO
 export const maxGraphEdges = 2048
 
 export const linkErrorKeys = {
+  verdict: "task.gateConflict",
   missing: "editor.linkMissing", self: "editor.linkSelf", duplicate: "editor.linkDuplicate",
   cycle: "editor.linkCycle", result: "editor.linkResult", limit: "editor.linkLimit",
   delivery: "editor.linkDelivery", lastEnd: "editor.linkLastEnd",
@@ -344,6 +356,8 @@ export function connectGraphOutcome(
   const sourceNode = nodes.get(source)
   if (!sourceNode || !nodes.has(target) || !sourceNode.outcomes.includes(outcome)) return { next: null, error: "missing" }
   if (source === target) return { next: null, error: "self" }
+  if (sourceNode.kind === "decision" && definition.nodes.some(node =>
+    node.kind === "evidence_gate" && node.deciders.includes(source) && node.id !== target)) return { next: null, error: "verdict" }
   const group = outcomeEdges(definition, source, outcome)
   if (group.some(edge => edge.target_node_id === target)) return { next: null, error: "duplicate" }
   const protectedEnd = protectedEndReason(definition, sourceNode, outcome)
@@ -436,7 +450,7 @@ export function nextOutcomeName(node: GraphNode): string {
 
 export function addNodeOutcome(definition: AgentGraphDefinitionOutput, nodeId: string, nextEdgeId: () => string = newGraphEdgeId): AgentGraphDefinitionOutput {
   const node = definition.nodes.find(item => item.id === nodeId)
-  if (!node || node.outcomes.length >= 32 || definition.edges.length >= maxGraphEdges) return definition
+  if (!node || node.kind === "decision" || node.outcomes.length >= 32 || definition.edges.length >= maxGraphEdges) return definition
   const name = nextOutcomeName(node)
   return {
     ...definition,

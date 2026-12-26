@@ -1,5 +1,5 @@
 import { useId } from "react"
-import { Braces, Check, Database, Terminal, type LucideIcon } from "lucide-react"
+import { Braces, Check, Database, Shield, Terminal, type LucideIcon } from "lucide-react"
 import bookstackMark from "./assets/connectors/bookstack.png"
 import confluenceMark from "./assets/connectors/confluence.svg"
 import glitchtipMark from "./assets/connectors/glitchtip.png"
@@ -46,6 +46,7 @@ const marks: Record<Provider, Mark> = {
   victoriametrics: { image: victoriametricsMark, monochrome: true },
   prometheus: { image: prometheusMark },
   zabbix: { image: zabbixMark },
+  wazuh: { Icon: Shield },
   bookstack: { image: bookstackMark },
   confluence: { image: confluenceMark },
 }

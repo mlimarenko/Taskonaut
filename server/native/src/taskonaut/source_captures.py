@@ -1,7 +1,5 @@
 """Host-observed provider reads, indexed by existing artifacts, never SDK history scans."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re
@@ -14,13 +12,12 @@ from uuid import UUID
 from botocore.exceptions import BotoCoreError, ClientError
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
-from pydantic import TypeAdapter
 from pydantic_ai import RunContext
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import load_only
 
 from .artifacts import SOURCE_CAPTURE_PREFIX, retained_artifact
-from .contracts import Grant, PreparedTurn, RunScope
+from .contracts import PREPARED_TURN, Grant, RunScope
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .models import Artifact, Turn, User
 from .presentation import redact
@@ -32,16 +29,19 @@ if TYPE_CHECKING:
     from .product_connector_execution import HostInvocation
     from .storage import ObjectStore
 
+SOURCE_SCOPE_CHANGED = "The captured source account or scope changed."
+
 def encoded(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
 def source_owners():
-    from app import github, gitlab, glitchtip, ironrag, planfix, sonarqube, youtrack_tools
+    from app import github, glitchtip, planfix
+    from app.integrations.catalog import INTEGRATIONS
 
     return {
-        "gitlab": gitlab, "github": github, "youtrack": youtrack_tools, "ironrag": ironrag,
-        "sonarqube": sonarqube, "glitchtip": glitchtip, "planfix": planfix,
+        **{name: spec.source for name, spec in INTEGRATIONS.items()},
+        "github": github, "glitchtip": glitchtip, "planfix": planfix,
     }
 
 
@@ -129,7 +129,7 @@ class SourceCaptures:
             try:
                 credentials = await self.connections.historical_source_credentials(grant)
             except PermissionError as error:
-                raise HTTPException(403, "The captured source account or scope changed.") from error
+                raise HTTPException(403, SOURCE_SCOPE_CHANGED) from error
             return credential_secrets(credentials)
         return credential_secrets(await self.connections.saved_source_credentials(grant))
 
@@ -290,7 +290,7 @@ class SourceCaptures:
                 grant = await self.connections.historical_source_grant(
                     authority["grant_id"], authority["grant_revision"], authority["policy"])
                 if grant is None:
-                    raise HTTPException(403, "The captured source account or scope changed.")
+                    raise HTTPException(403, SOURCE_SCOPE_CHANGED)
             else:
                 grants = await database.resolve_grants(
                     db, reader.id, [authority["grant_id"]],
@@ -299,7 +299,7 @@ class SourceCaptures:
                 grant, = grants
             if (grant.id != authority["grant_id"] or grant.revision != authority["grant_revision"]
                     or grant.policy != authority["policy"]):
-                raise HTTPException(403, "The captured source account or scope changed.")
+                raise HTTPException(403, SOURCE_SCOPE_CHANGED)
         if not credentials:
             return []
         from .settings import gateway_secret_values
@@ -319,7 +319,7 @@ class SourceCaptures:
             resolved = await self.connections.historical_source_grant(
                 expected.id, expected.revision, expected.policy)
             if resolved is None:
-                raise HTTPException(403, "The captured source account or scope changed.")
+                raise HTTPException(403, SOURCE_SCOPE_CHANGED)
             grants.append(resolved)
         return sorted(grants, key=lambda grant: grant.id)
 
@@ -336,21 +336,21 @@ class SourceCaptures:
                     or viewer.auth_version != reader.auth_version or current.preparation is None):
                 raise HTTPException(403, "This retained source is not available to this requester.")
             session = await database.execution_session(db, current.session_id, reader)
-            saved = TypeAdapter(PreparedTurn).validate_json(database.security.unseal(current.preparation)).scope
+            saved = PREPARED_TURN.validate_json(database.security.unseal(current.preparation)).scope
             if (saved.turn_id, saved.session_id, saved.actor_id) != (current.id, current.session_id, reader.id):
                 raise HTTPException(403, "The source's original admission is unavailable.")
             await database._check_product_turn(db, current, saved.product_grant)
             grants = await self._scope_grants(db, saved, session)
             if [(g.id, g.revision, g.policy) for g in grants] != [(g.id, g.revision, g.policy) for g in saved.grants]:
-                raise HTTPException(403, "The captured source account or scope changed.")
+                raise HTTPException(403, SOURCE_SCOPE_CHANGED)
             return saved
 
     async def fallback_scope(self, source: Turn, reader: User, tool_name: str) -> tuple[str, list[str]] | None:
         """Authorize/redact legacy payloads using an exact admitted catalog binding."""
         if source.preparation is None:
             return None
-        saved = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(source.preparation)).scope
-        owned = [operation for owner in source_owners().values() for operation in owner.SOURCE_KINDS]
+        saved = PREPARED_TURN.validate_json(self.database.security.unseal(source.preparation)).scope
+        owned = [*owner.SOURCE_KINDS for owner in source_owners().values()]
         operations = [*owned, *RETIRED_SOURCE_OPERATIONS]
         for grant in saved.grants:
             for operation in operations:

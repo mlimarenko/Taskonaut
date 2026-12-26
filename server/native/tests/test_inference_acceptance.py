@@ -6,7 +6,6 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import patch
 from uuid import uuid4
 
 from pydantic import ConfigDict, ValidationError, create_model

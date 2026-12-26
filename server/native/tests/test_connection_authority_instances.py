@@ -401,3 +401,36 @@ class ConnectionInstances(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ConnectorError, "different account"):
             await self.connectors.credentials(instance_id)
         self.assertTrue(self.connectors.connection_revision(instance_id) == current["encrypted"])
+
+    async def test_preloaded_row_keeps_expiry_refresh_and_generation_rechecks(self):
+        instance_id = self.draft("linear", "Team")
+        self.connect(instance_id, {
+            "access_token": "synthetic-before", "refresh_token": "synthetic-refresh",
+            "expires_at": 1,
+        }, "Expiring")
+        captured = connection_row(self.store, instance_id)
+        exchanged = []
+
+        async def rotated(provider, *, refresh_token, base_url=None):
+            exchanged.append((provider, refresh_token))
+            return {
+                "access_token": "synthetic-after", "refresh_token": "synthetic-refresh-next",
+                "expires_at": 1,
+            }
+
+        self.connectors.exchange = rotated
+        fresh = await self.connectors.credentials(instance_id, row=captured)
+        self.assertEqual(fresh["access_token"], "synthetic-after")
+        self.assertEqual(exchanged, [("linear", "synthetic-refresh")])
+        current = connection_row(self.store, instance_id)
+        self.assertEqual(current["generation"], captured["generation"])
+        self.assertNotEqual(current["encrypted"], captured["encrypted"])
+
+        self.connect(instance_id, {
+            "access_token": "synthetic-newer", "refresh_token": "synthetic-refresh-newer",
+            "expires_at": 1,
+        }, "Replaced")
+        with self.assertRaises(ConnectorError) as rejected:
+            await self.connectors.credentials(instance_id, row=current)
+        self.assertEqual(rejected.exception.code, "access_changed")
+        self.assertEqual(len(exchanged), 1)

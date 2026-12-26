@@ -37,7 +37,20 @@ const artifactTypeLabel = {
 const nodeName = (nodes: readonly Node[], nodeId: string) => nodes.find(node => node.id === nodeId)?.label ?? nodeId
 const namesOf = (nodes: readonly Node[], ids: readonly string[]) => ids.map(id => nodeName(nodes, id)).join(", ")
 
-export function NodeDataPanel({ definition, nodeId, onChange, disabled = false }: AgentGraphNodeWiringProps) {
+function formatRecipients(nodes: readonly Node[], ids: readonly string[], moreLabel: (count: number) => string) {
+  if (!ids.length) return null
+  const names = ids.map(id => nodeName(nodes, id))
+  if (names.length <= 2) return { text: `→ ${names.join(", ")}`, title: undefined }
+  return { text: `→ ${names.slice(0, 2).join(", ")} ${moreLabel(names.length - 2)}`, title: names.join(", ") }
+}
+
+export function NodeDataPanel({ definition, nodeId, onChange, disabled = false, section = "both", title, extraAction, empty, children }: AgentGraphNodeWiringProps & {
+  section?: "inputs" | "outputs" | "both"
+  title?: string
+  extraAction?: React.ReactNode
+  empty?: React.ReactNode
+  children?: React.ReactNode
+}) {
   const { t } = useI18n()
   const node = definition.nodes.find(item => item.id === nodeId)
   const [editing, setEditing] = useState<{ kind: "artifact"; id: string } | { kind: "need"; sourceId: string } | null>(null)
@@ -52,23 +65,29 @@ export function NodeDataPanel({ definition, nodeId, onChange, disabled = false }
   const needs = needsOf(handoff, node.id)
   const canAddArtifact = !disabled && artifacts.length < 512
   const canAddNeed = !disabled && needs.length < 512
-  const sourceOptions = definition.nodes.filter(item => item.id !== node.id &&
+  const sourceOptions = section === "outputs" ? [] : definition.nodes.filter(item => item.id !== node.id &&
+    (!needs.some(need => need.source_node_id === item.id) || (editing?.kind === "need" && editing.sourceId === item.id)) &&
     !needWouldViolateCycle(definition, { node_id: node.id, source_node_id: item.id, artifact_ids: [] }))
-  const cycle = !sourceOptions.length && definition.nodes.length > 1 ? findGraphCycle(definition) : null
+  const cycle = section !== "outputs" && !sourceOptions.length && definition.nodes.length > 1 ? findGraphCycle(definition) : null
   const unavailableReason = sourceOptions.length > 0 ? null
     : definition.nodes.length === 1 ? t("graphFields.needNoBlocks")
     : cycle ? t("graphFields.needExistingCycle", { path: cycle.map(id => nodeName(definition.nodes, id)).join(" → ") })
     : t("graphFields.needNoSource")
+  const hasChildren = React.Children.count(children) > 0
   return <>
     <div className="agent-graph-wiring">
-      <section ref={dependencies} className="agent-graph-wiring-section" aria-label={t("graphFields.dependsOn")}>
+      {section !== "outputs" && <section ref={dependencies} className="agent-graph-wiring-section" aria-label={title ?? t("graphFields.dependsOn")}>
         <div className="agent-graph-wiring-head">
-          <h3>{t("graphFields.dependsOn")}</h3>
-          {!unavailableReason && <Button type="button" variant="outline" size="sm" disabled={!canAddNeed} onClick={() => setEditing({ kind: "need", sourceId: "" })}>
-            <Plus />{t("graphFields.linkBlock")}
-          </Button>}
+          <h3>{title ?? t("graphFields.dependsOn")}</h3>
+          <div className="agent-graph-wiring-head-actions">
+            {extraAction}
+            {!unavailableReason && <Button type="button" variant="outline" size="sm" disabled={!canAddNeed} onClick={() => setEditing({ kind: "need", sourceId: "" })}>
+              <Plus />{t("graphFields.linkBlock")}
+            </Button>}
+          </div>
         </div>
-        {needs.length
+        {children}
+        {needs.length > 0
           ? <ul className="agent-graph-wiring-list">{needs.map(need => {
             const names = need.artifact_ids.map(id => artifactById(handoff, id)?.name ?? id)
             return <li key={need.source_node_id}>
@@ -81,36 +100,44 @@ export function NodeDataPanel({ definition, nodeId, onChange, disabled = false }
                 disabled={disabled} onClick={() => setEditing({ kind: "need", sourceId: need.source_node_id })}><Pencil /></Button>
             </li>
           })}</ul>
-          : <p className="agent-graph-wiring-empty">{unavailableReason ?? t("graphFields.noDependencies")}</p>}
-      </section>
-      <section ref={outputs} className="agent-graph-wiring-section" aria-label={t("graphFields.outputArtifacts")}>
+          : !hasChildren && (section === "both"
+            ? <p className="agent-graph-wiring-empty">{unavailableReason ?? t("graphFields.noDependencies")}</p>
+            : empty)}
+      </section>}
+      {section !== "inputs" && <section ref={outputs} className="agent-graph-wiring-section" aria-label={title ?? t("graphFields.outputArtifacts")}>
         <div className="agent-graph-wiring-head">
-          <h3>{t("graphFields.outputArtifacts")}</h3>
-          <Button type="button" variant="outline" size="sm" disabled={!canAddArtifact} onClick={() => setEditing({ kind: "artifact", id: "" })}>
-            <Plus />{t("graphFields.addArtifact")}
-          </Button>
+          <h3>{title ?? t("graphFields.outputArtifacts")}</h3>
+          <div className="agent-graph-wiring-head-actions">
+            <Button type="button" variant="outline" size="sm" disabled={!canAddArtifact} onClick={() => setEditing({ kind: "artifact", id: "" })}>
+              <Plus />{section === "outputs" ? t("task.artifactShort") : t("graphFields.addArtifact")}
+            </Button>
+            {extraAction}
+          </div>
         </div>
-        {artifacts.length
-          ? <ul className="agent-graph-wiring-list">{artifacts.map(artifact => {
-            const consumers = artifactConsumers(handoff, artifact.id)
-            return <li key={artifact.id}>
-              <div className="agent-graph-wiring-record">
-                <div className="agent-graph-wiring-name">
-                  <strong>{artifact.name}</strong>
-                  <small>{t(artifactTypeLabel[artifact.type])}</small>
-                  <code>{artifact.id}</code>
-                </div>
-                <p className="agent-graph-wiring-meta">{consumers.length
-                  ? t("graphFields.receivedBy", { names: namesOf(definition.nodes, consumers) })
-                  : t("graphFields.staysWithBlock")}</p>
+        {artifacts.length > 0 && <ul className="agent-graph-wiring-list">{artifacts.map(artifact => {
+          const consumers = artifactConsumers(handoff, artifact.id)
+          const recipients = formatRecipients(definition.nodes, consumers, count => t("task.moreRecipients", { count }))
+          return <li key={artifact.id}>
+            <div className="agent-graph-wiring-record">
+              <div className="agent-graph-wiring-name">
+                <strong>{artifact.name}</strong>
+                <span className="agent-graph-chip">{t(artifactTypeLabel[artifact.type])}</span>
+                {node.outputs.includes(artifact.id) && <span className="agent-graph-chip agent-graph-chip-required">{t("task.required")}</span>}
               </div>
-              <Button type="button" variant="ghost" size="icon-sm" className="agent-graph-wiring-edit"
-                data-record={artifact.id} aria-label={t("graphFields.editArtifact", { name: artifact.name })}
-                disabled={disabled} onClick={() => setEditing({ kind: "artifact", id: artifact.id })}><Pencil /></Button>
-            </li>
-          })}</ul>
-          : <p className="agent-graph-wiring-empty">{t("graphFields.noArtifacts")}</p>}
-      </section>
+              {recipients
+                ? <p className="agent-graph-wiring-meta" title={recipients.title}>{recipients.text}</p>
+                : section === "both" && <p className="agent-graph-wiring-meta">{t("graphFields.staysWithBlock")}</p>}
+            </div>
+            <Button type="button" variant="ghost" size="icon-sm" className="agent-graph-wiring-edit"
+              data-record={artifact.id} aria-label={t("graphFields.editArtifact", { name: artifact.name })}
+              disabled={disabled} onClick={() => setEditing({ kind: "artifact", id: artifact.id })}><Pencil /></Button>
+          </li>
+        })}</ul>}
+        {children}
+        {!artifacts.length && !hasChildren && (section === "both"
+          ? <p className="agent-graph-wiring-empty">{t("graphFields.noArtifacts")}</p>
+          : empty)}
+      </section>}
     </div>
     {editing?.kind === "artifact" && <ArtifactDialog key={`artifact:${editing.id}`} definition={definition} node={node} section={outputs}
       handoff={handoff} artifact={artifactById(handoff, editing.id) ?? null} disabled={disabled}
@@ -188,6 +215,7 @@ function ArtifactDialog({ definition, node, handoff, artifact, onChange, onClose
   const [type, setType] = useState<ArtifactType>(artifact?.type ?? "file")
   const [handoffId, setHandoffId] = useState(artifact?.id ?? "")
   const [editedId, setEditedId] = useState(artifact !== null)
+  const [required, setRequired] = useState(artifact ? node.outputs.includes(artifact.id) : node.outputs.length < 64)
   const [recipients, setRecipients] = useState<string[]>(() => artifact ? artifactConsumers(handoff, artifact.id) : [])
   const [error, setError] = useState<{ field: "name" | "id" | "recipients"; message: string } | null>(null)
   useFieldErrorFocus(error?.field === "name" ? nameField : error?.field === "id" ? idField : null, error)
@@ -211,11 +239,11 @@ function ArtifactDialog({ definition, node, handoff, artifact, onChange, onClose
     if (!trimmed) return setError({ field: "name", message: t("graphFields.artifactNameRequired") })
     if (artifactNameTaken(handoff, node.id, trimmed, artifact?.id)) return setError({ field: "name", message: t("graphFields.artifactDuplicateName") })
     if (!isGraphId(targetId)) return setError({ field: "id", message: t("graphFields.invalidIdentifier") })
-    if (!artifact && handoff.artifact_outputs.some(item => item.id === targetId)) return setError({ field: "id", message: t("graphFields.artifactIdTaken") })
+    if (!artifact && (node.outputs.includes(targetId) || handoff.artifact_outputs.some(item => item.id === targetId))) return setError({ field: "id", message: t("graphFields.artifactIdTaken") })
     const next = { id: targetId, node_id: node.id, name: trimmed, type }
     if (artifactOutputWouldViolateCycle(definition, next, recipients)) return setError({ field: "recipients", message: t("graphFields.artifactCycle") })
     focus.record.current = targetId
-    onChange(connectArtifactOutput(definition, next, recipients))
+    onChange(connectArtifactOutput(definition, next, recipients, node.kind === "agent" ? required : undefined))
     onClose()
   }
 
@@ -238,10 +266,18 @@ function ArtifactDialog({ definition, node, handoff, artifact, onChange, onClose
             </Select>
           }</Field>
         </div>
-        <TextField ref={idField} label={t("graphFields.artifactHandoffId")} value={targetId} required readOnly={artifact !== null}
+        {node.kind === "agent" && <label className="agent-graph-wiring-choice">
+          <Checkbox checked={required} disabled={disabled || (node.outputs.length >= 64 && !node.outputs.includes(targetId))}
+            onChange={event => setRequired(event.target.checked)} />
+          {t("task.require")}
+        </label>}
+        <details className="agent-graph-disclosure" open={error?.field === "id" || undefined}>
+          <summary>{t("graphFields.artifactHandoffId")} · {targetId}</summary>
+          <TextField ref={idField} label={t("graphFields.artifactHandoffId")} value={targetId} required readOnly={artifact !== null}
           disabled={disabled} pattern={graphIdentifierPattern} maxLength={64} description={t("graphFields.artifactHandoffIdHelp")}
           error={error?.field === "id" && error.message}
           onChange={event => { setHandoffId(event.target.value); setEditedId(true); if (error?.field === "id") setError(null) }} />
+        </details>
         <fieldset className="agent-graph-wiring-options" disabled={disabled}>
           <legend>{t("graphFields.artifactRecipients")}</legend>
           <p className="ns-field-hint">{t("graphFields.artifactRecipientsHelp")}</p>
@@ -256,7 +292,7 @@ function ArtifactDialog({ definition, node, handoff, artifact, onChange, onClose
             })
             : <p className="agent-graph-wiring-empty">{t("graphFields.needNoBlocks")}</p>}
         </fieldset>
-        {consumers.length > 0 && <p className="agent-graph-wiring-error" role="alert">
+        {consumers.length > 0 && <p className="ns-field-hint">
           {t("graphFields.artifactInUse", { names: namesOf(definition.nodes, consumers) })}
         </p>}
         {error?.field === "recipients" && <p className="agent-graph-wiring-error" role="alert">{error.message}</p>}
@@ -405,7 +441,7 @@ export function NodeTransitionsPanel({ definition, nodeId, onChange, disabled = 
     setEditing(next.nodes.find(item => item.id === node.id)?.outcomes.at(-1) ?? null)
   }
   return <div className="agent-graph-wiring">
-    <p className="ns-muted">{t("editor.transitionsHelp")}</p>
+    <h3>{t("task.where")}</h3>
     <div className="agent-graph-wiring-routes" ref={routes}>
       {node.outcomes.map((outcome, index) => {
         const state = outcomeTransitionState(definition, node.id, outcome)
@@ -423,7 +459,7 @@ export function NodeTransitionsPanel({ definition, nodeId, onChange, disabled = 
           <button type="button" className="agent-graph-wiring-route" aria-expanded={open}
             data-outcome-row={outcome} disabled={disabled || pending}
             onClick={() => { setFocusTargetNonce(0); setEditing(open ? null : outcome) }}>
-            <code>{outcome}</code>
+            <span className="agent-graph-route-outcome">{outcome}</span>
             <span className="agent-graph-wiring-arrow" aria-hidden="true">→</span>
             <OutcomeDestination definition={definition} nodeId={node.id} outcome={outcome} />
             {unconfigured && !open
@@ -543,7 +579,6 @@ function RouteEditor({ definition, node, outcome, onChange, onClose, onEscape, d
     {protectedEnd && <p className="ns-field-hint">{t(linkErrorKeys[protectedEnd])}</p>}
     {direction === "steps" && <fieldset className="agent-graph-wiring-options" disabled={disabled}>
       <legend>{t("editor.nextBlocks")}</legend>
-      <p className="ns-field-hint">{t("editor.nextBlocksHelp")}</p>
       {candidates.length > 8 && <ProductListSearch search={search} label={t("editor.searchBlock")}
         placeholder={t("editor.searchBlock")} inputProps={{ disabled: disabled || removal.confirming }} />}
       {shown.map(item => {
@@ -551,7 +586,7 @@ function RouteEditor({ definition, node, outcome, onChange, onClose, onEscape, d
         const blocked = !selected && outcomeTargetWouldViolateCycle(definition, node.id, outcome, [...targets, item.id])
         return <label className="agent-graph-wiring-choice" key={item.id} title={blocked ? t("editor.outcomeCycle") : undefined}>
           <Checkbox checked={selected} disabled={disabled || blocked} onChange={event => toggle(item.id, event.target.checked)} />
-          <span>{item.label}<small>{item.id}</small>{blocked && <small>{t("editor.outcomeCycle")}</small>}</span>
+          <span>{item.label || item.id}{blocked && <small>{t("editor.outcomeCycle")}</small>}</span>
         </label>
       })}
       {shown.length === 0 && <p className="agent-graph-wiring-empty" role="status">{t("editor.noBlockMatch")}</p>}

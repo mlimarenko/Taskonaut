@@ -1,7 +1,5 @@
 """Immutable encrypted objects used by artifacts and Temporal payload offloading."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import os

@@ -1,13 +1,13 @@
-# Supplied by the workspace toolchain matrix. Server qualification uses Python 3.13.
+# Supplied by the workspace toolchain matrix. Server qualification uses Python 3.15.3.
 ARG TASKONAUT_PYTHON_BASE_IMAGE
 ARG TASKONAUT_UV_IMAGE
 ARG TASKONAUT_RUST_IMAGE
 FROM ${TASKONAUT_UV_IMAGE} AS uv-source
 FROM ${TASKONAUT_RUST_IMAGE} AS rust-source
-FROM node:22-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392 AS ui
-# The release version is part of the footer and of the update comparison.
-ARG VERSION=""
-ENV VITE_APP_VERSION=${VERSION}
+FROM node:26.15.1-bookworm-slim AS ui
+RUN test "$(node --version)" = "v26.15.1" \
+    && npm install --global --no-fund --no-audit npm@12.2.3 \
+    && test "$(npm --version)" = "12.2.3"
 WORKDIR /build/server
 COPY server/package.json server/package-lock.json ./
 RUN npm ci
@@ -15,11 +15,15 @@ COPY server/tsconfig.json ./
 COPY server/frontend ./frontend
 COPY server/native/web ./native/web
 COPY server/scripts ./scripts
+# Only the compiled UI depends on the release version, not npm ci.
+ARG VERSION=""
+ENV VITE_APP_VERSION=${VERSION}
 RUN npm run build
 
 FROM ${TASKONAUT_PYTHON_BASE_IMAGE} AS python-base
 ARG TASKONAUT_PYTHON_BASE_IMAGE
-RUN printf '%s\n' "$TASKONAUT_PYTHON_BASE_IMAGE" | grep -Eq '@sha256:[0-9a-f]{64}$'
+RUN printf '%s\n' "$TASKONAUT_PYTHON_BASE_IMAGE" | grep -Eq ':3\.15\.3-slim-trixie$'
+RUN test "$(/usr/local/bin/python3 -I -c 'import platform; print(platform.python_version())')" = "3.15.3"
 RUN sed -i 's|^URIs: http://deb.debian.org/|URIs: https://deb.debian.org/|' /etc/apt/sources.list.d/debian.sources \
     && apt-get update --error-on=any && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends git ca-certificates \
@@ -29,10 +33,12 @@ WORKDIR /app
 FROM python-base AS native-build
 ARG TASKONAUT_UV_IMAGE
 ARG TASKONAUT_RUST_IMAGE
-RUN test "$(printf '%s\n' "$TASKONAUT_UV_IMAGE" "$TASKONAUT_RUST_IMAGE" | grep -Ec '@sha256:[0-9a-f]{64}$')" -eq 2
 COPY --from=rust-source /usr/local/cargo /usr/local/cargo
 COPY --from=rust-source /usr/local/rustup /usr/local/rustup
 ENV CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup RUSTUP_AUTO_INSTALL=0 PATH="/usr/local/cargo/bin:${PATH}"
+RUN test "$(printf '%s\n' "$TASKONAUT_UV_IMAGE" | grep -Ec ':0\.14\.0$')" -eq 1 \
+    && test "$(printf '%s\n' "$TASKONAUT_RUST_IMAGE" | grep -Ec ':6\.0\.15_rust-1\.101$')" -eq 1 \
+    && test "$(rustc --version | awk '{print $2}')" = "1.101.0"
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
 
 FROM native-build AS dependencies
@@ -40,10 +46,13 @@ COPY pyproject.toml uv.lock ./
 COPY server/native/pyproject.toml ./server/native/
 # Propagate the approved owner's installed default into vendored build backends;
 # a dependency's floating rust-toolchain.toml must not initiate a channel install.
+# The product uses OpenAI/LiteLLM only; omit the optional Anthropic SDK from the
+# runtime image (it is not imported and its docstring triggers Trivy secret scans).
 RUN --mount=type=bind,from=uv-source,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,target=/root/.cache/uv \
+    test "$(uv --version | awk '{print $2}')" = "0.14.0" && \
     toolchain="$(rustup default)" && \
-    rustup run "${toolchain%% *}" uv sync --frozen --no-dev --no-install-workspace --package taskonaut-pydantic
+    rustup run "${toolchain%% *}" uv sync --frozen --no-dev --no-install-workspace --package taskonaut-pydantic --no-install-package anthropic
 
 FROM python-base AS server
 # Patch the shipped decoder without invalidating the native dependency build.
@@ -60,7 +69,7 @@ COPY --chmod=a+rX server/app ./server/app
 COPY --chmod=a+rX server/native/src ./server/native/src
 COPY --chmod=a+rX --from=ui /build/server/native/src/taskonaut/static ./server/native/src/taskonaut/static
 COPY --chmod=a+rX server/native/skills ./server/native/skills
-COPY --chmod=0644 server/native/instructions.md server/native/desktop.py server/native/browser_guest.py server/native/browser_driver.py server/native/ocu_guest.py server/native/hatch_build.py ./server/native/
+COPY --chmod=0644 server/native/instructions.md server/native/desktop.py server/native/browser_guest.py server/native/browser_driver.py server/native/ocu_guest.py server/native/code_intelligence.py server/native/hatch_build.py ./server/native/
 COPY --chmod=0644 server/LICENSE server/UPSTREAM.toml ./server/
 COPY --chmod=a+rX server/frontend/components/ui/LICENSE ./server/frontend/components/ui/LICENSE
 # Package installation needs uv, but the serving runtime needs neither the
@@ -68,7 +77,8 @@ COPY --chmod=a+rX server/frontend/components/ui/LICENSE ./server/frontend/compon
 # The serving process also has no use for the base interpreter's pip bootstrap.
 RUN --mount=type=bind,from=uv-source,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,target=/root/.cache/uv \
-    umask 022 && uv sync --frozen --no-dev --no-editable --package taskonaut-pydantic \
+    test "$(uv --version | awk '{print $2}')" = "0.14.0" && \
+    umask 022 && uv sync --frozen --no-dev --no-editable --package taskonaut-pydantic --no-install-package anthropic \
     && /usr/local/bin/python3 -I -m pip --isolated --disable-pip-version-check uninstall --yes pip \
     && /usr/local/bin/python3 -I -c "import shutil, sysconfig; from pathlib import Path; paths = (Path(sysconfig.get_path('stdlib')) / 'ensurepip', Path(sysconfig.get_path('purelib')) / 'pip'); [shutil.rmtree(path) for path in paths if path.exists()]"
 COPY --chmod=0644 server/render_start.py server/docker_start.py server/docker_healthcheck.py ./

@@ -4,6 +4,7 @@ import test from "node:test"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import type { AgentGraphDefinitionOutput, SubworkflowNodeOutput } from "./generated/api"
+import { BackgroundReadProvider } from "./background-read-state"
 import { setLocale } from "./i18n"
 
 registerHooks({ load(url, context, nextLoad) {
@@ -43,7 +44,9 @@ test("unpinned subprocess cannot open and explains why", () => {
 })
 
 test("viewer starts in a read-only loading state for the requested revision", () => {
-  const html = renderToStaticMarkup(<SubworkflowViewer node={child} parent={parent} models={[]} grants={[]} onBack={() => {}} onParentSelect={() => {}} />)
+  const html = renderToStaticMarkup(<BackgroundReadProvider>
+    <SubworkflowViewer node={child} parent={parent} models={[]} grants={[]} onBack={() => {}} onParentSelect={() => {}} />
+  </BackgroundReadProvider>)
   assert.match(html, /review · r3/)
   assert.match(html, /Read-only subprocess/)
   assert.match(html, /Loading subprocess/)

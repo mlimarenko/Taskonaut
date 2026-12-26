@@ -4,9 +4,9 @@ import { Label } from "@/components/ui/label"
 import { Button, Checkbox } from "@/components/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type { AgentGraphDefinitionOutput, ConnectionView } from "./generated/api"
-import { EventFields, TimingFields } from "./product-automations"
+import { EventFields, TimingFields } from "./automation-trigger-fields"
 import { automationTiming } from "./automation-helpers.js"
-import { connectionProviderLabel } from "./connection-instances"
+import { connectionCaption, connectionProviderLabel } from "./connection-instances"
 import { useI18n } from "./i18n"
 import {
   addGraphEntry, changeEntryKind, defaultEvent, duplicateEntryIds, entryConnection, entryKindLabelKeys, eventConnections, eventLabel,
@@ -27,7 +27,7 @@ function webhookEvent() {
 function sourceName(entry: GraphEntry, connection: ConnectionView | undefined, t: Translate): string {
   if (entry.kind !== "event") return t(entryKindLabelKeys[entry.kind])
   if (entry.event?.provider === "webhook") return t("automation.sourceWebhook")
-  return connection ? `${connection.name} · ${connectionProviderLabel(connection.kind)}` : t("graphInputs.connectionMissing", { id: entry.connection_id || "—" })
+  return connection ? connectionCaption(connection.name, connection.kind) : t("graphInputs.connectionMissing", { id: entry.connection_id || "—" })
 }
 
 function description(entry: GraphEntry, connection: ConnectionView | undefined, eventChoices: GraphEventChoices, t: Translate): string {
@@ -138,7 +138,7 @@ export function GraphInputsPanel({ definition, onChange, disabled = false, conne
                   <SelectContent>
                     <SelectItem value="webhook">{t("automation.sourceWebhook")}</SelectItem>
                     {entry.connection_id && !connection && <SelectItem value={entry.connection_id}>{t("graphInputs.connectionMissing", { id: entry.connection_id })}</SelectItem>}
-                    {instances.map(item => <SelectItem key={item.id} value={item.id}>{item.name} · {connectionProviderLabel(item.kind)}</SelectItem>)}
+                    {instances.map(item => <SelectItem key={item.id} value={item.id}>{connectionCaption(item.name, item.kind)}</SelectItem>)}
                   </SelectContent>
                 </Select>
                 {entry.connection_id && !connection && <p role="alert">{t("graphInputs.connectionMissing", { id: entry.connection_id })} <a className="ns-link" href="#settings/connections">{t("settings.connections")}</a></p>}

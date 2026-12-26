@@ -32,7 +32,7 @@ from taskonaut.agent_graph_contracts import (
 from taskonaut.agent_graph_models import AgentGraphDefault, AgentGraphDraft, AgentGraphPublication
 from taskonaut.agent_graph_runtime import NodePolicy, permits
 from taskonaut.agent_graph_service import AgentGraphs
-from taskonaut.connection_catalog import connection_search
+from taskonaut.connection_catalog import ConnectionCatalog, connection_search
 from taskonaut.connection_policy import ConnectionPolicy
 from taskonaut.contracts import ExecutionContext, Grant, RunScope
 from taskonaut.database import Database
@@ -87,6 +87,21 @@ def draft_row(definition):
 
 
 class PolicyAndSearchTests(unittest.TestCase):
+    def test_catalog_key_tracks_authority_but_not_workflow_progress(self):
+        grant = Grant(id="grant1234", kind="gitlab", revision=1, credential="first")
+        ctx = RunContext(deps=RunScope("session", "turn", "actor", "model", grants=[grant]),
+                         model=FunctionModel(lambda *_: None), usage=RunUsage())
+        initial = ConnectionCatalog.key(ctx)
+        ctx.deps.history_segment += 1
+        ctx.deps.message_watches.append("watch")
+        ctx.deps.workflow_public_events = True
+        self.assertEqual(ConnectionCatalog.key(ctx), initial)
+        grant.credential = "rotated"
+        rotated = ConnectionCatalog.key(ctx)
+        self.assertNotEqual(rotated, initial)
+        grant.policy["excluded_tools"] = ["gitlab_projects"]
+        self.assertNotEqual(ConnectionCatalog.key(ctx), rotated)
+
     def test_graph_picker_exposes_only_operations_permitted_by_each_account(self):
         from taskonaut.api_views import ConnectionView
 
@@ -138,11 +153,20 @@ class PolicyAndSearchTests(unittest.TestCase):
         self.assertEqual(ranked[0], "gitlab_abcdef12_projects")
 
     def test_zero_overlap_is_bounded(self):
-        tools = [tool(f"gitlab_abcdef12_{name}", "GitLab operation.") for name in
-                 ("api_read", "projects", "merge_requests", "pipelines", "project")]
+        tools = [tool(f"gitlab_abcdef12_operation_{index}", "GitLab operation.") for index in range(100)]
+        tools += [tool("gitlab_abcdef12_projects"), tool("youtrack_abcdef12_issues")]
         ranked = connection_search(SimpleNamespace(), ["zzz"], tools)
-        self.assertLessEqual(len(ranked), 64)
-        self.assertIn("gitlab_abcdef12_projects", ranked)
+        self.assertEqual(len(ranked), 64)
+        self.assertEqual(ranked[:2], ["gitlab_abcdef12_projects", "youtrack_abcdef12_issues"])
+
+    def test_multi_query_preserves_first_matches_then_diversifies_operations(self):
+        names = [
+            "gitlab_abcdef12_projects", "gitlab_fedcba98_projects",
+            "gitlab_abcdef12_issues", "gitlab_abcdef12_project_issues",
+        ]
+        tools = [tool(name) for name in reversed(names)]
+        ranked = connection_search(SimpleNamespace(), ["issues", "projects", "issues"], tools)
+        self.assertEqual(ranked, [names[2], names[0], names[3], names[1]])
 
     def test_exact_operation_preserves_repeated_words_and_grant(self):
         read = "gitlab_abcdef12_merge_request"
@@ -739,6 +763,9 @@ class _Database:
     async def authorize_scope(self, *_args, **_kwargs):
         return None
 
+    async def _authorize_scope(self, scope, **_kwargs):
+        return [], self.graphs.node, self.graphs.policy if scope.authority_id is not None else None
+
 
 def _connector_definition(grant, operation):
     name = f"{grant.kind}_{grant.id[:8]}_{operation.removeprefix(grant.kind + '_')}"
@@ -790,7 +817,7 @@ class NodePolicyDefaultAllTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_batch_is_fresh_and_empty_batch_still_authorizes_scope(self):
         database = _Database(self.node, self.policy)
-        database.authorize_scope = AsyncMock()
+        database._authorize_scope = AsyncMock(wraps=database._authorize_scope)
         policy = NodePolicy(database)
         selected = _connector_definition(self.grant, "gitlab_projects")
         denied = _connector_definition(self.grant, "gitlab_create_commit")
@@ -799,8 +826,8 @@ class NodePolicyDefaultAllTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await policy.filter_definitions(ctx, [selected, denied]), [selected])
             self.assertEqual(await policy.filter_definitions(ctx, [selected, denied]), [selected])
             self.assertEqual(batch.await_count, 2)
-        self.assertEqual(database.authorize_scope.await_count, 2)
-        database.authorize_scope.side_effect = PermissionError("revoked")
+        self.assertEqual(database._authorize_scope.await_count, 2)
+        database._authorize_scope.side_effect = PermissionError("revoked")
         with self.assertRaises(PermissionError):
             await policy.filter_definitions(ctx, [])
 
@@ -941,9 +968,11 @@ class NodePolicyDefaultAllTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await policy.filter_definitions(self.ctx(self.scope()), [other]), [])
 
     async def test_before_tool_execute_denies_before_io(self):
+        from pydantic_ai.exceptions import ToolFailed
+
         database = _Database(self.node, self.policy)
         definition = _connector_definition(self.grant, "gitlab_create_commit")
-        with self.assertRaises(PermissionError):
+        with self.assertRaises(ToolFailed):
             await NodePolicy(database).before_tool_execute(
                 self.ctx(self.scope()), call=ToolCallPart(definition.name, {}),
                 tool_def=definition, args={},
@@ -1005,7 +1034,8 @@ class NodePolicyReadOnlyCatalogTests(unittest.IsolatedAsyncioTestCase):
         definition = _connector_definition(self.grant, "gitlab_create_commit")
         node_policy = NodePolicy(database)
         self.assertEqual(await node_policy.filter_definitions(self.ctx(self.scope()), [definition]), [])
-        with self.assertRaises(PermissionError):
+        from pydantic_ai.exceptions import ToolFailed
+        with self.assertRaises(ToolFailed):
             await node_policy.before_tool_execute(
                 self.ctx(self.scope()), call=ToolCallPart(definition.name, {}),
                 tool_def=definition, args={},

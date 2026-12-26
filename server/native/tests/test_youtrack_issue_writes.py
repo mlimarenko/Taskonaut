@@ -7,8 +7,9 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.project_connections import carried_write_consent, project_connection
-from app.youtrack_tools import SCAN_PAGE_SIZE, SCAN_PAGES, YouTrack
+from app.integrations.accounts import project_connection
+from app.project_connections import carried_write_consent
+from app.integrations.youtrack import SCAN_PAGE_SIZE, SCAN_PAGES, YouTrack
 from pydantic import ValidationError
 
 from taskonaut.connection_policy import ConnectionPolicy
@@ -100,7 +101,7 @@ class IssueWriteTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.transport = Transport()
         self.original = httpx.AsyncClient
-        patcher = patch("app.youtrack_tools.httpx.AsyncClient",
+        patcher = patch("app.integrations.youtrack.httpx.AsyncClient",
                         side_effect=lambda **kw: self.original(
                             transport=httpx.MockTransport(self.transport), **kw))
         patcher.start()
@@ -525,7 +526,7 @@ class IssueWriteTests(unittest.IsolatedAsyncioTestCase):
             return original(request)
 
         with (
-            patch("app.youtrack_tools.httpx.AsyncClient", side_effect=lambda **kw: self.original(
+            patch("app.integrations.youtrack.httpx.AsyncClient", side_effect=lambda **kw: self.original(
                 transport=httpx.MockTransport(lose_post), **kw)),
             self.assertRaises(ConnectorError) as caught,
         ):

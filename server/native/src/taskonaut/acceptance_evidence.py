@@ -1,7 +1,5 @@
 """Public presentation of current goal acceptance records, never object-store access."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 from typing import TYPE_CHECKING, Literal, get_args
@@ -16,10 +14,14 @@ from temporalio.service import RPCError
 
 from .acceptance_models import AcceptanceDispatch, AcceptanceRecord, AcceptanceSubmission
 from .acceptance_service import (
-    AcceptanceCINotification, AcceptanceCIReceipt, AcceptanceSummary,
-    PushReobservationReceipt, PushReobservationRequest,
+    AcceptanceCINotification,
+    AcceptanceCIReceipt,
+    AcceptanceSummary,
+    PushReobservationReceipt,
+    PushReobservationRequest,
 )
 from .acceptance_workflow import AcceptanceWorkflow
+from .deployment_artifact import DeploymentArtifactReceipt, DeploymentArtifactRequest, materialize
 from .goal_models import Goal
 from .models import Artifact, Delivery, Turn, User
 from .presentation import redact
@@ -35,6 +37,7 @@ EvidenceKind = Literal[
     "external_decision",
 ]
 KINDS = frozenset(get_args(EvidenceKind))
+_EVIDENCE_KIND = TypeAdapter(EvidenceKind)
 RECORD_LIMIT = 100
 
 
@@ -148,7 +151,7 @@ async def current_goal(runtime: Runtime, user: User, session_id: str) -> tuple[A
         dispatch = await db.get(AcceptanceDispatch, row.id)
         reviewer = await db.get(Turn, dispatch.reviewer_turn_id) if dispatch and dispatch.reviewer_turn_id else None
         turns = [turn, *([reviewer] if reviewer else [])]
-    secrets = [secret for source in turns for secret in progress_secrets(runtime, source)]
+    secrets = [*progress_secrets(runtime, source) for source in turns]
     return summary, turn, secrets
 
 
@@ -185,6 +188,15 @@ async def delivery_artifact_bytes(runtime: Runtime, delivery: Delivery, digest: 
 
 def routes(runtime: Runtime, actor) -> APIRouter:
     router = APIRouter()
+
+    @router.post("/api/sessions/{session_id}/goal/deployment-artifact", operation_id="materializeGoalDeploymentArtifact")
+    async def deployment_artifact(
+        session_id: str, body: DeploymentArtifactRequest, user: User = Depends(actor),
+    ) -> DeploymentArtifactReceipt:
+        try:
+            return await materialize(runtime.database.acceptance, user, session_id, body)
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from error
 
     @router.post(
         "/api/sessions/{session_id}/goal/push-reobservation",
@@ -289,7 +301,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             if start > total:
                 raise HTTPException(422, "The window starts beyond the public receipt.")
             items.append(AcceptanceEvidenceItem(
-                id=row.id, kind=TypeAdapter(EvidenceKind).validate_python(row.kind), state=state,
+                id=row.id, kind=_EVIDENCE_KIND.validate_python(row.kind), state=state,
                 text=text[start:start + limit] if text is not None else None,
                 offset=start, total_chars=total, next_offset=start + limit if start + limit < total else None,
                 revision=public_revision,

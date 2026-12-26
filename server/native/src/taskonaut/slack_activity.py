@@ -5,8 +5,6 @@ before sending: an ambiguous status is safe to retry, including clearing it afte
 restart. Message delivery receipts and their non-replayable claims stay untouched.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json

@@ -11,7 +11,19 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import PREPARE_COMMIT_OPERATION, CreateCommit, GitLab, GitLabRunProvenance, prepare_commit
+from app.integrations.gitlab import (
+    COMMIT_EDITS,
+    COMMIT_FILES,
+    PATCH_PREPARATIONS,
+    PREPARE_CI_REPAIR_OPERATION,
+    PREPARE_COMMIT_OPERATION,
+    PREPARE_REPAIR_OPERATION,
+    CreateCommit,
+    GitLab,
+    GitLabRunProvenance,
+    prepare_commit,
+    repository_file,
+)
 from pydantic import ValidationError
 
 from taskonaut.contracts import Grant, RunScope
@@ -19,6 +31,7 @@ from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
 from taskonaut.goals import Goals
 
 BASE = "a" * 40
+MOVED = "c" * 40
 INSTANCE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
 
@@ -31,13 +44,15 @@ COMMIT = "b" * 40
 class CommitTests(unittest.IsolatedAsyncioTestCase):
     async def exercise(self, *, actions=None, mode="", project_id="7", files=None, range_path=None,
                        message="Scale the sample service", provenance=None, branch=None, default="main",
-                       occupied=(), create_barrier=None, lifecycle=None, revisions=None):
+                       occupied=(), create_barrier=None, lifecycle=None, revisions=None,
+                       materialized=False, default_head=BASE, head_files=None):
         content = "replicas: 2\n"
         calls = []
         created = {}
         self.calls, self.created = calls, created
         actions = actions or [{"action": "create", "file_path": "deploy/service.yaml", "content": content}]
         credential = secrets.token_urlsafe(24)
+        head = MOVED if mode == "stale_head" else default_head
         if mode == "credential_content":
             actions = [{**actions[0], "content": credential}]
         if mode == "credential_subject":
@@ -55,23 +70,26 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
             calls.append((request.method, path))
             if path == "/projects/7":
                 return httpx.Response(200, json={"id": 7, "default_branch": default})
-            if path == f"/projects/7/repository/commits/{BASE}":
-                return httpx.Response(200, json={"id": BASE})
+            if path in {f"/projects/7/repository/commits/{BASE}", f"/projects/7/repository/commits/{MOVED}"}:
+                return httpx.Response(200, json={"id": path.rsplit("/", 1)[1]})
             if path == "/projects/7/repository/tree":
-                self.assertEqual(request.url.params["ref"], BASE)
+                self.assertEqual(request.url.params["ref"], head)
                 self.assertEqual(request.url.params["recursive"], "true")
-                return httpx.Response(200, json=[{"type": "blob", "path": "a", "mode": "100644", "id": BASE}])
+                return httpx.Response(200, json=[{"type": "blob", "path": "a", "mode": "100644", "id": head}])
             if path == "/projects/7/repository/archive.tar.gz":
-                self.assertEqual(request.url.params["sha"], BASE)
+                self.assertEqual(request.url.params["sha"], head)
                 return httpx.Response(200, content=b"source")
             if path == f"/projects/7/repository/branches/{default}":
                 if mode == "moved_during_checks" and calls.count(("GET", path)) > 1:
-                    return httpx.Response(200, json={"name": default, "commit": {"id": "c" * 40}})
-                return httpx.Response(200, json={"name": default, "commit": {"id": "c" * 40 if mode == "stale_head" else BASE}})
+                    return httpx.Response(200, json={"name": default, "commit": {"id": MOVED}})
+                return httpx.Response(200, json={"name": default, "commit": {"id": head}})
             if "/repository/branches/" in path:
                 name = path.split("/repository/branches/", 1)[1]
                 if not created and (name == branch or name in occupied):
-                    return httpx.Response(200, json={"name": name, "protected": False, "commit": {"id": BASE}})
+                    return httpx.Response(200, json={
+                        "name": name, "protected": False,
+                        "commit": {"id": MOVED if mode == "stale_repair_branch" else BASE},
+                    })
                 if not created or mode in {"unavailable_readback", "post_rejected"}:
                     if create_barrier is not None:
                         await create_barrier.wait()
@@ -87,25 +105,28 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
                     return httpx.Response(403, json={"message": "Synthetic provider refusal"})
                 if mode == "ack_mismatch":
                     return httpx.Response(201, json={
-                        "id": COMMIT, "parent_ids": [BASE], "message": "Another commit message\n",
+                        "id": COMMIT, "parent_ids": [head], "message": "Another commit message\n",
                     })
                 return httpx.Response(201, json={
-                    "id": COMMIT, "parent_ids": [BASE], "message": message + "\n",
+                    "id": COMMIT, "parent_ids": [head], "message": message + "\n",
                 })
             if path == f"/projects/7/repository/commits/{COMMIT}":
                 return httpx.Response(200, json={
-                    "id": COMMIT, "parent_ids": ["c" * 40 if mode == "wrong_parent" else BASE],
+                    "id": COMMIT, "parent_ids": [MOVED if mode == "wrong_parent" else head],
                     "message": message + "\n",
                 })
             if "/repository/files/" in path:
                 if files is not None:
                     file_path = path.split("/repository/files/", 1)[1]
                     before, after = files[file_path]
-                    if request.url.params["ref"] == BASE:
-                        raw = (f"{credential}\nold\n" if before is None else before).encode()
+                    if request.url.params["ref"] == head:
+                        raw_text = (f"{credential}\nold\n" if before is None else before)
+                        if head_files is not None and file_path in head_files:
+                            raw_text = head_files[file_path]
+                        raw = raw_text.encode()
                         response = {
                             "file_path": file_path, "last_commit_id": (revisions or {}).get(file_path, BASE),
-                            "ref": BASE, "commit_id": BASE, "blob_id": "d" * 40,
+                            "ref": head, "commit_id": head, "blob_id": "d" * 40,
                             "content_sha256": hashlib.sha256(raw).hexdigest(),
                             "content": base64.b64encode(raw).decode(), "encoding": "base64",
                             "size": len(raw),
@@ -126,12 +147,17 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
                         "file_path": file_path,
                         "content_sha256": hashlib.sha256(after.encode()).hexdigest(),
                     })
-                if request.url.params["ref"] == BASE:
-                    if actions[0]["action"] == "create" and mode != "existing_file":
+                if request.url.params["ref"] == head:
+                    if actions[0]["action"] == "create":
+                        if mode not in {"existing_file", "stale_head"}:
+                            return httpx.Response(404)
+                        return httpx.Response(200, json={"file_path": actions[0]["file_path"],
+                                                         "last_commit_id": BASE})
+                    if mode == "missing_file":
                         return httpx.Response(404)
                     return httpx.Response(200, json={
                         "file_path": actions[0]["file_path"],
-                        "last_commit_id": "c" * 40 if mode == "stale_file" else BASE,
+                        "last_commit_id": MOVED if mode == "stale_file" else BASE,
                     })
                 if actions[0]["action"] == "delete":
                     return httpx.Response(404)
@@ -149,6 +175,7 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
             "project_id": project_id, "start_sha": BASE,
             "commit_message": message,
             "branch": branch,
+            **({"host_materialized": True} if materialized else {}),
         }
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             with patch.object(adapter, "_client", return_value=client):
@@ -316,7 +343,7 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         edits = [self.exact_edit(path) for path in files]
         message = "docs(TSK-1114): Reuse the reviewed changes"
         bundle = self.prepared_bundle(edits, message=message)
-        prepared = prepare_commit(self.prepare_args(bundle))
+        prepared = prepare_commit(PREPARE_COMMIT_OPERATION, self.prepare_args(bundle))
         self.assertEqual(prepared, {
             "actions": edits, "commit_message": message,
             "title": bundle["title"], "description": bundle["description"],
@@ -381,7 +408,7 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         }
         for label, inputs in cases.items():
             with self.subTest(label=label), self.assertRaises(ConnectorError) as caught:
-                prepare_commit(inputs)
+                prepare_commit(PREPARE_COMMIT_OPERATION, inputs)
             self.assertEqual(caught.exception.code, "invalid_prepared_patch")
             self.assertIs(caught.exception.dispatched, False)
             self.assertEqual(str(caught.exception), "The prepared GitLab patch is invalid.")
@@ -390,27 +417,28 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         args = self.prepare_args(self.prepared_bundle([self.exact_edit("docs/en.md")]))
         opened = {"project_id": 7, "state": "opened", "title": "Another change",
                   "description": None, "source_branch": "feat/tsk-11140-other"}
-        unrelated = prepare_commit({**args, "open_merge_requests": [opened]})
+        unrelated = prepare_commit(PREPARE_COMMIT_OPERATION, {**args, "open_merge_requests": [opened]})
         self.assertEqual(len(unrelated["actions"]), 1)
         for matched in ({"source_branch": "feat/tsk-1114-delivery"}, {"title": "fix(TSK-1114): Existing"},
                         {"description": "Задача: TSK-1114"}):
             with self.subTest(field=next(iter(matched))), self.assertRaises(ConnectorError) as caught:
-                prepare_commit({**args, "open_merge_requests": [{**opened, **matched}]})
+                prepare_commit(PREPARE_COMMIT_OPERATION, {**args, "open_merge_requests": [{**opened, **matched}]})
             self.assertEqual(caught.exception.code, "existing_issue_merge_request")
             self.assertIs(caught.exception.dispatched, False)
 
     async def test_prepare_commit_refuses_legacy_adapter_dispatch_without_credentials(self):
         credentials = AsyncMock(side_effect=AssertionError("Credential access"))
         adapter = GitLab(SimpleNamespace(credentials=credentials))
-        with self.assertRaisesRegex(ConnectorError, "deterministic host visit") as caught:
-            await adapter_call(adapter, PREPARE_COMMIT_OPERATION, {})
-        self.assertIs(caught.exception.dispatched, False)
+        for operation in PATCH_PREPARATIONS:
+            with self.assertRaisesRegex(ConnectorError, "deterministic host visit") as caught:
+                await adapter_call(adapter, operation, {})
+            self.assertIs(caught.exception.dispatched, False)
         credentials.assert_not_awaited()
 
     async def test_exact_edits_share_one_before_image_and_one_update_per_file(self):
         files = {"first": ("éold!", "newnew!"), "second": ("old", "new")}
         edits = [self.exact_edit("first"), self.exact_edit("second"), self.exact_edit("first", anchor="é")]
-        prepared = prepare_commit(self.prepare_args(self.prepared_bundle(edits)))
+        prepared = prepare_commit(PREPARE_COMMIT_OPERATION, self.prepare_args(self.prepared_bundle(edits)))
         result = await self.exercise(actions=prepared["actions"], files=files, mode="lost_ack")
         self.assertEqual(result["id"], COMMIT)
         self.assertEqual(self.created["actions"], [
@@ -444,6 +472,36 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(caught.exception.dispatched, False)
         self.assertFalse(any(method == "POST" for method, _ in self.calls))
 
+    async def test_workspace_materialized_250k_file_commits_while_inline_cap_stays(self):
+        from taskonaut.integrations.workspace_commit import resolve_workspace_commit
+
+        body = "k" * (250 * 1024)
+        request = CreateCommit.model_validate({
+            "project_id": "7", "start_sha": BASE, "commit_message": "Update the large file",
+            "actions": [{"action": "update", "file_path": "large.txt",
+                         "workspace_path": "large.txt", "last_commit_id": BASE}],
+        })
+
+        async def read(path):
+            self.assertEqual(path, "large.txt")
+            return body.encode()
+
+        resolved = await resolve_workspace_commit(request, read)
+        self.assertEqual(resolved["actions"][0]["content"], body)
+        self.assertNotIn("workspace_path", resolved["actions"][0])
+        with self.assertRaises(ValidationError):
+            CreateCommit.model_validate({
+                "project_id": "7", "start_sha": BASE, "commit_message": "Update the large file",
+                "actions": [{"action": "update", "file_path": "large.txt",
+                             "content": body, "last_commit_id": BASE}],
+            })
+        result = await self.exercise(
+            actions=resolved["actions"], files={"large.txt": ("old", body)}, materialized=True,
+        )
+        self.assertEqual(result["id"], COMMIT)
+        self.assertEqual(self.created["actions"][0]["content"], body)
+        self.assertEqual(sum(method == "POST" for method, _ in self.calls), 1)
+
     async def test_exact_large_materialized_files_are_committed_once(self):
         for size in (215755, 387129, 500000):
             with self.subTest(size=size):
@@ -462,14 +520,36 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.created["actions"][0]["content"], files["large.md"][1])
         self.assertEqual(sum(method == "POST" for method, _ in self.calls), 1)
 
+    async def test_small_exact_edits_to_large_files_share_one_verified_commit(self):
+        bodies = {"entry": "a" * 5000, "en": "b" * 440000, "ru": "ж" * 330000}
+        files = {path: ("old" + body, "new" + body) for path, body in bodies.items()}
+        actions = [self.exact_edit(path, revision=None) for path in files]
+        result = await self.exercise(actions=actions, files=files)
+        self.assertEqual(result["id"], COMMIT)
+        self.assertEqual(self.created["actions"], [
+            {"action": "update", "file_path": path, "last_commit_id": BASE, "content": after}
+            for path, (_, after) in files.items()
+        ])
+        self.assertEqual(sum(method == "POST" for method, _ in self.calls), 1)
+
     async def test_exact_materialized_aggregate_utf8_bytes_are_bounded_before_post(self):
         files = {
-            "first": ("old" + "k" * 250000, "new" + "k" * 250000),
-            "second": ("old" + "€" * 83332, "new" + "€" * 83332),
+            "first": ("old" + "k" * 1048573, "new" + "k" * 1048573),
+            "second": ("old" + "€" * 349524, "new" + "€" * 349524),
+            "third": ("old", "new"),
         }
         with self.assertRaises(ConnectorError) as caught:
             await self.exercise(actions=[self.exact_edit(path) for path in files], files=files)
-        self.assertIn("500000 UTF-8 bytes", str(caught.exception))
+        self.assertEqual(caught.exception.code, "commit_size_limit")
+        self.assertIs(caught.exception.dispatched, False)
+        self.assertFalse(any(method == "POST" for method, _ in self.calls))
+
+    async def test_exact_update_must_fit_the_file_readback_budget(self):
+        body = "к" * 524287
+        files = {"first": ("old" + body, "new" + body)}
+        with self.assertRaises(ConnectorError) as caught:
+            await self.exercise(actions=[self.exact_edit("first")], files=files)
+        self.assertEqual(caught.exception.code, "commit_file_size_limit")
         self.assertIs(caught.exception.dispatched, False)
         self.assertFalse(any(method == "POST" for method, _ in self.calls))
 
@@ -482,6 +562,200 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         if revision is not None:
             action["last_commit_id"] = revision
         return action
+
+    @staticmethod
+    def read_range_digest(text, path, start_line, end_line):
+        raw = text.encode()
+        response = {
+            "file_path": path, "ref": BASE, "commit_id": BASE, "last_commit_id": BASE,
+            "blob_id": "d" * 40, "size": len(raw), "encoding": "base64",
+            "content": base64.b64encode(raw).decode(),
+            "content_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        read = repository_file(response, {
+            "file_path": path, "ref": BASE,
+            "ranges": [{"start_line": start_line, "end_line": end_line}],
+        }, "")
+        return read["content_ranges"][0]["range_sha256"], read["content_sha256"]
+
+    @classmethod
+    def range_edit(cls, path, before, start_line, end_line, replacement, *,
+                   revision=BASE, file_sha=True):
+        range_sha, whole_sha = cls.read_range_digest(before, path, start_line, end_line)
+        edit = {"start_line": start_line, "end_line": end_line,
+                "range_sha256": range_sha, "replacement": replacement}
+        if file_sha is True:
+            edit["file_sha256"] = whole_sha
+        elif isinstance(file_sha, str):
+            edit["file_sha256"] = file_sha
+        action = {"action": "update", "file_path": path, "replace_exact": edit}
+        if revision is not None:
+            action["last_commit_id"] = revision
+        return action
+
+    async def test_verified_ranges_replace_large_blocks_from_a_pinned_read(self):
+        files = {
+            "docs/en.md": (
+                "Header\r\nold one\r\nold two\r\n",
+                "Header\r\nnew one\r\nnew two\r\n",
+            ),
+            "docs/ru.md": (
+                "До\nold\nПосле",
+                "До\nновый\nПосле",
+            ),
+        }
+        actions = [
+            self.range_edit("docs/en.md", files["docs/en.md"][0], 2, 3,
+                            "new one\r\nnew two\r\n", revision=None, file_sha=True),
+            self.range_edit("docs/ru.md", files["docs/ru.md"][0], 2, 2,
+                            "новый\n", revision=BASE, file_sha=False),
+        ]
+        result = await self.exercise(actions=actions, files=files)
+        self.assertEqual(result["id"], COMMIT)
+        self.assertEqual(self.created["actions"], [
+            {"action": "update", "file_path": path, "last_commit_id": BASE, "content": after}
+            for path, (_, after) in files.items()
+        ])
+        post = self.calls.index(("POST", "/projects/7/repository/commits"))
+        self.assertEqual(sum(method == "GET" and "/repository/files/" in path for method, path in self.calls[:post]), 2)
+        self.assertEqual(sum(method == "POST" for method, _ in self.calls), 1)
+
+    async def test_large_range_replacement_does_not_repeat_old_text(self):
+        old = ("old block " * 560)
+        before = "keep\n" + old + "\nend"
+        after = "keep\nnew block\nend"
+        action = self.range_edit("docs/large.md", before, 2, 2, "new block\n", revision=None)
+        self.assertNotIn(old, json.dumps(action))
+        result = await self.exercise(actions=[action], files={"docs/large.md": (before, after)})
+        self.assertEqual(result["id"], COMMIT)
+        self.assertEqual(self.created["actions"], [
+            {"action": "update", "file_path": "docs/large.md", "last_commit_id": BASE, "content": after},
+        ])
+        self.assertEqual(sum(method == "POST" for method, _ in self.calls), 1)
+
+    async def test_range_and_anchor_edits_apply_together_once_in_any_order(self):
+        before = "a\r\nb\r\nc\r\nd"
+        after = "A\r\nB\r\nC\r\nD"
+        actions = [
+            self.range_edit("docs/mixed.md", before, 3, 4, "C\r\nD", revision=BASE),
+            self.exact_edit("docs/mixed.md", anchor="b\r\n", replacement="B\r\n"),
+            self.range_edit("docs/mixed.md", before, 1, 1, "A\r\n", revision=BASE),
+        ]
+        result = await self.exercise(actions=actions, files={"docs/mixed.md": (before, after)})
+        self.assertEqual(result["id"], COMMIT)
+        self.assertEqual(self.created["actions"], [
+            {"action": "update", "file_path": "docs/mixed.md", "last_commit_id": BASE, "content": after},
+        ])
+        post = self.calls.index(("POST", "/projects/7/repository/commits"))
+        self.assertEqual(
+            sum(method == "GET" and "/repository/files/" in path for method, path in self.calls[:post]), 1,
+        )
+        self.assertEqual(sum(method == "POST" for method, _ in self.calls), 1)
+
+    async def test_range_refusals_happen_before_post(self):
+        before = "one\r\ntwo\r\nthree"
+        after = "one\r\nTWO\r\nthree"
+        good = self.range_edit("docs/refuse.md", before, 2, 2, "TWO\r\n", revision=None)
+        wrong_range = {**good, "replace_exact": {**good["replace_exact"], "range_sha256": "f" * 64}}
+        wrong_file = {**good, "replace_exact": {**good["replace_exact"], "file_sha256": "f" * 64}}
+        wrong_revision = {**good, "last_commit_id": "e" * 40,
+                          "replace_exact": {**good["replace_exact"], "file_sha256": None}}
+        wrong_revision["replace_exact"].pop("file_sha256")
+        outside = {**good, "replace_exact": {**good["replace_exact"], "end_line": 9,
+                  "range_sha256": hashlib.sha256(b"two\r\nthree").hexdigest()}}
+        unchanged = self.range_edit("docs/refuse.md", before, 2, 2, "two\r\n", revision=None)
+        mixed_unchanged = [
+            unchanged,
+            self.exact_edit("docs/refuse.md", anchor="one\r\n", replacement="ONE\r\n", revision=None),
+        ]
+        cases = [
+            ("range_digest", [wrong_range], {}),
+            ("file_digest", [wrong_file], {}),
+            ("revision", [wrong_revision], {"revisions": {"docs/refuse.md": "d" * 40}}),
+            ("outside", [outside], {}),
+            ("stale_head", [good], {"default_head": MOVED, "head_files": {"docs/refuse.md": "changed\r\n"}}),
+            ("unchanged", [unchanged], {}),
+            ("mixed_unchanged", mixed_unchanged, {}),
+        ]
+        for label, actions, options in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(ConnectorError) as caught:
+                    await self.exercise(
+                        actions=actions, files={"docs/refuse.md": (before, after)}, **options,
+                    )
+                self.assertIs(caught.exception.dispatched, False)
+                self.assertFalse(any(method == "POST" for method, _ in self.calls))
+
+        overlap_cases = [
+            ("range_overlap", [
+                self.range_edit("docs/refuse.md", before, 1, 2, "ONE\r\nTWO\r\n", revision=BASE),
+                self.range_edit("docs/refuse.md", before, 2, 3, "TWO\r\nTHREE", revision=BASE),
+            ]),
+            ("anchor_overlap", [
+                self.range_edit("docs/refuse.md", before, 2, 2, "TWO\r\n", revision=BASE),
+                self.exact_edit("docs/refuse.md", anchor="two\r\n", replacement="TWO\r\n", revision=BASE),
+            ]),
+        ]
+        for label, actions in overlap_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(ConnectorError) as caught:
+                    await self.exercise(actions=actions, files={"docs/refuse.md": (before, after)})
+                self.assertIs(caught.exception.dispatched, False)
+                self.assertFalse(any(method == "POST" for method, _ in self.calls))
+
+    def test_range_replacement_schema_requires_strong_proof_and_valid_bounds(self):
+        base = {"project_id": "7", "start_sha": BASE, "commit_message": "Update file"}
+        before = "one\ntwo\n"
+        good = self.range_edit("docs/file.md", before, 1, 1, "ONE\n", revision=None)
+        CreateCommit.model_validate({**base, "actions": [good]})
+        explicit = self.range_edit("docs/file.md", before, 1, 1, "ONE\n", revision=BASE, file_sha=False)
+        CreateCommit.model_validate({**base, "actions": [explicit]})
+        bad_edits = [
+            {"start_line": 1, "end_line": 1, "range_sha256": "a" * 64, "replacement": "x"},
+            {"start_line": 1, "end_line": 1, "range_sha256": "A" * 64, "file_sha256": "b" * 64,
+             "replacement": "x"},
+            {"start_line": 0, "end_line": 1, "range_sha256": "a" * 64, "file_sha256": "b" * 64,
+             "replacement": "x"},
+            {"start_line": 2, "end_line": 1, "range_sha256": "a" * 64, "file_sha256": "b" * 64,
+             "replacement": "x"},
+            {"start_line": 1, "end_line": 1, "range_sha256": "a" * 64, "file_sha256": "b" * 64,
+             "replacement": "x\x00y"},
+            {"start_line": 1, "end_line": 1, "range_sha256": "a" * 64, "file_sha256": "b" * 64,
+             "anchor": "one", "replacement": "x"},
+            {"start_line": 1, "end_line": 1, "range_sha256": "a" * 64, "file_sha256": "b" * 64,
+             "replacement": "x" * 200001},
+        ]
+        for edit in bad_edits:
+            with self.subTest(edit=edit), self.assertRaises(ValidationError):
+                CreateCommit.model_validate({**base, "actions": [{
+                    "action": "update", "file_path": "docs/file.md", "replace_exact": edit,
+                }]})
+        for action in (
+            {**good, "action": "create", "replace_exact": {k: v for k, v in good["replace_exact"].items()}},
+            {**good, "action": "delete"},
+            {**good, "content": "full content"},
+            {**good, "replace_exact": {k: v for k, v in good["replace_exact"].items() if k != "file_sha256"}},
+        ):
+            with self.subTest(action=action), self.assertRaises(ValidationError):
+                CreateCommit.model_validate({**base, "actions": [action]})
+        with self.assertRaises(ValidationError):
+            CreateCommit.model_validate({**base, "actions": [good, good]})
+        overlapping_model = [
+            self.range_edit("docs/file.md", before, 1, 2, "x\n", revision=BASE),
+            self.range_edit("docs/file.md", before, 2, 2, "y\n", revision=BASE),
+        ]
+        CreateCommit.model_validate({**base, "actions": overlapping_model})
+
+    async def test_terminal_delivery_refuses_range_updates_without_materialized_content(self):
+        lifecycle = AsyncMock()
+        lifecycle.delivery_constraint = {"project_id": "7", "target_ref": "main"}
+        with self.assertRaisesRegex(ConnectorError, "Terminal delivery requires materialized commit actions") as caught:
+            await self.exercise(
+                actions=[self.range_edit("docs/en.md", "old\n", 1, 1, "new\n", revision=None)],
+                files={"docs/en.md": ("old\n", "new\n")}, lifecycle=lifecycle,
+            )
+        self.assertIs(caught.exception.dispatched, False)
+        self.assertFalse(any(method == "POST" for method, _ in self.calls))
 
     async def test_exact_update_may_omit_last_commit_id_and_sends_verified_provider_revision(self):
         files = {
@@ -517,6 +791,19 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         ])
         post = self.calls.index(("POST", "/projects/7/repository/commits"))
         self.assertEqual(self.calls[:post].count(("GET", "/projects/7/repository/files/first")), 1)
+        self.assertEqual(sum(method == "POST" for method, _ in self.calls), 1)
+
+    async def test_many_edits_in_one_commit_are_bounded_by_distinct_file_count(self):
+        total = COMMIT_FILES + 1
+        edits = [self.exact_edit(f"page{i % 8}", anchor=f"[{i}]", replacement=f"({i})", revision=None)
+                 for i in range(total)]
+        files = {}
+        for i in range(8):
+            before = "".join(f"[{j}]" for j in range(i, total, 8))
+            files[f"page{i}"] = (before, before.replace("[", "(").replace("]", ")"))
+        await self.exercise(actions=edits, files=files, revisions=dict.fromkeys(files, BASE))
+        self.assertEqual([(a["file_path"], a["content"]) for a in self.created["actions"]],
+                         [(path, after) for path, (_, after) in files.items()])
         self.assertEqual(sum(method == "POST" for method, _ in self.calls), 1)
 
     async def test_exact_update_rejects_wrong_supplied_or_unattested_provider_revision_without_post(self):
@@ -559,6 +846,107 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(caught.exception.dispatched, False)
                 self.assertFalse(any(method != "GET" for method, _ in self.calls))
 
+    async def test_moved_default_rebases_initial_commit_after_revalidating_actions(self):
+        lifecycle = AsyncMock()
+        lifecycle.delivery_constraint = None
+        result = await self.exercise(default_head=MOVED, lifecycle=lifecycle)
+        self.assertEqual(self.created["start_sha"], MOVED)
+        self.assertEqual(result["start_sha"], MOVED)
+        self.assertEqual(self.created["actions"][0]["content"], "replicas: 2\n")
+        self.assertEqual(sum(method == "POST" for method, _ in self.calls), 1)
+        self.assertEqual(lifecycle.prepare.await_args.args[0], {"source_sha": MOVED})
+        self.assertEqual(lifecycle.prepare.await_args.args[1]["start_sha"], MOVED)
+        self.assertEqual(lifecycle.acknowledge.await_args.args[0]["start_sha"], MOVED)
+        self.assertEqual(lifecycle.observe.await_args.args[2]["start_sha"], MOVED)
+
+        files = {"docs/en.md": ("Keep\nold\n", "Keep\nnew\n")}
+        result = await self.exercise(
+            actions=[self.exact_edit("docs/en.md")], files=files, default_head=MOVED,
+        )
+        self.assertEqual(self.created["start_sha"], MOVED)
+        self.assertEqual(result["start_sha"], MOVED)
+        self.assertEqual(self.created["actions"], [
+            {"action": "update", "file_path": "docs/en.md", "last_commit_id": BASE, "content": "Keep\nnew\n"},
+        ])
+        self.assertEqual(sum(method == "POST" for method, _ in self.calls), 1)
+
+    async def test_unsafe_moved_default_refuses_stale_actions_without_post(self):
+        update = [{
+            "action": "update", "file_path": "deploy/service.yaml",
+            "content": "replicas: 2\n", "last_commit_id": BASE,
+        }]
+        cases = [
+            ("changed_revision", {"mode": "stale_file", "actions": update}),
+            ("create_exists", {"mode": "existing_file"}),
+            ("missing_file", {"mode": "missing_file", "actions": update}),
+            ("missing_anchor", {
+                "actions": [self.exact_edit("docs/en.md")],
+                "files": {"docs/en.md": ("old\n", "new\n")},
+                "head_files": {"docs/en.md": "changed\n"},
+            }),
+            ("ambiguous_anchor", {
+                "actions": [self.exact_edit("docs/en.md")],
+                "files": {"docs/en.md": ("old\n", "new\n")},
+                "head_files": {"docs/en.md": "old old\n"},
+            }),
+        ]
+        for label, options in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(ConnectorError) as caught:
+                    await self.exercise(default_head=MOVED, **options)
+                self.assertIs(caught.exception.dispatched, False)
+                self.assertEqual(caught.exception.code, "stale_before_image")
+                self.assertFalse(any(method != "GET" for method, _ in self.calls))
+
+    async def test_delivery_and_repair_commits_keep_their_exact_start_sha(self):
+        lifecycle = AsyncMock()
+        lifecycle.delivery_constraint = {"project_id": "7", "target_ref": "main"}
+        with self.assertRaises(ConnectorError) as caught:
+            await self.exercise(default_head=MOVED, lifecycle=lifecycle)
+        self.assertIs(caught.exception.dispatched, False)
+        self.assertEqual(caught.exception.code, "stale_before_image")
+        self.assertFalse(any(method != "GET" for method, _ in self.calls))
+        lifecycle.prepare.assert_not_awaited()
+
+        with self.assertRaises(ConnectorError) as caught:
+            await self.exercise(branch="taskonaut/prior-candidate", mode="stale_repair_branch")
+        self.assertIs(caught.exception.dispatched, False)
+        self.assertEqual(caught.exception.code, "stale_before_image")
+        self.assertFalse(any(method != "GET" for method, _ in self.calls))
+
+    async def test_remediation_commit_refuses_moved_default_head(self):
+        calls = []
+        async def credentials(_provider):
+            return {"base_url": "https://git.example.test", "account_scope": "full", "token": "fixture-token"}
+        async def respond(request):
+            path = request.url.path.removeprefix("/api/v4")
+            calls.append((request.method, path))
+            if path == "/projects/68":
+                return httpx.Response(200, json={
+                    "id": 68, "default_branch": "develop",
+                    "path_with_namespace": "piping-space/products/taskonaut",
+                })
+            if path == "/projects/68/repository/branches/develop":
+                return httpx.Response(200, json={"name": "develop", "commit": {"id": MOVED}})
+            raise AssertionError(f"Unexpected operation: {request.method} {path}")
+
+        adapter = GitLab(SimpleNamespace(credentials=credentials))
+        config = adapter.configuration({
+            "base_url": "https://git.example.test", "token": "fixture-token", "account_scope": "full",
+        })
+        finding_key = "d" * 64
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with patch.object(adapter, "_client", return_value=client), \
+                    self.assertRaises(ConnectorError) as caught:
+                await adapter.create_commit({
+                    "project_id": "68", "start_sha": BASE, "target_branch": "develop",
+                    "commit_message": "Fix finding",
+                    "actions": [{"action": "create", "file_path": "a.txt", "content": "fixed\n"}],
+                }, config, finding_key=finding_key)
+        self.assertIs(caught.exception.dispatched, False)
+        self.assertEqual(caught.exception.code, "stale_before_image")
+        self.assertFalse(any(method != "GET" for method, _ in calls))
+
     async def test_lost_ack_recovers_by_selected_branch_without_resending(self):
         result = await self.exercise(mode="lost_ack")
         self.assertEqual(result["id"], COMMIT)
@@ -582,7 +970,7 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         for mode, reason, status, stage in cases:
             with self.subTest(mode=mode):
                 events = []
-                with patch("app.gitlab.log_event", create=True,
+                with patch("app.integrations.gitlab.log_event", create=True,
                            side_effect=lambda event, message, level="info", _sink=events, **fields:
                            _sink.append((event, message, level, fields))):
                     if mode == "post_rejected":
@@ -622,7 +1010,7 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         client = httpx.AsyncClient
         adapter = GitLab(SimpleNamespace(credentials=credentials))
         with (
-            patch("app.gitlab.httpx.AsyncClient", side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)),
+            patch("app.integrations.gitlab.httpx.AsyncClient", side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)),
             self.assertRaises(ConnectorError) as caught,
         ):
             await adapter_call(adapter, "gitlab_project", {"project_id": "9"})
@@ -647,19 +1035,115 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         for name in ["main", "another-branch"]:
             with self.subTest(returned_name=name):
                 transport = httpx.MockTransport(lambda request, name=name: httpx.Response(200, json={
-                    "name": name, "protected": True, "commit": {"id": BASE},
+                    "name": name, "protected": True, "commit": {"id": BASE}, "head_sha": "f" * 40,
                 }))
                 adapter = GitLab(SimpleNamespace(credentials=credentials))
-                with patch("app.gitlab.httpx.AsyncClient", side_effect=lambda transport=transport, **kw: client(transport=transport, **kw)):
+                with patch("app.integrations.gitlab.httpx.AsyncClient", side_effect=lambda transport=transport, **kw: client(transport=transport, **kw)):
                     if name == "main":
                         result = await adapter_call(adapter, "gitlab_repository_branch", {"project_id": "7", "branch": "main"})
                         self.assertEqual(result["commit"]["id"], BASE)
+                        self.assertEqual(result["head_sha"], BASE)
                     else:
                         with self.assertRaises(ConnectorError):
                             await adapter_call(adapter, "gitlab_repository_branch", {"project_id": "7", "branch": "main"})
 
 
 class CommitInputTests(unittest.TestCase):
+    def test_ci_repair_binds_bounded_exact_edits_to_failed_job(self):
+        actions = [CommitTests.exact_edit("src/a", revision=None),
+                   CommitTests.exact_edit("src/b", revision=None),
+                   CommitTests.exact_edit("src/a", anchor="other", revision=None)]
+        job = {"id": 41, "kind": "job", "status": "failed", "allow_failure": False,
+               "failure_reason": "script_failure"}
+        ci = {"project_id": "7", "sha": BASE, "complete": True, "state": "failed",
+              "required": [job], "advisory": []}
+        args = {"project_id": "7", "start_sha": BASE, "issue_key": "TASK-10", "ci": ci,
+                "bucket": "required", "job_index": 0, "job_id": 41, "finding": "Two related errors",
+                "commit_message": "fix(TASK-10): correct errors", "actions": actions}
+        def prepare(**changes):
+            return prepare_commit(PREPARE_CI_REPAIR_OPERATION, {**args, **changes})
+
+        self.assertEqual(prepare(), {"actions": actions, "commit_message": args["commit_message"]})
+        advisory_job = {**job, "allow_failure": True}
+        self.assertEqual(prepare(bucket="advisory", ci={**ci, "state": "advisory_only",
+                         "required": [], "advisory": [advisory_job]})["actions"], actions)
+        invalid_ci = [
+            {**ci, "complete": False}, {**ci, "complete": 1}, {**ci, "sha": COMMIT},
+            {**ci, "project_id": "8"}, {**ci, "state": "ready"}, {**ci, "required": [job, job]},
+            *[{**ci, "required": [{**job, **change}]} for change in (
+                {"id": True}, {"kind": "bridge"}, {"status": "success"},
+                {"failure_reason": "runner_system_failure"}, {"allow_failure": 0},
+            )],
+            {**ci, "required": None},
+        ]
+        changes = ([{"ci": value} for value in invalid_ci] +
+                   [{"job_id": 42}, {"job_id": True}, {"job_index": True}, {"job_index": 1},
+                    {"finding": "  "}, {"issue_key": "TASK-1"}, {"branch": "main"},
+                    {"bucket": "advisory", "ci": {**ci, "state": "advisory_only",
+                     "advisory": [advisory_job]}},
+                    {"actions": [{"action": "update", "file_path": "src/a", "content": "full",
+                                  "last_commit_id": BASE}]},
+                    {"actions": [actions[0], actions[0]]},
+                    {"actions": [CommitTests.exact_edit("src/a", anchor=str(i)) for i in range(COMMIT_EDITS + 1)]}])
+        changes += [{"actions": [CommitTests.exact_edit(path)]} for path in (
+            ".gitlab-ci.yml", "sub/.gitlab-ci.yaml", ".gitlab/jobs.yml", "sub/.gitlab/jobs.yml")]
+        for change in changes:
+            with self.subTest(change=change), self.assertRaises(ConnectorError):
+                prepare(**change)
+
+    def test_reviewed_edits_cover_all_rejected_files_then_documented_additions_at_the_exact_head(self):
+        def prepare(arguments):
+            return prepare_commit(PREPARE_REPAIR_OPERATION, arguments)
+
+        paths = ["router.ts", "notice.ts", "list.tsx", "editor.test.tsx"]
+        actions = [CommitTests.exact_edit(path, revision=None) for path in paths]
+        actions.append(CommitTests.exact_edit(paths[0], anchor="other", revision=None))
+        finding = {"file": paths[0], "related_files": paths[1:]}
+        result = {"state": "failed", "error_code": "child_failure",
+                  "mapped_data": {"reviewed_head_sha": BASE, "finding": finding}}
+        args = {"project_id": 7, "start_sha": BASE, "issue_key": "TASK-10", "review": [result],
+                "commit_message": "fix(TASK-10): wait for the list", "actions": actions}
+        self.assertEqual(prepare(args), {"actions": actions, "commit_message": args["commit_message"]})
+        extra = CommitTests.exact_edit("extra", revision=None)
+        self.assertEqual(prepare({**args, "actions": [*actions, extra]}),
+                         {"actions": [*actions, extra], "commit_message": args["commit_message"]})
+        created = {
+            "action": "create",
+            "file_path": "server/native/web/quick-actions.dom.test.tsx",
+            "content": "import test from 'node:test'\n",
+        }
+        manifest = CommitTests.exact_edit("server/package.json", revision=None)
+        self.assertEqual(prepare({**args, "actions": [*actions, manifest, created]}),
+                         {"actions": [*actions, manifest, created], "commit_message": args["commit_message"]})
+        reordered = [*actions[1:4], actions[0], actions[4], extra]
+        self.assertEqual(prepare({**args, "actions": reordered})["actions"],
+                         [actions[0], actions[4], *actions[1:4], extra])
+        self.assertEqual(prepare({**args, "actions": [extra, *actions]})["actions"],
+                         [actions[0], actions[4], *actions[1:4], extra])
+        with self.assertRaises(ConnectorError) as missing_error:
+            prepare({**args, "actions": actions[:3]})
+        self.assertEqual(missing_error.exception.code, "repair_scope_mismatch")
+        self.assertIn(paths[3], str(missing_error.exception))
+        for changes in (
+            {"start_sha": COMMIT}, {"review": [{**result, "state": "succeeded"}]},
+            {"review": [{**result, "error_code": "timeout"}]}, {"review": [result, result]},
+            {"issue_key": "TASK-1"}, {"actions": actions[:3]}, {"branch": "main"},
+            {"actions": [{"action": "update", "file_path": paths[0], "content": "full", "last_commit_id": BASE},
+                         *actions[1:]]},
+            {"actions": [*actions, {**created, "content": None}]},
+            {"actions": [*actions, {**created, "last_commit_id": BASE}]},
+            {"actions": [*actions, {"action": "delete", "file_path": "extra"}]},
+            {"actions": [CommitTests.exact_edit(path) for path in
+                         [*paths, *(f"extra-{index}" for index in range(COMMIT_FILES - len(paths) + 1))]]},
+        ):
+            with self.subTest(fields=changes.keys()), self.assertRaises(ConnectorError):
+                prepare({**args, **changes})
+        for path in (".gitlab-ci.yml", ".gitlab/jobs.yml", "sub/.gitlab-ci.yml", "sub/.gitlab-ci.yaml"):
+            with self.assertRaises(ConnectorError):
+                prepare({**args, "actions": [*actions, CommitTests.exact_edit(path, revision=None)]})
+            with self.assertRaises(ConnectorError):
+                prepare({**args, "actions": [*actions, {**created, "file_path": path}]})
+
     def test_rejects_ambiguous_unbounded_or_injected_changes(self):
         action = {"action": "create", "file_path": "deploy/service.yaml", "content": "replicas: 2\n"}
         body = {"project_id": "7", "start_sha": BASE, "commit_message": "Prepare change", "actions": [action]}
@@ -694,7 +1178,11 @@ class CommitInputTests(unittest.TestCase):
         ])
         invalid.append({**body, "actions": [{**action, "content": "x" * 200001}]})
         invalid.append({**body, "actions": [{**exact, "replace_exact": {"anchor": "old", "replacement": "x" * 200001}}]})
-        invalid.append({**body, "actions": [action] * 21})
+        self.assertEqual(len(CreateCommit.model_validate(
+            {**body, "actions": [CommitTests.exact_edit(f"src/file-{i}.ts", anchor=f"old-{i}") for i in range(25)]},
+        ).actions), 25)
+        invalid.append({**body, "actions": [{**action, "file_path": str(i)} for i in range(COMMIT_FILES + 1)]})
+        invalid.append({**body, "actions": [CommitTests.exact_edit("one", anchor=str(i)) for i in range(COMMIT_EDITS + 1)]})
         invalid.append({**body, "actions": [{**action, "file_path": str(i), "content": "€" * 100000} for i in range(2)]})
         for index, value in enumerate(invalid):
             with self.subTest(case=index), self.assertRaises(ValidationError):

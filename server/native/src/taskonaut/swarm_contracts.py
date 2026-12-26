@@ -1,7 +1,5 @@
 """Validated public requests and the native agent's trusted swarm context."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Literal
 

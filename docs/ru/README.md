@@ -14,6 +14,13 @@
   <a href="../en/README.md">English</a> · <b>Русский</b>
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="../../server/docs/assets/native/home.png">
+    <img src="../../server/docs/assets/native/home.gif" width="1180" alt="Переключение чатов, настройка списка сессий, добавление блока ожидания в граф проверки релиза и выбор подключения GitLab в Taskonaut.">
+  </picture>
+</p>
+
 Taskonaut связывает модель с репозиториями, трекерами, чатами, поиском и
 инфраструктурой через именованные подключения. Видимый процесс планирует
 работу, Temporal ведет выполнение, изолированный runner дает компьютер.

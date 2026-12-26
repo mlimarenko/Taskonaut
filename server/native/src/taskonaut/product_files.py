@@ -6,8 +6,6 @@ ArtifactStore(initialize=False) for local archive/capture compatibility. Neither
 helper is constructed here and no URL supplied by a user is fetched.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import os
@@ -403,7 +401,7 @@ class ProductFilesAdapter:
 
     async def chunks(
         self, principal: Principal, run_id: str, item: dict[str, Any], start: int, stop: int,
-    ) -> AsyncGenerator[bytes, None]:
+    ) -> AsyncGenerator[bytes]:
         h, t = self.history, self.history.table
         kind, size = item["kind"], item["size"]
         full = start == 0 and stop == size

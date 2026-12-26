@@ -130,15 +130,18 @@ class DeterministicCaptureActionTests(fixtures.AccountAuthorityFixture):
 
         def respond(request):
             self.assertEqual(request.url.host, "sonar.example.test")
-            self.assertEqual(request.url.path, "/api/measures/component")
-            self.assertEqual(request.url.params["component"], "taskonaut")
             self.assertEqual(request.headers["authorization"], f"Bearer {TOKEN}")
             if failure is not None:
                 raise failure
+            if request.url.path == "/api/qualitygates/project_status":
+                self.assertEqual(request.url.params["projectKey"], "taskonaut")
+                return httpx.Response(200, json={"projectStatus": {"status": "OK", "conditions": []}})
+            self.assertEqual(request.url.path, "/api/measures/component")
+            self.assertEqual(request.url.params["component"], "taskonaut")
             return httpx.Response(200, json=component())
 
         with patch(
-            "app.sonarqube.httpx.AsyncClient",
+            "app.integrations.sonarqube.httpx.AsyncClient",
             side_effect=lambda **kw: self.original_client(
                 transport=httpx.MockTransport(respond), **kw),
         ), patch("taskonaut.runtime.current",

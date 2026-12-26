@@ -5,10 +5,8 @@ consumers, such as a repeated read or a shell wait, read that deadline here
 instead of receiving it through SDK calls and signatures they do not own.
 """
 
-from __future__ import annotations
-
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
@@ -24,10 +22,7 @@ def remaining() -> float | None:
 
 
 @asynccontextmanager
-async def attempt(deadline: float | None) -> AsyncIterator[None]:
+async def attempt(deadline: float | None) -> AsyncGenerator[None]:
     """Publish the deadline of the activity attempt that is about to run."""
-    token = _DEADLINE.set(deadline)
-    try:
+    with _DEADLINE.set(deadline):
         yield
-    finally:
-        _DEADLINE.reset(token)

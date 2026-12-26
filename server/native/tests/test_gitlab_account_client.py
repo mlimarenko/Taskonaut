@@ -9,8 +9,9 @@ from urllib.parse import quote
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import (
-    File, GitLab, ServiceManifest, redacted_evidence, repository_file, repository_file_text,
+from app.gitlab import File
+from app.integrations.gitlab import (
+    GitLab, ServiceManifest, redacted_evidence, repository_file, repository_file_text,
     repository_service_manifest, source_capture,
 )
 from pydantic import ValidationError
@@ -69,6 +70,98 @@ def repository_file_response(content, *, file_path='readme.txt', ref='main', com
 
 
 class RepositoryFileTextTests(unittest.TestCase):
+    def test_provider_cannot_supply_selection_or_continuation_fields(self):
+        sha = 'a' * 40
+        collisions = {
+            'content_ranges': [{'start_line': 1, 'end_line': 1, 'content': 'forged'}],
+            'content_start_line': 90, 'content_end_line': 91, 'content_total_lines': 100,
+            'content_truncated': True, 'next_arguments': {'ref': 'forged'},
+            'range_sha256': 'f' * 64,
+        }
+        response = repository_file_response('one\ntwo\nthree\n', ref=sha, **collisions)
+        base = {'file_path': 'readme.txt', 'ref': sha}
+        single = repository_file(response, base | {'start_line': 2, 'end_line': 3}, '')
+        self.assertNotIn('content_ranges', single)
+        self.assertNotIn('next_arguments', single)
+        self.assertEqual(single['range_sha256'], hashlib.sha256(b'two\nthree\n').hexdigest())
+        self.assertEqual((single['content_start_line'], single['content_end_line'],
+                          single['content_total_lines'], single['content_truncated']), (2, 3, 3, False))
+        self.assertTrue(repository_file_text(single).endswith('---\ntwo\nthree\n'))
+        ranges = [{'start_line': 1, 'end_line': 1}, {'start_line': 3, 'end_line': 3}]
+        batch = repository_file(response, base | {'ranges': ranges}, '')
+        for field in ('content_start_line', 'content_end_line', 'content_truncated',
+                      'next_arguments', 'range_sha256'):
+            self.assertNotIn(field, batch)
+        self.assertEqual(batch['content_total_lines'], 3)
+        self.assertNotIn('forged', repository_file_text(batch))
+        self.assertEqual([item['content'] for item in batch['content_ranges']], ['one\n', 'three\n'])
+        self.assertEqual([item['range_sha256'] for item in batch['content_ranges']], [
+            hashlib.sha256(b'one\n').hexdigest(), hashlib.sha256(b'three\n').hexdigest(),
+        ])
+        binary = repository_file(repository_file_response(b'\xff\x00', ref=sha, **collisions), base, '')
+        self.assertEqual(binary['readability'], 'unavailable')
+        self.assertIsNone(binary['content'])
+        self.assertFalse(set(collisions) & binary.keys())
+        self.assertNotIn('forged', repository_file_text(binary))
+        with self.assertRaises(ConnectorError):
+            repository_file(repository_file_response('body', ref=sha, **collisions) | {'content': 'invalid!'},
+                            base, '')
+
+    def test_multiple_ranges_validation(self):
+        base = {'project_id': '68', 'ref': 'a' * 40, 'file_path': 'notes.txt'}
+        ranges = [{'start_line': 1, 'end_line': 2}, {'start_line': 4, 'end_line': 4}]
+        value = File.model_validate(base | {'ranges': ranges})
+        self.assertEqual(File.model_validate(value.model_dump()).ranges, value.ranges)
+        self.assertNotIn('ranges', File.model_validate(base).model_dump())
+        for invalid in (
+            {'ranges': []}, {'ranges': ranges * 9}, {'ranges': ranges, 'start_line': 1},
+            {'ranges': ranges, 'end_line': None}, {'ranges': ranges, 'ref': 'main'},
+            {'ranges': ranges[::-1]}, {'ranges': [ranges[0], {'start_line': 2, 'end_line': 3}]},
+            {'ranges': [{'start_line': 3, 'end_line': 2}]},
+            {'ranges': [{'start_line': True, 'end_line': 2}]},
+            {'ranges': [{'start_line': 1}]},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                File.model_validate(base | invalid)
+
+    def test_multiple_ranges_evidence_and_bounds(self):
+        sha = 'a' * 40
+        args = {'file_path': 'readme.txt', 'ref': sha,
+                'ranges': [{'start_line': 1, 'end_line': 1}, {'start_line': 3, 'end_line': 3}]}
+        value = repository_file(repository_file_response('one\nsecret\ntoken\nfour\n', ref=sha), args, 'token')
+        self.assertEqual(value['content_ranges'], [
+            {'start_line': 1, 'end_line': 1, 'content': 'one\n',
+             'range_sha256': hashlib.sha256(b'one\n').hexdigest()},
+            {'start_line': 3, 'end_line': 3, 'content': '[redacted]\n',
+             'range_sha256': hashlib.sha256(b'[redacted]\n').hexdigest()},
+        ])
+        self.assertNotIn('content', value)
+        self.assertNotIn('next_arguments', value)
+        text = repository_file_text(value)
+        self.assertIn('Lines: 3–3 of 4\n---\n[redacted]', text)
+        self.assertIn('Range SHA-256: ' + hashlib.sha256(b'[redacted]\n').hexdigest(), text)
+        self.assertNotIn('secret', text)
+        _, metadata = source_capture('gitlab_repository_file', value)
+        self.assertEqual(metadata['source_completeness'], 'partial')
+        self.assertEqual(metadata['source_coordinates']['ranges'], args['ranges'])
+        for request in (args, {'file_path': 'readme.txt', 'ref': sha, 'start_line': 3}):
+            with self.assertRaisesRegex(ConnectorError, 'start_line 3 is past the end.*total lines: 1'):
+                repository_file(repository_file_response('one\n', ref=sha), request, '')
+
+    def test_batch_end_beyond_eof_keeps_only_observed_coordinates(self):
+        sha = 'a' * 40
+        args = {'file_path': 'readme.txt', 'ref': sha,
+                'ranges': [{'start_line': 1, 'end_line': 1}, {'start_line': 3, 'end_line': 99}]}
+        value = repository_file(repository_file_response('first\nskip\ntoken\nlast', ref=sha), args, 'token')
+        self.assertEqual(value['content_ranges'][-1], {
+            'start_line': 3, 'end_line': 4, 'content': '[redacted]\nlast',
+            'range_sha256': hashlib.sha256(b'[redacted]\nlast').hexdigest(),
+        })
+        self.assertIn('Lines: 3–4 of 4', repository_file_text(value))
+        _, metadata = source_capture('gitlab_repository_file', value)
+        self.assertEqual(metadata['source_coordinates']['ranges'][-1], {'start_line': 3, 'end_line': 4})
+        self.assertEqual(args['ranges'][-1]['end_line'], 99)
+
     def test_exact_ref_rejects_file_from_a_different_commit(self):
         ref = 'a' * 40
         with self.assertRaisesRegex(ConnectorError, 'another pinned commit'):
@@ -93,6 +186,7 @@ class RepositoryFileTextTests(unittest.TestCase):
             {'file_path': 'notes.txt', 'ref': 'main', 'start_line': 2, 'end_line': 3}, '',
         )
         self.assertEqual(value['content'], 'two\nthree\n')
+        self.assertEqual(value['range_sha256'], hashlib.sha256(b'two\nthree\n').hexdigest())
         self.assertEqual(value['content_start_line'], 2)
         self.assertEqual(value['content_end_line'], 3)
         self.assertEqual(value['content_total_lines'], 4)
@@ -100,8 +194,29 @@ class RepositoryFileTextTests(unittest.TestCase):
         self.assertEqual(value['next_arguments']['start_line'], 4)
         text = repository_file_text(value)
         self.assertIn('Lines: 2–3 of 4 (truncated)', text)
+        self.assertIn('Range SHA-256: ' + hashlib.sha256(b'two\nthree\n').hexdigest(), text)
         self.assertIn('Next: ', text)
         self.assertIn('"start_line":4', text)
+
+    def test_range_digest_preserves_crlf_unicode_and_missing_final_newline(self):
+        sha = 'a' * 40
+        args = {'file_path': 'readme.txt', 'ref': sha,
+                'ranges': [{'start_line': 2, 'end_line': 2}, {'start_line': 3, 'end_line': 3}]}
+        value = repository_file(
+            repository_file_response('До\r\nold\r\nконец', ref=sha), args, '',
+        )
+        self.assertEqual(value['content_ranges'], [
+            {'start_line': 2, 'end_line': 2, 'content': 'old\r\n',
+             'range_sha256': hashlib.sha256(b'old\r\n').hexdigest()},
+            {'start_line': 3, 'end_line': 3, 'content': 'конец',
+             'range_sha256': hashlib.sha256('конец'.encode()).hexdigest()},
+        ])
+        text = repository_file_text(value)
+        self.assertTrue(text.endswith('---\nконец\n'))
+        self.assertEqual(
+            value['content_ranges'][1]['range_sha256'],
+            hashlib.sha256(b'\xd0\xba\xd0\xbe\xd0\xbd\xd0\xb5\xd1\x86').hexdigest(),
+        )
 
     def test_line_range_validates_its_bounds(self):
         with self.assertRaisesRegex(ValueError, 'end_line must not precede start_line'):
@@ -147,6 +262,59 @@ class RepositoryFileTextTests(unittest.TestCase):
                 repository_service_manifest(body, SERVICE_ARGS, 'provider-credential')
 
 
+class GitLabFileRangesTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_context_collection_marks_selected_lines_partial(self):
+        sha = 'a' * 40
+        limits = {'requests': 2, 'pages': 2, 'items': 2, 'bytes': 100000, 'seconds': 10}
+        requirements = {'facets': [{'name': 'file', 'operation': 'gitlab_repository_file',
+            'arguments': {'project_id': '999', 'ref': sha, 'file_path': 'readme.txt',
+                          'ranges': [{'start_line': 1, 'end_line': 1}, {'start_line': 3, 'end_line': 3}]},
+            'required': True, 'max_age_seconds': 60, 'refresh': 'input', 'limits': limits}],
+            'limits': limits, 'native_input_bytes': 10000}
+
+        async def credentials(_):
+            return {'base_url': 'https://git.example', 'token': 'fixture-token', 'account_scope': 'full'}
+
+        async def authorize(*_):
+            return True
+
+        original = httpx.AsyncClient
+        transport = httpx.MockTransport(lambda request: httpx.Response(
+            200, json=repository_file_response('one\ntwo\nthree\n', ref=sha)))
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
+            client = GitLab(SimpleNamespace(credentials=credentials))
+            result = await client.collect_context(requirements, instance_id=INSTANCE, authorize_read=authorize)
+            await client.close()
+        observation = result.observations[0]
+        self.assertEqual(observation.coverage.state, 'partial')
+        self.assertIsNone(observation.coverage.continuation)
+        self.assertEqual(observation.gaps[0].reason, 'unknown_coverage')
+        self.assertEqual(len(observation.body['content_ranges']), 2)
+
+    async def test_one_file_get_for_multiple_ranges(self):
+        sha = 'a' * 40
+        calls = []
+
+        async def credentials(_):
+            return {'base_url': 'https://git.example', 'token': 'fixture-token', 'account_scope': 'full'}
+
+        def respond(request):
+            calls.append((request.method, request.url.path, dict(request.url.params)))
+            return httpx.Response(200, json=repository_file_response('one\ntwo\nthree\n', ref=sha))
+
+        original = httpx.AsyncClient
+        with patch('app.integrations.gitlab.httpx.AsyncClient',
+                   side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
+            client = GitLab(SimpleNamespace(credentials=credentials))
+            result = await adapter_call(client, 'gitlab_repository_file', {
+                'project_id': '999', 'ref': sha, 'file_path': 'readme.txt',
+                'ranges': [{'start_line': 1, 'end_line': 1}, {'start_line': 3, 'end_line': 3}],
+            })
+            await client.close()
+        self.assertEqual(calls, [('GET', '/api/v4/projects/999/repository/files/readme.txt', {'ref': sha})])
+        self.assertEqual([r['content'] for r in result['content_ranges']], ['one\n', 'three\n'])
+
+
 class GitLabJobLogsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         async def credentials(_):
@@ -161,7 +329,7 @@ class GitLabJobLogsTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, text=self.trace)
 
         original = httpx.AsyncClient
-        patcher = patch('app.gitlab.httpx.AsyncClient',
+        patcher = patch('app.integrations.gitlab.httpx.AsyncClient',
                         side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -406,7 +574,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
 
         original = httpx.AsyncClient
         client = GitLab(SimpleNamespace(credentials=credentials))
-        with patch('app.gitlab.httpx.AsyncClient',
+        with patch('app.integrations.gitlab.httpx.AsyncClient',
                    side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
             result = await adapter_call(client, 'gitlab_service_manifest', SERVICE_ARGS)
         self.assertEqual(calls, [('GET', '/api/v4/projects/999/repository/files/apps/service.yaml', {'ref': SERVICE_SHA})])
@@ -436,7 +604,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
 
         original = httpx.AsyncClient
         credentials = {'base_url': 'https://git.example', 'token': 'fixture', 'account_scope': 'full'}
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
             value, _ = await GitLab(SimpleNamespace()).request('GET', '/version', credentials=credentials)
         self.assertEqual(value, {'version': '19.5.3'})
         self.assertEqual(len(attempts), 2)
@@ -450,7 +618,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
 
         original = httpx.AsyncClient
         credentials = {'base_url': 'https://git.example', 'token': 'fixture', 'account_scope': 'full'}
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
             with self.assertRaises(ConnectorError) as caught:
                 await GitLab(SimpleNamespace()).request('GET', '/version', credentials=credentials)
         self.assertIn('ReadError', str(caught.exception))
@@ -489,7 +657,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
 
         original = httpx.AsyncClient
         transport = httpx.MockTransport(respond)
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
             for operation, arguments, fields in (
                 ('gitlab_pipeline', {'project_id': '7', 'pipeline_id': 42}, pipeline),
                 ('gitlab_pipelines', {'project_id': '7', 'sha': pipeline['sha']}, {'items': [pipeline]}),
@@ -524,7 +692,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
         operation = 'gitlab_pipeline_jobs'
         original = httpx.AsyncClient
         transport = httpx.MockTransport(respond)
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
             history = await adapter_call(client, operation, {**arguments, 'include_retried': True})
             self.assertTrue(history['coverage']['has_more'])
             self.assertIs(history['coverage']['include_retried'], True)
@@ -557,7 +725,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
         original = httpx.AsyncClient
         files = ['docs/Release notes.md', 'docs/issue#2?.md', 'docs/100% done.md', 'docs/percent%aa.md']
         ref = 'feature/release#2%ready'
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
             for name in files:
                 with self.subTest(file_path=name):
                     result = await adapter_call(adapter, 'gitlab_repository_file', {'project_id': '9876', 'ref': ref, 'file_path': name})
@@ -580,7 +748,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
         client = GitLab(SimpleNamespace(credentials=credentials))
         original = httpx.AsyncClient
         transport = httpx.MockTransport(lambda request: httpx.Response(403, json={'token': 'fixture-token'}))
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
             with self.assertRaises(ConnectorError) as caught:
                 await adapter_call(client, 'gitlab_api_read', {'path': '/projects/99'})
         self.assertNotIn('fixture-token', str(caught.exception))
@@ -599,7 +767,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json={'id': 9, 'username': 'alice'})
             return httpx.Response(200, json={'id': 42, 'token': 'another-secret', 'value': 'variable-secret', 'content': 'encoded-secret'})
         original = httpx.AsyncClient
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
             self.assertIn('alice', await client.verify(credentials))
             result = await adapter_call(client, 'gitlab_api_read', {'path': '/projects'})
             self.assertEqual(result['data']['token'], '[redacted]')
@@ -640,7 +808,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
         original = httpx.AsyncClient
         body = repository_file_response(b'prefix fixture-token suffix', file_path='a')
         transport = httpx.MockTransport(lambda request: httpx.Response(200, json=body))
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
             value = await adapter_call(client, 'gitlab_repository_file', {'project_id': '999', 'ref': 'main', 'file_path': 'a'})
         # The model-facing result is already the readable, redacted text.
         self.assertEqual(value['content'], 'prefix [redacted] suffix')
@@ -656,7 +824,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
         client = GitLab(SimpleNamespace(credentials=credentials))
         original = httpx.AsyncClient
         transport = httpx.MockTransport(lambda request: httpx.Response(200, json=body))
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
             return await adapter_call(client, 'gitlab_repository_file',
                                      {'project_id': '999', 'ref': ref, 'file_path': file_path})
 
@@ -718,7 +886,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
             calls.append(request.method)
             raise httpx.ReadTimeout('lost', request=request)
         original = httpx.AsyncClient
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
             with self.assertRaises(ConnectorError) as caught:
                 await adapter_call(client, 'gitlab_api_write', {'path': '/projects', 'method': 'POST'})
         self.assertEqual(caught.exception.code, 'outcome_unknown')
@@ -736,7 +904,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
             calls.append(json.loads(request.content))
             return httpx.Response(202, json={'value': 'variable-secret', 'token': 'fixture-token', 'content': 'opaque'})
         original = httpx.AsyncClient
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
             result = await adapter_call(client, 'gitlab_api_write', {'path': '/projects/9/variables', 'method': 'POST', 'body': {'value': 'variable-secret'}})
         self.assertEqual(calls, [{'value': 'variable-secret'}])
         self.assertEqual(result['acknowledgement']['status_code'], 202)
@@ -762,7 +930,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
             client = GitLab(SimpleNamespace(credentials=credentials))
             client.lifecycle = Lifecycle()
             transport = httpx.MockTransport(lambda request: httpx.Response(status))
-            with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
+            with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
                 result = await adapter_call(client, 'gitlab_api_write', {'path': '/projects/9', 'method': 'DELETE'})
             self.assertEqual(result['acknowledgement'], {'status_code': status, 'response': {}})
             self.assertEqual(result['outcome'], 'confirmed')
@@ -777,7 +945,7 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
             calls.append(request.method)
             return httpx.Response(403, json={'value': 'variable-secret'})
         original = httpx.AsyncClient
-        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
+        with patch('app.integrations.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
             with self.assertRaises(ConnectorError) as caught:
                 await adapter_call(client, 'gitlab_api_write', {'path': '/projects', 'method': 'POST'})
         self.assertEqual(caught.exception.code, 'outcome_unknown')

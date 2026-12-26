@@ -357,15 +357,12 @@ class DecisionNodeProof(unittest.IsolatedAsyncioTestCase):
         return handle
 
     async def run_activity(self, prompt=PROMPT):
-        token = INFERENCE_ACTIVITY.set(self.activity())
-        try:
+        with INFERENCE_ACTIVITY.set(self.activity()):
             with (
                 patch.object(httpx2.AsyncHTTPTransport, "handle_async_request", self.transport_handler()),
                 patch("taskonaut.runtime.current", return_value=self.runtime),
             ):
                 return await execute_decision_node(self.scope, "turn", prompt)
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
 
     async def settle(self, result):
         conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="session")).decode()
@@ -820,11 +817,19 @@ class DecisionNodeProof(unittest.IsolatedAsyncioTestCase):
             ).model_dump_json())
             visit.output_digest = persisted_content_digest(self.database.security.unseal(visit.output))
 
-        with self.assertRaises(ApplicationError) as caught:
+        with (
+            patch("taskonaut.agent_graph_runtime.log_event") as logged,
+            self.assertRaises(ApplicationError) as caught,
+        ):
             await self.run_activity(prompt)
         self.assertEqual(caught.exception.type, PREPARATION_BLOCKED_TYPE)
         self.assertEqual(self.sent, [])
         self.assertEqual(await self.decision_rows(), [])
+        logged.assert_called_once()
+        self.assertEqual(logged.call_args.args[0], "decision.blocked")
+        self.assertEqual(logged.call_args.kwargs["reason"], "stale_state")
+        self.assertEqual(logged.call_args.kwargs["node_id"], binding.node_id)
+        self.assertEqual(logged.call_args.kwargs["turn_id"], self.scope.turn_id)
 
     async def test_typed_reviewer_refuses_an_unauthored_choice_without_a_record(self):
         await self.admit_evidence_graph()
@@ -839,11 +844,57 @@ class DecisionNodeProof(unittest.IsolatedAsyncioTestCase):
             ],
         })
 
-        with self.assertRaises(ApplicationError) as caught:
+        with (
+            patch("taskonaut.agent_graph_runtime.log_event") as logged,
+            self.assertRaises(ApplicationError) as caught,
+        ):
             await self.run_activity(prompt)
         self.assertEqual(caught.exception.type, PREPARATION_BLOCKED_TYPE)
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(await self.decision_rows(), [])
+        logged.assert_called_once()
+        self.assertEqual(logged.call_args.args[0], "decision.blocked")
+        self.assertEqual(logged.call_args.kwargs["reason"], "sdk_error")
+        self.assertEqual(logged.call_args.kwargs["error_type"], "UnexpectedModelBehavior")
+        self.assertNotIn("refund", str(logged.call_args))
+
+    def test_require_decision_answer_reports_specific_static_reasons(self):
+        from pydantic_ai.models.decision import ChoiceAnswer, DecisionResponse
+        from pydantic_ai.usage import RequestUsage
+
+        from taskonaut.agent_graph_runtime import _DecisionAnswerError, require_decision_answer
+
+        node = DecisionNode(
+            id="decide", label="Decide", selection=ModelSelection(model=ALIAS),
+            instructions=INSTRUCTIONS, choices=dict(CHOICES), outcomes=("billing", "technical"),
+        )
+        decision_bound = input_bound(max_input_tokens=1024)
+        ok_usage = RequestUsage(input_tokens=10, output_tokens=0)
+        ok_answer = ChoiceAnswer(choice="billing", confidence=0.9, probabilities={"billing": 0.9, "technical": 0.1})
+        cases = [
+            ("model_name_mismatch", DecisionResponse(model_name="other-model", answers={"route": ok_answer}, usage=ok_usage)),
+            ("invalid_answer_shape", DecisionResponse(model_name=decision_bound.response_identity, answers={}, usage=ok_usage)),
+            (
+                "invalid_choice",
+                DecisionResponse(
+                    model_name=decision_bound.response_identity,
+                    answers={"route": ChoiceAnswer(choice="refund", confidence=0.9, probabilities={"refund": 0.9})},
+                    usage=ok_usage,
+                ),
+            ),
+            (
+                "usage_exceeded",
+                DecisionResponse(
+                    model_name=decision_bound.response_identity,
+                    answers={"route": ok_answer},
+                    usage=RequestUsage(input_tokens=1025, output_tokens=0),
+                ),
+            ),
+        ]
+        for expected, response in cases:
+            with self.subTest(expected=expected), self.assertRaises(_DecisionAnswerError) as caught:
+                require_decision_answer(response, node, decision_bound)
+            self.assertEqual(caught.exception.reason, expected)
 
     async def test_typed_verdict_does_not_approve_after_the_subject_changes(self):
         self.response = recorded({

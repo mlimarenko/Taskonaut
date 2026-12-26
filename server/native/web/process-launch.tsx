@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react"
-import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, Input } from "@/components/ui"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, Input, Textarea } from "@/components/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Settings2 } from "lucide-react"
 import type { GraphParameterOutput } from "./generated/api"
@@ -7,7 +7,7 @@ import type { Session } from "./conversation-state"
 import { AgentGraphSelectionControl, type useAgentGraphSelection } from "./agent-graph-selection"
 import { visibleGraphChoices } from "./agent-graph-selection-state"
 import { FixedModelLabel, ModelSelectionControl } from "./model-selection"
-import { useI18n } from "./i18n"
+import { catalogs, useI18n } from "./i18n"
 import {
   launchBlocker, launchBlockerMessage, parameterValue, parseLaunchParameters,
   type LaunchBlocker,
@@ -105,7 +105,7 @@ export function LaunchBlockerNotice({ blocker, connections, onOpenSettings }: {
   if (blocker && "focusField" in blocker) {
     const { key, values } = launchBlockerMessage(blocker)
     return <div className="launch-blocker-notice" role="status">
-      <span>{t(key, values)}</span>
+      <span>{t(key, { ...values, defaultValue: catalogs.en[key] })}</span>
       <Button type="button" size="sm" variant="outline" onClick={() => onOpenSettings(blocker.focusField)}>
         {t("graphs.openLaunchSettings")}
       </Button>
@@ -155,6 +155,11 @@ function focusLaunchField(container: HTMLElement | null, field: string | undefin
   const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(field) : field.replace(/["\\]/g, "\\$&")
   const target = container.querySelector<HTMLElement>(`[data-launch-field="${escaped}"]`)
   if (!target || (target as HTMLInputElement).disabled) return false
+  let node: HTMLElement | null = target.parentElement
+  while (node && node !== container) {
+    if (node instanceof HTMLDetailsElement && !node.open) node.open = true
+    node = node.parentElement
+  }
   target.focus({ preventScroll: true })
   target.scrollIntoView?.({ block: "nearest" })
   return true
@@ -210,16 +215,40 @@ export function ProcessLaunchControl({ graph, parameters, connections, disabled 
   </div>
 }
 
+function isPrimaryLaunchParameter(parameter: GraphParameterOutput, values: Record<string, unknown>): boolean {
+  if (parameter.required && parameter.default === null) return true
+  const raw = parameterValue(values, parameter.key)
+  if (raw === undefined || raw === null) return false
+  return String(raw) !== (parameter.default === null || parameter.default === undefined ? "" : String(parameter.default))
+}
+
 /** Typed launch fields shared by chat and canonical automation launches. */
 export function LaunchParameterFields({ declarations, values, disabled = false, scope = "", legend, onChange }: {
   declarations: readonly GraphParameterOutput[]; values: Record<string, unknown>; disabled?: boolean
   scope?: string; legend: string; onChange: (key: string, value: string | undefined) => void
 }) {
+  const { t } = useI18n()
   if (!declarations.length) return null
+  const primary: GraphParameterOutput[] = []
+  const optional: GraphParameterOutput[] = []
+  for (const parameter of declarations) {
+    if (isPrimaryLaunchParameter(parameter, values)) primary.push(parameter)
+    else optional.push(parameter)
+  }
+  const collapseOptional = optional.length > 4
+  const renderField = (parameter: GraphParameterOutput) => (
+    <ParameterField key={`${scope}:${parameter.key}`} parameter={parameter}
+      value={parameterValue(values, parameter.key)} disabled={disabled} onChange={value => onChange(parameter.key, value)} />
+  )
   return <fieldset className="process-launch-fields">
     <legend>{legend}</legend>
-    {declarations.map(parameter => <ParameterField key={`${scope}:${parameter.key}`} parameter={parameter}
-      value={parameterValue(values, parameter.key)} disabled={disabled} onChange={value => onChange(parameter.key, value)} />)}
+    {primary.map(renderField)}
+    {collapseOptional
+      ? <details className="process-launch-advanced">
+          <summary>{t("graphs.advancedParameters", { count: optional.length })}</summary>
+          <div className="process-launch-advanced-fields">{optional.map(renderField)}</div>
+        </details>
+      : optional.map(renderField)}
   </fieldset>
 }
 
@@ -248,6 +277,7 @@ function ParameterField({ parameter, value, disabled, onChange }: {
     if (next instanceof Node && dialog?.contains(next)) setTouched(true)
     else if (!next) setTouched(true)
   }
+  const multiline = parameter.type === "string" && !choices.length && (Boolean((parameter as { multiline?: boolean }).multiline) || text.includes("\n"))
   return <div className="process-launch-field">
     <label htmlFor={fieldId}>{parameter.label}{parameter.required ? " *" : ""}</label>
     {choices.length ? <Select value={resolved === undefined || resolved === null ? "__unset__" : JSON.stringify(choiceValue)} disabled={disabled} required={parameter.required}
@@ -258,7 +288,9 @@ function ParameterField({ parameter, value, disabled, onChange }: {
         {parameter.default === null && <SelectItem value="__unset__">{t("parameters.noValue")}</SelectItem>}
         {choices.map(choice => <SelectItem key={JSON.stringify(choice)} value={JSON.stringify(choice)}>{typeof choice === "boolean" ? t(choice ? "graphs.valueTrue" : "graphs.valueFalse") : typeof choice === "string" ? choice === "" ? t("parameters.emptyString") : t("parameters.stringValue", { value: choice }) : String(choice)}</SelectItem>)}
       </SelectContent>
-    </Select> : <Input id={fieldId} data-launch-field={`param:${parameter.key}`} value={text} disabled={disabled} required={parameter.required}
+    </Select> : multiline ? <Textarea id={fieldId} data-launch-field={`param:${parameter.key}`} value={text} disabled={disabled} required={parameter.required}
+      rows={3} aria-invalid={invalid || undefined} aria-describedby={invalid ? hintId : undefined} onBlur={blur}
+      onChange={event => onChange(event.target.value)} /> : <Input id={fieldId} data-launch-field={`param:${parameter.key}`} value={text} disabled={disabled} required={parameter.required}
       inputMode={parameter.type === "integer" ? "numeric" : undefined}
       aria-invalid={invalid || undefined} aria-describedby={invalid ? hintId : undefined} onBlur={blur}
       onChange={event => onChange(event.target.value)} />}

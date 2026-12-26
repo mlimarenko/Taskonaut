@@ -350,7 +350,7 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(f"Unexpected synthetic request: {request.method} {path}")
 
         client_patch = patch(
-            "app.gitlab.httpx.AsyncClient",
+            "app.integrations.gitlab.httpx.AsyncClient",
             side_effect=lambda **kw: self.original_client(transport=httpx.MockTransport(respond), **kw),
         )
         client_patch.start()
@@ -420,7 +420,8 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(posts, ["/projects/9876/repository/commits"])
             from taskonaut.connector_effects import load_evidence
             from taskonaut.models import Effect
-            from taskonaut.target_claims import TargetClaimRefused, connector_claim_target
+            from taskonaut.integrations.targets import connector_claim_target
+            from taskonaut.target_claims import TargetClaimRefused
 
             async with self.database.sessions.begin() as db:
                 turn = await db.get(Turn, scope.turn_id)
@@ -563,7 +564,7 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
     async def tracker_decision(self, *, accepted):
         from taskonaut.acceptance import RequiredCheckResult
         from taskonaut.contracts import RunScope
-        from taskonaut.youtrack_delivery import delivery_decision
+        from taskonaut.integrations.youtrack_delivery import delivery_decision
 
         self.tracker_parameters = {
             "youtrack_claim_turn_id": "claim-turn", "youtrack_issue_id": "9-9", "youtrack_claim_comment_id": "7-10",
@@ -614,7 +615,7 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decision.reviewer_session_id, reviewer.id)
         self.assertEqual(decision.sha, summary.candidate.subject.sha)
         with (
-            patch("taskonaut.youtrack_delivery.admitted_parameters", return_value={"youtrack_issue_id": "9-9"}),
+            patch("taskonaut.integrations.youtrack_delivery.admitted_parameters", return_value={"youtrack_issue_id": "9-9"}),
             self.assertRaisesRegex(PermissionError, "youtrack_claim_turn_id, youtrack_claim_comment_id"),
         ):
             await delivery_decision(self.database, scope, key)

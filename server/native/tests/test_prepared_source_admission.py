@@ -184,10 +184,10 @@ class PreparedSourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
                     conn.execute(statement)
 
         def state(*statements):
-            return f'''CREATE TABLE schema_state (id INTEGER PRIMARY KEY CHECK(id=1),
+            return '''CREATE TABLE schema_state (id INTEGER PRIMARY KEY CHECK(id=1),
                 revision INTEGER NOT NULL, dirty INTEGER NOT NULL)''', *statements
 
-        predecessor_connections = f'''CREATE TABLE connections (
+        predecessor_connections = '''CREATE TABLE connections (
             provider TEXT PRIMARY KEY, encrypted TEXT NOT NULL,
             label TEXT NOT NULL, updated_at TEXT NOT NULL)'''
 

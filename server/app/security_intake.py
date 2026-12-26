@@ -8,8 +8,6 @@ separately here, once, so a compact view never recounts or guesses them.
 No network, database or provider import belongs here.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re

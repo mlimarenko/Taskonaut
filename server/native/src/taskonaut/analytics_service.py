@@ -1,13 +1,11 @@
 """Native persistence/authorization adapter for reusable analytics arithmetic."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 from collections import defaultdict
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import TYPE_CHECKING, Any
 
 from cryptography.fernet import InvalidToken
@@ -15,25 +13,25 @@ from fastapi import HTTPException, Response
 from sqlalchemy import func, or_, select, tuple_
 
 from . import analytics_billing, performance_report
+from .agent_graph_models import AgentGraphAdmission
 from .analytics import (
     ReportRange,
     UsageEvent,
+    UsageTotals,
     actual_cost,
     cost_per_merge,
     csv_export,
-    daily_usage,
     integer,
-    model_totals,
     percentile,
     report_range,
     usage_totals,
     utc,
 )
 from .analytics_identity import ReportIdentities, report_identities
-from .agent_graph_models import AgentGraphAdmission
 from .inference_usage import InferenceUsage
-from .models import Effect, ProductTurnAuthority, Session, Turn, User
-from .pr_publications import PRPublication, verified_status
+from .models import Effect, Event, ProductTurnAuthority, Session, Turn, User
+from .performance import SPAN_KIND
+from .pr_publications import GITLAB_PUBLICATION_PREFIX, PRPublication, is_gitlab_publication, verified_status
 from .pull_requests import PullRequestService, parse_pr_url
 
 if TYPE_CHECKING:
@@ -43,11 +41,20 @@ MAX_TURNS = 10_000
 MAX_INFERENCES = 50_000
 MAX_PR_STATUS_READS = 100
 MAX_BASELINE_BYTES = 8 * 1024 * 1024
+PROCESS_STEPS_PAGE = 100
 USAGE_COUNTERS = ("requests", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "tool_calls")
 TURN_COLUMNS = (
-    Turn.id, Turn.actor_id, Turn.session_id, Turn.model, Turn.status, Turn.usage,
+    Turn.id, Turn.session_id, Turn.actor_id, Turn.model, Turn.status, Turn.usage,
     Turn.created_at, Turn.accepted_at, Turn.finished_at,
     Turn.parent_turn, Turn.preparation.is_not(None).label("has_preparation"), Turn.workflow_id,
+)
+LEDGER_COLUMNS = (
+    InferenceUsage.id, InferenceUsage.turn_id, InferenceUsage.session_id,
+    InferenceUsage.actor_id, InferenceUsage.model, InferenceUsage.created_at,
+    InferenceUsage.status,
+    InferenceUsage.input_tokens, InferenceUsage.output_tokens, InferenceUsage.total_tokens,
+    InferenceUsage.cache_read_tokens, InferenceUsage.cache_write_tokens,
+    InferenceUsage.cost_usd, InferenceUsage.cost_status, InferenceUsage.cost_source,
 )
 
 
@@ -151,7 +158,7 @@ async def undispatched_failures(runtime: Any, db: Any, records: list[Any]) -> se
     )))
 
 
-def inference_event(row: InferenceUsage) -> UsageEvent:
+def inference_event(row: Any) -> UsageEvent:
     return UsageEvent(
         row.id, row.turn_id, row.session_id, row.actor_id, row.model, record_time(row.created_at),
         requests=0 if row.status == "not_dispatched" else 1,
@@ -213,10 +220,12 @@ def unique_publications(rows: list[PRPublication]) -> list[PRPublication]:
     """Prefer stable provider IDs; aliases alone never replace a known identity."""
     github_ids: dict[tuple[int, int], set[int]] = defaultdict(set)
     for row in rows:
-        if row.github_id and row.repository_id:
+        if not is_gitlab_publication(row) and row.github_id and row.repository_id:
             github_ids[(row.repository_id, row.number)].add(row.github_id)
 
     def stable_key(row: PRPublication) -> str | None:
+        if is_gitlab_publication(row):
+            return row.id
         if row.github_id:
             return f"github:{row.github_id}"
         if row.repository_id:
@@ -226,7 +235,7 @@ def unique_publications(rows: list[PRPublication]) -> list[PRPublication]:
 
     identities: dict[str, set[str]] = defaultdict(set)
     for row in rows:
-        if key := stable_key(row):
+        if not is_gitlab_publication(row) and (key := stable_key(row)):
             identities[row.url_key].add(key)
     result: dict[str, PRPublication] = {}
     for row in sorted(rows, key=lambda value: (value.created_at, value.id)):
@@ -247,16 +256,51 @@ def unique_publications(rows: list[PRPublication]) -> list[PRPublication]:
     return list(result.values())
 
 
+def gitlab_publication_status(runtime: Any, row: PRPublication) -> dict[str, Any] | None:
+    try:
+        target = json.loads(runtime.security.unseal(row.target))
+    except (ValueError, UnicodeError, InvalidToken):
+        return None
+    if (not isinstance(target, dict) or target.get("provider") != "gitlab"
+            or target.get("project_id") != row.repository_id or type(target.get("created")) is not bool
+            or target.get("state") not in ("open", "draft", "closed", "merged")):
+        return None
+    state = target["state"]
+    return {"state": state, "created": target["created"], "merged_at": (
+        utc(target.get("merged_at"), require_timezone=True) if state == "merged" else None
+    )}
+
+
+def linked_publication(row: PRPublication, receipt: PRPublication) -> bool:
+    if is_gitlab_publication(row) or is_gitlab_publication(receipt):
+        return row.id == receipt.id
+    return bool(
+        row.github_id and row.github_id == receipt.github_id
+        or row.url_key == receipt.url_key and not (
+            row.github_id and receipt.github_id and row.github_id != receipt.github_id
+        )
+    )
+
+
 async def publication_statuses(
     runtime: Any, user: User, publications: list[PRPublication], period: ReportRange, service: PullRequestService,
 ) -> tuple[dict[str, dict[str, Any]], int]:
-    ids = list({row.session_id for row in publications})
-    scopes = await service.contexts(user, ids)
+    github_rows: list[PRPublication] = []
     statuses: dict[str, dict[str, Any]] = {}
+    for row in publications:
+        if is_gitlab_publication(row):
+            if snapshot := gitlab_publication_status(runtime, row):
+                statuses[row.id] = snapshot
+        else:
+            github_rows.append(row)
+    if not github_rows:
+        return statuses, 0
+    ids = list({row.session_id for row in github_rows})
+    scopes = await service.contexts(user, ids)
     checked = 0
     # Prioritize the visible creation cohort; older receipts can contribute
     # merge events, but an unbounded historical network scan is not permitted.
-    wanted = sorted(publications, key=lambda row: (
+    wanted = sorted(github_rows, key=lambda row: (
         not period.contains(utc(row.created_at)), row.created_at,
     ))[:MAX_PR_STATUS_READS]
 
@@ -286,7 +330,7 @@ async def publication_statuses(
     # Cache entries are scoped to the viewer's CURRENT native connections.
     # A read must not survive account revocation while GitHub is awaited.
     fresh = await service.contexts(user, ids)
-    for row in publications:
+    for row in github_rows:
         if row.session_id not in fresh or fresh[row.session_id] != scopes.get(row.session_id):
             statuses.pop(row.id, None)
     return statuses, checked
@@ -295,7 +339,10 @@ async def publication_statuses(
 def pr_metrics(
     publications: list[PRPublication], statuses: dict[str, dict[str, Any]], period: ReportRange,
 ) -> dict[str, Any]:
-    created = [row for row in publications if period.contains(utc(row.created_at))]
+    created = [
+        row for row in publications if period.contains(utc(row.created_at))
+        and (not is_gitlab_publication(row) or statuses.get(row.id, {}).get("created") is True)
+    ]
     distribution = dict.fromkeys(("open", "draft", "closed", "merged", "unknown"), 0)
     for row in created:
         distribution[statuses.get(row.id, {}).get("state", "unknown")] += 1
@@ -345,14 +392,14 @@ async def report(
         turns = list((await db.execute(filtered(select(*TURN_COLUMNS).where(
             Turn.created_at >= lower, Turn.created_at < upper,
         ), model, status, actor_ids).limit(MAX_TURNS + 1))).all())
-        ledger_query = select(InferenceUsage).join(
+        ledger_query = select(*LEDGER_COLUMNS).join(
             Turn, Turn.id == InferenceUsage.turn_id, isouter=True,
         ).where(InferenceUsage.created_at >= lower, InferenceUsage.created_at < upper)
         if model:
             ledger_query = ledger_query.where(Turn.model == model)
-        ledger = list(await db.scalars(filtered(
+        ledger = list((await db.execute(filtered(
             ledger_query, None, status, actor_ids, table=InferenceUsage,
-        ).limit(MAX_INFERENCES + 1)))
+        ).limit(MAX_INFERENCES + 1))).all())
         if len(turns) > MAX_TURNS or len(ledger) > MAX_INFERENCES:
             raise HTTPException(422, "Too many matching records. Narrow the date range or filters.")
         ids = {row.id for row in turns}
@@ -398,15 +445,18 @@ async def report(
             # Filters select candidate identities, never their creator. Bring
             # every receipt for those identities into canonical attribution
             # before filtering; a later actor cannot claim an existing PR.
-            github_ids = {row.github_id for row in publications if row.github_id}
-            repo_ids = {(row.repository_id, row.number) for row in publications if row.repository_id}
-            urls = {row.url_key for row in publications}
+            github = [row for row in publications if not is_gitlab_publication(row)]
+            gitlab_ids = {row.id for row in publications if is_gitlab_publication(row)}
+            github_ids = {row.github_id for row in github if row.github_id}
+            repo_ids = {(row.repository_id, row.number) for row in github if row.repository_id}
+            urls = {row.url_key for row in github}
+            github_match = ~PRPublication.id.startswith(GITLAB_PUBLICATION_PREFIX) & or_(
+                PRPublication.github_id.in_(github_ids),
+                tuple_(PRPublication.repository_id, PRPublication.number).in_(repo_ids),
+                PRPublication.url_key.in_(urls),
+            )
             publications = list(await db.scalars(select(PRPublication).where(
-                PRPublication.created_at < upper, or_(
-                    PRPublication.github_id.in_(github_ids),
-                    tuple_(PRPublication.repository_id, PRPublication.number).in_(repo_ids),
-                    PRPublication.url_key.in_(urls),
-                ),
+                PRPublication.created_at < upper, or_(PRPublication.id.in_(gitlab_ids), github_match),
             ).limit(MAX_TURNS + 1)))
             if len(publications) > MAX_TURNS:
                 raise HTTPException(422, "Too many correlated publication receipts match. Narrow the filters.")
@@ -456,13 +506,7 @@ async def report(
               and period.contains(statuses[row.id]["merged_at"])]
     linked_pairs = {
         (person(row.actor_id), receipt.session_id)
-        for row in merged for receipt in receipt_rows
-        if (
-            row.github_id and row.github_id == receipt.github_id
-            or row.url_key == receipt.url_key and not (
-                row.github_id and receipt.github_id and row.github_id != receipt.github_id
-            )
-        )
+        for row in merged for receipt in receipt_rows if linked_publication(row, receipt)
     }
     linked_events: list[UsageEvent] = []
     linked_unknown: set[str] = set()
@@ -472,7 +516,7 @@ async def report(
     if linked_pairs:
         linked_ids = {session for _, session in linked_pairs}
         async with runtime.database.sessions() as db:
-            linked_ledger_query = select(InferenceUsage).join(Turn, Turn.id == InferenceUsage.turn_id, isouter=True).where(
+            linked_ledger_query = select(*LEDGER_COLUMNS).join(Turn, Turn.id == InferenceUsage.turn_id, isouter=True).where(
                 InferenceUsage.session_id.in_(linked_ids), InferenceUsage.created_at < upper,
             )
             linked_turn_query = select(*TURN_COLUMNS).where(
@@ -481,7 +525,7 @@ async def report(
             if model:
                 linked_ledger_query = linked_ledger_query.where(Turn.model == model)
                 linked_turn_query = linked_turn_query.where(Turn.model == model)
-            linked_ledger = list(await db.scalars(linked_ledger_query.limit(MAX_INFERENCES + 1)))
+            linked_ledger = list((await db.execute(linked_ledger_query.limit(MAX_INFERENCES + 1))).all())
             linked_turns = list((await db.execute(linked_turn_query.limit(MAX_TURNS + 1))).all())
             linked_limited = len(linked_ledger) > MAX_INFERENCES or len(linked_turns) > MAX_TURNS
             linked_deltas = await usage_deltas(runtime, db, linked_turns)
@@ -517,88 +561,147 @@ async def report(
         ) for row in values)
 
     active_sessions = {row.session_id for row in turns} | {row.session_id for row in ledger}
-    totals = usage_totals(events, unknown_turns=unknown, capture_gaps=gaps)
-    summary = {
-        **turn_metrics(rows), **totals.view(), "sessions": len(active_sessions),
-        "sessions_active": len(active_sessions), "sessions_created": len(created_sessions),
-        **pr_metrics(publications, statuses, period),
-        "cost_per_merged_pr_usd": cost_per_merge(
-            usage_totals(linked_events, unknown_turns=linked_unknown, capture_gaps=linked_gaps), len(merged),
-            statuses_complete=complete_status(publications) and not untracked,
-        ),
-    }
-    by_user = []
-    contributors = (
-        {person(row.actor_id) for row in turns} | {item.user_id for item in events}
-        | {person(row.owner_id) for row in created_sessions}
-        | {person(row.actor_id) for row in publications if period.contains(utc(row.created_at))}
-        | {person(row.actor_id) for row in merged}
-    )
-    for identity in sorted(contributors):
-        user_events = [item for item in events if item.user_id == identity]
-        user_turns = [row for row in turns if person(row.actor_id) == identity]
-        user_prs = [row for row in publications if person(row.actor_id) == identity]
-        user_merged = [row for row in merged if person(row.actor_id) == identity]
-        user_ids = {row.id for row in user_turns}
-        linked_user_ids = {key for key, actor_id in linked_actors.items() if actor_id == identity}
-        active = {row.session_id for row in user_turns} | {item.session_id for item in user_events}
-        by_user.append({
-            "user_id": identity, **turn_metrics([row for row in rows if row["user_id"] == identity]),
-            **usage_totals(user_events, unknown_turns=unknown & user_ids, capture_gaps=gaps & user_ids).view(),
-            "sessions": len(active), "sessions_active": len(active),
-            "sessions_created": sum(person(row.owner_id) == identity for row in created_sessions),
-            **pr_metrics(user_prs, statuses, period),
+    events_by_user: dict[str, list[UsageEvent]] = defaultdict(list)
+    events_by_model: dict[str, list[UsageEvent]] = defaultdict(list)
+    events_by_day: dict[str, list[UsageEvent]] = {day: [] for day in period.dates()}
+    model_turn_ids: dict[str, set[str]] = defaultdict(set)
+    period_models: set[str] = set()
+    for item in events:
+        events_by_user[item.user_id].append(item)
+        events_by_model[item.model].append(item)
+        model_turn_ids[item.model].add(item.turn_id)
+        if period.contains(item.created_at):
+            period_models.add(item.model)
+            events_by_day[item.created_at.date().isoformat()].append(item)
+    turns_by_user: dict[str, list[Any]] = defaultdict(list)
+    turn_created: dict[str, datetime] = {}
+    turn_finished: dict[str, datetime | None] = {}
+    for row in turns:
+        turns_by_user[person(row.actor_id)].append(row)
+        model_turn_ids[row.model].add(row.id)
+        turn_created[row.id] = record_time(row.created_at)
+        turn_finished[row.id] = record_time(row.finished_at) if row.finished_at else None
+    rows_by_id = {row["id"]: row for row in rows}
+    rows_by_user: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        rows_by_user[row["user_id"]].append(row)
+    created_session_times = [(person(row.owner_id), utc(row.created_at)) for row in created_sessions]
+    created_sessions_by_user: dict[str, int] = defaultdict(int)
+    for owner_id, _ in created_session_times:
+        created_sessions_by_user[owner_id] += 1
+    prs_by_user: dict[str, list[PRPublication]] = defaultdict(list)
+    for row in publications:
+        prs_by_user[person(row.actor_id)].append(row)
+    merged_by_user: dict[str, list[PRPublication]] = defaultdict(list)
+    for row in merged:
+        merged_by_user[person(row.actor_id)].append(row)
+    linked_events_by_user: dict[str, list[UsageEvent]] = defaultdict(list)
+    for item in linked_events:
+        linked_events_by_user[item.user_id].append(item)
+    linked_ids_by_user: dict[str, set[str]] = defaultdict(set)
+    for key, actor_id in linked_actors.items():
+        linked_ids_by_user[actor_id].add(key)
+
+    with localcontext() as decimal_context:
+        decimal_context.prec = 128
+        totals = usage_totals(events, unknown_turns=unknown, capture_gaps=gaps)
+        summary = {
+            **turn_metrics(rows), **totals.view(), "sessions": len(active_sessions),
+            "sessions_active": len(active_sessions), "sessions_created": len(created_sessions),
+            **pr_metrics(publications, statuses, period),
             "cost_per_merged_pr_usd": cost_per_merge(
-                usage_totals(
-                    (item for item in linked_events if item.user_id == identity),
-                    unknown_turns=linked_unknown & linked_user_ids, capture_gaps=linked_gaps & linked_user_ids,
-                ), len(user_merged),
-                statuses_complete=complete_status(user_prs) and not untracked_by_user.get(identity, 0),
+                usage_totals(linked_events, unknown_turns=linked_unknown, capture_gaps=linked_gaps), len(merged),
+                statuses_complete=complete_status(publications) and not untracked,
             ),
-        })
-    by_user.sort(key=lambda row: (-row["prs_merged"], -row["turns"], row["user_id"]))
-    series = daily_usage(events, period)
-    cumulative_incomplete = False
-    for day in series:
-        day_start = utc(day["date"])
-        assert day_start is not None
-        day_period = ReportRange(max(day_start, period.start), min(day_start + timedelta(days=1), period.end), "custom")
-        day_events = [item for item in events if day_period.contains(item.created_at)]
-        created_turns = [row for row in turns if day_period.contains(utc(row.created_at))]
-        day_turn_ids = {item.turn_id for item in day_events} | {row.id for row in created_turns}
-        day_active = {item.session_id for item in day_events} | {row.session_id for row in created_turns}
-        possible_ids = {
-            row.id for row in turns if record_time(row.created_at) < day_period.end
-            and (not row.finished_at or record_time(row.finished_at) >= day_period.start)
         }
-        day_unknown, day_gaps = unknown & possible_ids, gaps & possible_ids
-        cumulative_incomplete |= bool(day_unknown or day_gaps)
-        if cumulative_incomplete:
-            day["cumulative_pricing_status"] = "partial" if day["cumulative_cost_usd"] is not None else "unpriced"
-        day.update({
-            **usage_totals(day_events, unknown_turns=day_unknown, capture_gaps=day_gaps).view(),
-            **turn_metrics([row for row in rows if row["id"] in day_turn_ids]),
-            "sessions": len(day_active), "sessions_active": len(day_active),
-            "sessions_created": sum(day_period.contains(utc(row.created_at)) for row in created_sessions),
-            **pr_metrics(publications, statuses, day_period),
-        })
-        for entry in day["models"]:
-            model_ids = {row.id for row in turns if row.model == entry["model"]} | {
-                item.turn_id for item in events if item.model == entry["model"]
+        by_user = []
+        contributors = (
+            set(turns_by_user) | set(events_by_user) | set(created_sessions_by_user)
+            | {person(row.actor_id) for row in publications if period.contains(utc(row.created_at))}
+            | set(merged_by_user)
+        )
+        for identity in sorted(contributors):
+            user_events = events_by_user.get(identity, [])
+            user_turns = turns_by_user.get(identity, [])
+            user_prs = prs_by_user.get(identity, [])
+            user_merged = merged_by_user.get(identity, [])
+            user_ids = {row.id for row in user_turns}
+            linked_user_ids = linked_ids_by_user.get(identity, set())
+            active = {row.session_id for row in user_turns} | {item.session_id for item in user_events}
+            by_user.append({
+                "user_id": identity, **turn_metrics(rows_by_user.get(identity, [])),
+                **usage_totals(user_events, unknown_turns=unknown & user_ids, capture_gaps=gaps & user_ids).view(),
+                "sessions": len(active), "sessions_active": len(active),
+                "sessions_created": created_sessions_by_user.get(identity, 0),
+                **pr_metrics(user_prs, statuses, period),
+                "cost_per_merged_pr_usd": cost_per_merge(
+                    usage_totals(
+                        linked_events_by_user.get(identity, ()),
+                        unknown_turns=linked_unknown & linked_user_ids, capture_gaps=linked_gaps & linked_user_ids,
+                    ), len(user_merged),
+                    statuses_complete=complete_status(user_prs) and not untracked_by_user.get(identity, 0),
+                ),
+            })
+        by_user.sort(key=lambda row: (-row["prs_merged"], -row["turns"], row["user_id"]))
+        sorted_period_models = sorted(period_models)
+        series = []
+        cumulative = UsageTotals()
+        cumulative_incomplete = False
+        for day_key, day_events in events_by_day.items():
+            day_start = utc(day_key)
+            assert day_start is not None
+            day_period = ReportRange(max(day_start, period.start), min(day_start + timedelta(days=1), period.end), "custom")
+            day_model_totals = {name: UsageTotals() for name in sorted_period_models}
+            day_totals = UsageTotals()
+            for item in day_events:
+                cumulative.add(item)
+                day_totals.add(item)
+                day_model_totals[item.model].add(item)
+            created_turns = [row for row in turns if day_period.contains(turn_created[row.id])]
+            day_turn_ids = {item.turn_id for item in day_events} | {row.id for row in created_turns}
+            day_active = {item.session_id for item in day_events} | {row.session_id for row in created_turns}
+            possible_ids = {
+                row.id for row in turns if turn_created[row.id] < day_period.end
+                and (turn_finished[row.id] is None or turn_finished[row.id] >= day_period.start)
             }
-            entry.update(usage_totals(
-                (item for item in day_events if item.model == entry["model"]),
-                unknown_turns=day_unknown & model_ids, capture_gaps=day_gaps & model_ids,
-            ).view())
-    by_model = model_totals(events)
-    for entry in by_model:
-        model_ids = {row.id for row in turns if row.model == entry["model"]} | {
-            item.turn_id for item in events if item.model == entry["model"]
-        }
-        entry.update(usage_totals(
-            (item for item in events if item.model == entry["model"]),
-            unknown_turns=unknown & model_ids, capture_gaps=gaps & model_ids,
-        ).view())
+            day_unknown, day_gaps = unknown & possible_ids, gaps & possible_ids
+            day_totals.unknown_request_turns.update(day_unknown)
+            day_totals.capture_gap_turns.update(day_gaps)
+            cumulative_incomplete |= bool(day_unknown or day_gaps)
+            cum_view = cumulative.view()
+            cum_status = (
+                ("partial" if cum_view["cost_usd"] is not None else "unpriced")
+                if cumulative_incomplete else cumulative.pricing_status
+            )
+            day_models = []
+            for name in sorted_period_models:
+                mt = day_model_totals[name]
+                if day_unknown or day_gaps:
+                    mids = model_turn_ids[name]
+                    mt.unknown_request_turns.update(day_unknown & mids)
+                    mt.capture_gap_turns.update(day_gaps & mids)
+                day_models.append({"model": name, **mt.view()})
+            series.append({
+                "date": day_key,
+                **day_totals.view(),
+                "models": day_models,
+                "cumulative_cost_usd": cum_view["cost_usd"],
+                "cumulative_cost_usd_exact": cum_view["cost_usd_exact"],
+                "cumulative_pricing_status": cum_status,
+                **turn_metrics([rows_by_id[tid] for tid in day_turn_ids if tid in rows_by_id]),
+                "sessions": len(day_active), "sessions_active": len(day_active),
+                "sessions_created": sum(day_period.contains(created_at) for _, created_at in created_session_times),
+                **pr_metrics(publications, statuses, day_period),
+            })
+        by_model = []
+        for name in sorted(events_by_model):
+            mids = model_turn_ids[name]
+            by_model.append({
+                "model": name,
+                **usage_totals(
+                    events_by_model[name], unknown_turns=unknown & mids, capture_gaps=gaps & mids,
+                ).view(),
+            })
     financial = None
     private_activity_details = 0
     if billing is not None:
@@ -662,14 +765,14 @@ async def report(
                     for row in publications
                 ),
                 "unclassified_confirmed_create_calls": untracked,
-                "pr_tracking": "confirmed_native_github_tool_receipts",
+                "pr_tracking": "confirmed_native_github_and_gitlab_tool_receipts",
             },
             "methodology": {
                 **performance_report.METHODOLOGY,
                 "users": "User totals and filters combine saved Slack accounting links with their Google or SSO account. Names and emails alone never merge users; recorded actor IDs are preserved.",
                 "sessions": "Created uses Session.created_at; active is distinct sessions with a newly admitted turn or recorded inference in range. Daily active counts are distinct per UTC date.",
-                "prs_created": "Confirmed native GitHub create_pull_request receipts, dated by confirmation. Attachments, mentions, shell/CLI creations and old engine history are not counted.",
-                "prs_merged": "Verified GitHub merge events in range, including older creations. Status counts describe the creation cohort's current verified state; unavailable reads remain unknown.",
+                "prs_created": "Confirmed native GitHub PR and GitLab MR creation receipts, dated by confirmation. Attachments, mentions, shell/CLI creations and old engine history are not counted.",
+                "prs_merged": "Verified merge dates in range, including older creations. GitHub uses current authorized reads; GitLab uses the latest recorded confirmed observation. Missing dates are unknown. Unclassified creation calls cover GitHub only.",
                 "cost": "Actual reported USD subtotal only; partial coverage excludes missing amounts, never estimates them. Inference attempts use their recorded timestamp. Historical usage subtracts the exact admitted conversation's cumulative seed and stays unknown if that seed is unavailable. Only turns with no attempt ledger use this unpriced fallback.",
                 "requests": "New ledger requests count observed HTTP attempts, including retries. Historical fallback uses the admitted-seed usage delta. Attached steering inputs remain in input/turn counts but their inference belongs to the parent turn; they do not add missing-cost records.",
                 "coverage": "Coverage concerns observed records. Failed product turns with no SDK usage and no dispatched request in either durable ledger do not add missing costs. A verified SDK request delta above ALL attempt rows demonstrates a capture gap; retries can mask gaps, so absence of that signal is not proof of complete billing. Baseline reads are bounded and missing baselines remain unknown.",
@@ -747,10 +850,66 @@ def _process_cost_view(steps: list[Any]) -> dict[str, Any]:
     }
 
 
-def _performance_step(step: Any, next_start: str | None, finished_at: str | None, now: str) -> dict[str, Any]:
-    duration = _duration_ms(step.started_at, next_start or finished_at or now)
+def _parse_utc(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, str):
+        return utc(value)
+    return None
+
+
+def _clipped_interval(
+    raw_start: Any,
+    raw_end: Any,
+    step_start: datetime | None,
+    step_end: datetime | None,
+) -> tuple[datetime, datetime] | None:
+    start = _parse_utc(raw_start)
+    end = _parse_utc(raw_end)
+    if start is None or end is None or start >= end:
+        return None
+    if step_start is not None:
+        start = max(start, step_start)
+    if step_end is not None:
+        end = min(end, step_end)
+    return (start, end) if start < end else None
+
+
+def _merged_interval_ms(intervals: list[tuple[datetime, datetime]]) -> float:
+    ordered = sorted(intervals)
+    total = 0.0
+    covered_until: datetime | None = None
+    for start, end in ordered:
+        uncovered_start = start if covered_until is None else max(start, covered_until)
+        if end > uncovered_start:
+            total += (end - uncovered_start).total_seconds() * 1000.0
+            covered_until = end
+    return total
+
+
+def _performance_step(
+    step: Any,
+    turn_finished_at: str | None,
+    now: str,
+    *,
+    spans: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    started_at = utc(step.started_at)
+    recorded_finished_at = getattr(step, "finished_at", None)
+    recorded_end = utc(recorded_finished_at)
+    if recorded_finished_at is not None:
+        duration = _duration_ms(step.started_at, recorded_finished_at)
+        step_end = recorded_end if duration is not None else None
+    elif getattr(step, "output_digest", None) is not None or turn_finished_at is not None:
+        # A committed result without a bound finish receipt, or an ended run,
+        # has no reliable end. Never borrow the next visit, the turn end or now.
+        duration = None
+        step_end = None
+    else:
+        duration = _duration_ms(step.started_at, now)
+        step_end = utc(now) if duration is not None else None
     attempts = []
-    model_intervals = []
+    model_intervals: list[tuple[datetime, datetime]] = []
     for attempt in step.attempts:
         attempt_duration = _duration_ms(attempt.started_at, attempt.finished_at)
         attempts.append({
@@ -763,21 +922,83 @@ def _performance_step(step: Any, next_start: str | None, finished_at: str | None
             "cost_source": attempt.cost_source, "reserved_usd": attempt.reserved_usd,
         })
         if attempt_duration is not None:
-            start = utc(attempt.started_at)
-            end = utc(attempt.finished_at)
-            if start is not None and end is not None and start < end:
-                model_intervals.append((start, end))
+            clipped = _clipped_interval(attempt.started_at, attempt.finished_at, started_at, step_end)
+            if clipped is not None:
+                model_intervals.append(clipped)
 
-    model_intervals.sort()
-    model_ms = 0.0
-    covered_until = None
-    for start, end in model_intervals:
-        uncovered_start = start if covered_until is None else max(start, covered_until)
-        if end > uncovered_start:
-            model_ms += (end - uncovered_start).total_seconds() * 1000.0
-            covered_until = end
+    sandbox_intervals: list[tuple[datetime, datetime]] = []
+    connector_intervals: list[tuple[datetime, datetime]] = []
+    for span in spans:
+        if not isinstance(span, dict):
+            continue
+        clipped = _clipped_interval(span.get("started_at"), span.get("finished_at"), started_at, step_end)
+        if clipped is None:
+            continue
+        category = span.get("category")
+        if category == "sandbox":
+            sandbox_intervals.append(clipped)
+        elif category in ("connector", "mcp"):
+            connector_intervals.append(clipped)
+
+    wait_intervals: list[tuple[datetime, datetime]] = []
+    wait = getattr(step, "wait", None)
+    if wait is not None:
+        wait_start = wait.get("started_at") if isinstance(wait, dict) else getattr(wait, "started_at", None)
+        wait_ready = wait.get("ready_at") if isinstance(wait, dict) else getattr(wait, "ready_at", None)
+        clipped = _clipped_interval(wait_start, wait_ready, started_at, step_end)
+        if clipped is not None:
+            wait_intervals.append(clipped)
+
+    retry_intervals: list[tuple[datetime, datetime]] = []
+    raw_connector_attempts = getattr(step, "connector_attempts", ()) or ()
+    ordered_attempts = sorted(
+        raw_connector_attempts,
+        key=lambda item: (
+            item.get("attempt", 0) if isinstance(item, dict) else getattr(item, "attempt", 0),
+            _parse_utc(item.get("started_at") if isinstance(item, dict) else getattr(item, "started_at", None))
+            or datetime.min.replace(tzinfo=UTC),
+        ),
+    )
+    for index, conn_attempt in enumerate(ordered_attempts):
+        c_start = conn_attempt.get("started_at") if isinstance(conn_attempt, dict) else getattr(conn_attempt, "started_at", None)
+        c_end = conn_attempt.get("finished_at") if isinstance(conn_attempt, dict) else getattr(conn_attempt, "finished_at", None)
+        clipped = _clipped_interval(c_start, c_end, started_at, step_end)
+        if clipped is not None:
+            connector_intervals.append(clipped)
+        outcome = conn_attempt.get("outcome") if isinstance(conn_attempt, dict) else getattr(conn_attempt, "outcome", None)
+        if outcome == "retry":
+            retry_end = None
+            if index + 1 < len(ordered_attempts):
+                next_item = ordered_attempts[index + 1]
+                retry_end = next_item.get("started_at") if isinstance(next_item, dict) else getattr(next_item, "started_at", None)
+            else:
+                retry_end = conn_attempt.get("retry_at") if isinstance(conn_attempt, dict) else getattr(conn_attempt, "retry_at", None)
+            retry_clipped = _clipped_interval(c_end, retry_end, started_at, step_end)
+            if retry_clipped is not None:
+                retry_intervals.append(retry_clipped)
+
+    model_ms = _merged_interval_ms(model_intervals)
     if duration is not None:
         model_ms = min(model_ms, duration)
+    sandbox_ms = _merged_interval_ms(sandbox_intervals) if sandbox_intervals else None
+    wait_ms = _merged_interval_ms(wait_intervals) if wait_intervals else None
+    connector_ms = _merged_interval_ms(connector_intervals) if connector_intervals else None
+    retry_wait_ms = _merged_interval_ms(retry_intervals) if retry_intervals else None
+    if duration is not None:
+        if sandbox_ms is not None:
+            sandbox_ms = min(sandbox_ms, duration)
+        if wait_ms is not None:
+            wait_ms = min(wait_ms, duration)
+        if connector_ms is not None:
+            connector_ms = min(connector_ms, duration)
+        if retry_wait_ms is not None:
+            retry_wait_ms = min(retry_wait_ms, duration)
+        attributed_ms = _merged_interval_ms(
+            model_intervals + sandbox_intervals + wait_intervals + connector_intervals + retry_intervals,
+        )
+        unattributed_ms: float | None = max(0.0, duration - min(attributed_ms, duration))
+    else:
+        unattributed_ms = None
     return {
         "ordinal": step.ordinal, "node_id": step.node_id, "node_kind": step.node_kind,
         "operation": step.operation,
@@ -785,12 +1006,39 @@ def _performance_step(step: Any, next_start: str | None, finished_at: str | None
         "effort": step.selection.effort if step.selection is not None else None,
         "started_at": step.started_at, "duration_ms": duration,
         "model_ms": model_ms, "other_ms": max(0.0, (duration or 0.0) - model_ms),
+        "sandbox_ms": sandbox_ms, "wait_ms": wait_ms,
+        "connector_ms": connector_ms, "retry_wait_ms": retry_wait_ms,
+        "unattributed_ms": unattributed_ms,
         "inference_requests": step.inference_requests,
         "attempts_limited": step.attempts_limited,
         "input_tokens": step.input_tokens, "output_tokens": step.output_tokens,
         "reasoning_tokens": step.reasoning_tokens,
         "cost": _step_cost_view(step.cost), "attempts": attempts,
     }
+
+
+async def _process_steps(database: Any, db: Any, turn_id: str) -> list[Any]:
+    steps: list[Any] = []
+    seen: set[int] = set()
+    after = 0
+    try:
+        while True:
+            detail = await database.graphs.steps(
+                db, turn_id, after=after, limit=PROCESS_STEPS_PAGE, objects=None, viewer_id=None,
+            )
+            page = list(detail.steps)
+            for step in page:
+                if step.ordinal in seen:
+                    continue
+                seen.add(step.ordinal)
+                steps.append(step)
+            next_after = detail.next_after
+            if next_after is None or next_after <= after or not page:
+                break
+            after = next_after
+    except PermissionError:
+        return []
+    return steps
 
 
 async def processes(
@@ -813,28 +1061,56 @@ async def processes(
     identities = await report_identities(runtime)
     actor_ids = identities.actors(user_id)
     async with runtime.database.sessions() as db:
+        measured = select(InferenceUsage.graph_run_id).outerjoin(
+            Turn, Turn.id == InferenceUsage.graph_run_id,
+        ).where(
+            InferenceUsage.created_at >= lower, InferenceUsage.created_at < upper,
+            InferenceUsage.graph_run_id.is_not(None), InferenceUsage.graph_run_id != "",
+        )
+        # Prefer root-turn attribution. The ledger is the surviving source
+        # for actor/model when a carried run no longer has a root turn.
+        if model:
+            measured = measured.where(func.coalesce(Turn.model, InferenceUsage.model) == model)
+        if actor_ids is not None:
+            measured = measured.where(func.coalesce(Turn.actor_id, InferenceUsage.actor_id).in_(actor_ids))
+        if status:
+            measured = measured.where(Turn.status == status)
+        runs = measured.distinct().subquery()
+        total = await db.scalar(select(func.count()).select_from(runs)) or 0
         query = select(
             Turn.id, Turn.session_id, Turn.actor_id, Turn.model, Turn.status,
             Turn.created_at, Turn.finished_at,
         ).join(
             AgentGraphAdmission, AgentGraphAdmission.turn_id == Turn.id,
-        ).where(Turn.created_at >= lower, Turn.created_at < upper)
-        query = filtered(query, model, status, actor_ids)
-        total = await db.scalar(select(func.count()).select_from(query.subquery())) or 0
+        ).where(Turn.id.in_(select(runs.c.graph_run_id)))
         rows = list((await db.execute(
-            query.order_by(Turn.created_at.desc()).limit(limit).offset(offset),
-        )).all())
-        if not rows:
-            return {"processes": [], "total": total, "limit": limit, "offset": offset}
+            query.order_by(Turn.created_at.desc(), Turn.id.desc()).limit(limit).offset(offset),
+        )).all()) if total else []
         session_ids = {row.session_id for row in rows}
         titles = dict((await db.execute(
             select(Session.id, Session.title).where(Session.id.in_(session_ids)),
         )).all()) if session_ids else {}
+        turn_ids = [row.id for row in rows]
         admissions = {
             row.turn_id: row for row in await db.scalars(select(AgentGraphAdmission).where(
-                AgentGraphAdmission.turn_id.in_([row.id for row in rows]),
+                AgentGraphAdmission.turn_id.in_(turn_ids),
             ))
         }
+        spans_by_step: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+        if turn_ids:
+            span_rows = await db.execute(
+                select(Event.turn_id, Event.content).where(
+                    Event.turn_id.in_(turn_ids),
+                    Event.kind == SPAN_KIND,
+                ),
+            )
+            for span_turn_id, raw_content in span_rows.all():
+                try:
+                    payload = json.loads(raw_content)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(payload, dict) and isinstance(payload.get("visit"), int) and not isinstance(payload.get("visit"), bool):
+                    spans_by_step[(span_turn_id, payload["visit"])].append(payload)
         processes: list[dict[str, Any]] = []
         now = datetime.now(UTC).isoformat()
         for row in rows:
@@ -845,19 +1121,15 @@ async def processes(
             if not isinstance(manifest, dict):
                 manifest = {}
             name = manifest.get("name") if isinstance(manifest.get("name"), str) else admission.graph_id
-            try:
-                detail = await runtime.database.graphs.steps(
-                    db, row.id, limit=100, objects=None, viewer_id=None,
-                )
-                step_rows = list(detail.steps)
-            except PermissionError:
-                step_rows = []
+            step_rows = await _process_steps(runtime.database, db, row.id)
             step_views = [
                 _performance_step(
-                    step, step_rows[index + 1].started_at if index + 1 < len(step_rows) else None,
-                    row.finished_at, now,
+                    step,
+                    row.finished_at,
+                    now,
+                    spans=spans_by_step.get((row.id, step.ordinal), ()),
                 )
-                for index, step in enumerate(step_rows)
+                for step in step_rows
             ]
             processes.append({
                 "turn_id": row.id, "session_id": row.session_id,
@@ -873,6 +1145,6 @@ async def processes(
                 "steps": step_views,
             })
     fresh = await runtime.database.user(user.id)
-    if fresh.role != "admin" or fresh.auth_version != user.auth_version:
+    if not fresh.enabled or fresh.role != "admin" or fresh.auth_version != user.auth_version:
         raise HTTPException(401, "Your access changed. Sign in again.")
     return {"processes": processes, "total": total, "limit": limit, "offset": offset}

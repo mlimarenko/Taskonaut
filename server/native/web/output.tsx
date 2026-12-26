@@ -71,8 +71,7 @@ function FilePreview({ sessionId, resource, active, onOpenFile, onName, onOpenSt
   const [source, setSource] = useState(false)
   const [revision, setRevision] = useState(0)
   const heading = useRef<HTMLHeadingElement>(null)
-  const nameCallback = useRef(onName)
-  nameCallback.current = onName
+  const reportName = useEffectEvent((name: string) => onName?.(name))
   const path = resource.id
     ? `/sessions/${encodeURIComponent(sessionId)}/file-preview/${resource.kind}/${encodeURIComponent(resource.id)}`
     : null
@@ -87,11 +86,11 @@ function FilePreview({ sessionId, resource, active, onOpenFile, onName, onOpenSt
     const controller = new AbortController()
     setLoading(true); setMediaError(false)
     void getSessionFilePreview({ path: { session_id: sessionId, kind, resource_id: id }, signal: controller.signal }).then(({ data: value }) => {
-      if (!controller.signal.aborted) { setPreview(value); setError(null); setLoading(false); nameCallback.current?.(value.name) }
+      if (!controller.signal.aborted) { setPreview(value); setError(null); setLoading(false); reportName(value.name) }
     }, reason => {
       if (controller.signal.aborted) return
       if (heading.current?.closest("header")?.querySelector(".output-origin :focus, a[download]:focus")) heading.current.focus()
-      nameCallback.current?.(t("workspace.outputPreview"))
+      reportName(t("workspace.outputPreview"))
       setPreview(null); setError(reason); setLoading(false)
     })
     return () => controller.abort()

@@ -1,7 +1,5 @@
 """Broker-owned sockets with request-local HTTP state and explicit shutdown."""
 
-from __future__ import annotations
-
 import httpx2 as httpx
 
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity, InferenceUsageTransport

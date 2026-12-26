@@ -8,19 +8,21 @@ import { graphNodeGlyphs } from "./agent-graph-topology"
 
 const blockCatalog = [
   { kind: "agent", useCase: "editor.useCase.agent" },
+  { kind: "decision", useCase: "editor.useCase.decision" },
   { kind: "condition", useCase: "editor.useCase.condition" },
   { kind: "wait", useCase: "editor.useCase.wait" },
   { kind: "deterministic", useCase: "editor.useCase.deterministic" },
   { kind: "workspace", useCase: "editor.useCase.workspace" },
 ] as const
 
-export function GraphBlockPalette({ source, trigger, tabIndex, disabled, atLimit, agentAvailable, modelNotice, onPick }: {
+export function GraphBlockPalette({ source, trigger, tabIndex, disabled, atLimit, agentAvailable, decisionAvailable, modelNotice, onPick }: {
   source?: string
   trigger?: React.Ref<HTMLButtonElement>
   tabIndex?: number
   disabled: boolean
   atLimit: boolean
   agentAvailable: boolean
+  decisionAvailable: boolean
   modelNotice: string | null
   onPick: (kind: (typeof blockCatalog)[number]["kind"]) => void
 }) {
@@ -63,12 +65,12 @@ export function GraphBlockPalette({ source, trigger, tabIndex, disabled, atLimit
       {modelNotice && <p>{modelNotice}</p>}
       {matches.length
         ? <ul ref={results} className="agent-graph-palette-list">{matches.map(item => <li key={item.kind}>
-          <Button type="button" variant="ghost" disabled={item.kind === "agent" && !agentAvailable} onClick={() => {
+          <Button type="button" variant="ghost" disabled={item.kind === "agent" && !agentAvailable || item.kind === "decision" && !decisionAvailable} onClick={() => {
             picked.current = true
             setOpen(false)
             onPick(item.kind)
           }}>
-            <item.Glyph data-block-kind={item.kind} aria-hidden="true" /><span className="agent-graph-palette-name">{item.label}</span><span className="agent-graph-palette-use">{item.useCase}</span>
+            <item.Glyph data-block-kind={item.kind} aria-hidden="true" /><span className="agent-graph-palette-name">{item.label}</span><span className="agent-graph-palette-use">{item.kind === "decision" && !decisionAvailable && !modelNotice ? t("graphFields.noDecisionModels") : item.useCase}</span>
           </Button></li>)}</ul>
         : <p role="status">{t("editor.paletteEmpty")}</p>}
     </PopoverContent>

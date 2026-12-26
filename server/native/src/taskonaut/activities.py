@@ -1,7 +1,5 @@
 """Application I/O boundaries around native agent execution."""
 
-from __future__ import annotations
-
 import asyncio
 from contextlib import suppress
 from dataclasses import replace

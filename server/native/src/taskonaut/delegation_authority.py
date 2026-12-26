@@ -6,15 +6,13 @@ selection stay usable without acquiring personal capabilities from a shared
 assignment. Generated turns additionally retain the exact admitted grants.
 """
 
-from __future__ import annotations
-
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from pydantic import TypeAdapter
 
-from .contracts import ExecutionContext, Grant, PreparedTurn
+from .contracts import PREPARED_TURN, ExecutionContext, Grant
 from .delegation_models import DelegatedSession
 from .models import Session, Turn
 
@@ -32,12 +30,16 @@ class DelegatedAuthority:
     parent_turn_id: str | None = None
 
 
+DELEGATED_AUTHORITY = TypeAdapter(DelegatedAuthority)
+_GRANTS = TypeAdapter(list[Grant])
+
+
 async def saved_authority(
     database: Database, db: AsyncSession, link: DelegatedSession, *, depth: int = 0,
 ) -> DelegatedAuthority:
     value = json.loads(database.security.unseal(link.grants))
     if isinstance(value, dict):
-        authority = TypeAdapter(DelegatedAuthority).validate_python(value)
+        authority = DELEGATED_AUTHORITY.validate_python(value)
         authority.parent_turn_id = authority.parent_turn_id or link.parent_turn_id
         return authority
     # Earlier revisions sealed just the grant list. Recover context from the
@@ -45,13 +47,13 @@ async def saved_authority(
     parent = await db.get(Turn, link.parent_turn_id)
     if parent is None or parent.preparation is None or depth >= 2:
         raise PermissionError("The delegated task's original authority is unavailable.")
-    original = TypeAdapter(PreparedTurn).validate_json(database.security.unseal(parent.preparation))
+    original = PREPARED_TURN.validate_json(database.security.unseal(parent.preparation))
     context = original.scope.authority
     ancestor = await db.get(DelegatedSession, link.parent_session_id)
     if ancestor is not None and original.scope.execution_context is None:
         context = (await saved_authority(database, db, ancestor, depth=depth + 1)).context
     return DelegatedAuthority(
-        context, TypeAdapter(list[Grant]).validate_python(value),
+        context, _GRANTS.validate_python(value),
         parent_turn_id=link.parent_turn_id,
     )
 

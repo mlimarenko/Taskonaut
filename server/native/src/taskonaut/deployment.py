@@ -1,7 +1,5 @@
 """Install, check, and run the versioned Docker package."""
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import copy
@@ -36,6 +34,9 @@ from .deployment_config import (
 )
 from .security import valid_initial_administrator
 
+MAINTENANCE_DRAIN_CHANGED = "The recorded maintenance drain changed; ingress remains closed."
+INSTALLATION_STATE_CHANGED = "The installation state changed."
+INITIALIZATION_SERVICE_FIRST = "Run the initialization service first."
 
 def read_recovery_password(password_stdin: bool) -> str:
     """Read a new administrator password without echo or a terminal fallback."""
@@ -161,12 +162,18 @@ def confirms(status: dict, intent: dict, *, paused: bool) -> bool:
     )
 
 
-async def reconcile_control(values: dict[str, str], command: str, intent: dict) -> dict:
+async def reconcile_control(values: dict[str, str], command: str, intent: dict, *, drain: dict | None = None) -> dict:
     """Inspect a lost acknowledgement before repeating the original fenced command."""
     status = await control(values, "status")
     paused = command == "request"
     if confirms(status, intent, paused=paused):
         return status
+    if drain is not None:
+        from .deployment_guard import pause_pin_from_intent
+
+        pin = pause_pin_from_intent(drain, intent["expected_generation"], values)
+        if not confirms(status, drain, paused=True) or status["request_fingerprint"] != pin.fingerprint:
+            raise InstallationError(MAINTENANCE_DRAIN_CHANGED)
     workers = [{key: value for key, value in worker.items() if key != "maintenance_drain"}
                for worker in status["workers"]]
     if (
@@ -181,7 +188,7 @@ async def reconcile_control(values: dict[str, str], command: str, intent: dict) 
     return receipt
 
 
-async def health(values: dict[str, str], *, expected_revision: str | None = None) -> None:
+async def health(values: dict[str, str], *, expected_revision: str | None = None) -> dict[str, str]:
     identities = {}
     async with httpx.AsyncClient(timeout=10) as client:
         for role in ("coordinator", "broker", "worker", "api"):
@@ -212,18 +219,32 @@ async def health(values: dict[str, str], *, expected_revision: str | None = None
             "X-Taskonaut-Core", "X-Taskonaut-Role", "X-Taskonaut-Build", "X-Taskonaut-Owner",
         )):
             raise InstallationError("The public broker route does not reach the verified broker owner.")
+    return {role: headers["X-Taskonaut-Owner"] for role, headers in identities.items()}
 
 
-def ingress(environment: dict[str, str], *, ready: bool) -> None:
-    """Publish only a nonsecret marker on the proxy's dedicated volume."""
+def ingress(environment: dict[str, str], *, ready: bool, history: bool = False) -> None:
+    """Keep the conversation route available on both sides of the admission switch."""
     directory = state_path(environment).parent / "ingress"
     directory.mkdir(exist_ok=True, mode=0o755)
     os.chmod(directory, 0o755)
     marker = directory / "ready"
+    reads = directory / "history"
     if ready:
         marker.touch(mode=0o644)
+        reads.unlink(missing_ok=True)
     else:
+        if history:
+            reads.touch(mode=0o644)
+        else:
+            reads.unlink(missing_ok=True)
         marker.unlink(missing_ok=True)
+
+
+def require_history_ingress(environment: dict[str, str]) -> None:
+    directory = state_path(environment).parent / "ingress"
+    history = directory / "history"
+    if directory.is_symlink() or history.is_symlink() or not history.is_file() or os.path.lexists(directory / "ready"):
+        raise InstallationError("Expected conversation access with task admission closed.")
 
 
 async def install_financial_state_command(args: argparse.Namespace, environment: dict[str, str]) -> dict:
@@ -239,7 +260,7 @@ async def install_financial_state_command(args: argparse.Namespace, environment:
 
     state = read_state(environment)
     if state is None:
-        raise InstallationError("Run the initialization service first.")
+        raise InstallationError(INITIALIZATION_SERVICE_FIRST)
     # The carry runs from the persisted installation, not a serving environment:
     # configuration() supplies the recorded keys and refuses a conflicting
     # schema, scope or budget before any mutation. The target schema pair comes
@@ -302,7 +323,7 @@ async def recover_maintenance_bootstrap(environment: dict[str, str]) -> dict:
 
     state = read_state(environment)
     if state is None:
-        raise InstallationError("Run the initialization service first.")
+        raise InstallationError(INITIALIZATION_SERVICE_FIRST)
     with preactivation_provisioning():
         values = configuration(environment, state, role="worker")
     if values["TASKONAUT_PRODUCT_MODE"] != "existing":
@@ -375,9 +396,9 @@ async def activate(environment: dict[str, str], state: dict, values: dict[str, s
         finally:
             await engine.dispose()
     await require_default_graph(values)
-    ingress(environment, ready=False)
     if state.get("upgrade"):
         raise InstallationError("Complete the pending maintenance upgrade before opening ingress.")
+    ingress(environment, ready=False)
     await health(values)
     status = await control(values, "status")
     if state.get("activation_pending"):
@@ -400,7 +421,148 @@ async def activate(environment: dict[str, str], state: dict, values: dict[str, s
     return {"installation": "active", "revision": state["revision"], "model_execution": "not_checked"}
 
 
+async def require_resumed_checkpoint(values: dict[str, str], pause, status: dict) -> None:
+    """Bind the preceding planned pause to the sealed SDK restoration, not just two generation numbers."""
+    from sqlalchemy import select
+
+    from .database import Database
+    from .maintenance_workspace import RESUME_KIND, MaintenanceWorkspace
+    from .models import Event, Turn
+    from .product_drain import TERMINAL_TURNS
+    from .product_drain_models import ProductDrainReceipt
+    from .security import Security
+    from .storage import ObjectStore
+
+    settings = deployment_checks.settings(values)
+    security = Security(settings.master_key)
+    database = Database(settings, security)
+    objects = ObjectStore(settings, security)
+    try:
+        async with database.sessions() as db:
+            receipts = (await db.scalars(select(ProductDrainReceipt).where(
+                ProductDrainReceipt.generation == pause.generation,
+            ).limit(101))).all()
+            if not 1 <= len(receipts) <= 100:
+                raise InstallationError("The previous pause has no bounded restoration evidence.")
+            for row in receipts:
+                event = await db.scalar(select(Event).where(
+                    Event.identity == f"{RESUME_KIND}:{row.turn_id}:{pause.generation}",
+                    Event.kind == RESUME_KIND, Event.turn_id == row.turn_id,
+                ))
+                turn = await db.get(Turn, row.turn_id)
+                if (row.phase != "parked" or row.resumed_generation != status["generation"]
+                        or not row.resumed_at or event is None or turn is None or turn.status not in TERMINAL_TURNS
+                        or turn.session_id != event.session_id or turn.workflow_id != row.workflow_id):
+                    raise InstallationError("The parked execution has not settled on the resumed worker.")
+                saved = json.loads(security.unseal(event.content))
+                point = MaintenanceWorkspace.model_validate_json(await objects.get(saved["source"]))
+                if (saved["generation"] != status["generation"] or saved["intent"] != status["request_fingerprint"]
+                        or saved["workflow_run_id"] != row.workflow_run_id or point.phase != "captured"
+                        or point.turn_id != row.turn_id or point.session_id != turn.session_id
+                        or point.workflow_id != row.workflow_id or point.boundary != row.boundary
+                        or point.generation != pause.generation or point.intent_fingerprint != pause.fingerprint):
+                    raise InstallationError("The restored checkpoint does not match the recorded drain and resume.")
+    finally:
+        await database.close()
+
+
+async def recover_upgrade_drain(args: argparse.Namespace, environment: dict[str, str]) -> dict:
+    """Rearm only a resumed, pre-cutover drain. Keep the approved source and target unchanged."""
+    from .deployment_guard import pause_pin_from_intent
+    from .product_drain import PLANNED_PREFIX, request_fingerprint
+    from .product_schema import PRODUCT_SCHEMA_VERSION
+    from .runtime_operator import read_runtime_evidence
+
+    source = state_path(environment).absolute()
+    state = read_runtime_evidence(source, args.state_sha256)
+    upgrade = state.get("upgrade")
+    if (state != read_state(environment) or state.get("phase") != "initialized" or state.get("activation_pending")
+            or not isinstance(upgrade, dict) or upgrade.get("phase") != "requesting_drain"
+            or set(upgrade) - {"serving_owners"} != {"source", "target", "phase", "intent", "drain_command"}
+            or state.get("revision") != args.source_revision or upgrade["source"] != args.source_revision
+            or upgrade["target"] != args.revision or args.source_revision == args.revision
+            or not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (args.revision, args.source_revision))
+            or installed_schema_receipt(state) != PRODUCT_SCHEMA_VERSION or not 1 <= args.timeout <= 300):
+        raise InstallationError("Recovery requires the exact interrupted source upgrade before cutover.")
+    values = configuration(environment, state, role="worker")
+    command = upgrade["drain_command"]
+    if (values["TASKONAUT_PRODUCT_MODE"] != "existing" or values["TASKONAUT_BUILD_SHA"] != args.controller_revision
+            or not isinstance(command, dict)
+            or not isinstance(upgrade["intent"], str) or not upgrade["intent"].startswith(PLANNED_PREFIX)
+            or command.get("request_key") != upgrade["intent"] or args.resumed_generation < 2):
+        raise InstallationError("Only a recorded planned drain can be recovered.")
+    pin = pause_pin_from_intent(command, args.resumed_generation - 1, values)
+    owners = await health(values, expected_revision=args.source_revision)
+    await deployment_bootstrap.verify(values)
+    status = await control(values, "status", intent=command)
+    worker = command["expected_worker"]
+    resume = control_intent(values, status, status["request_key"])
+    resume["expected_generation"] = pin.generation
+    expected = request_fingerprint(
+        paused=False, expected_generation=pin.generation, request_key=resume["request_key"],
+        owner_pid=worker["pid"], owner_started=worker["backend_start"],
+        source_policy=worker["source_policy"], worker_policy=worker["worker_policy"],
+        native_schema=pin.native_schema, task_queue=pin.task_queue,
+    )
+    if (not confirms(status, resume, paused=False) or status["state"] != "running"
+            or resume["expected_worker"] != worker or status["workers"][0]["maintenance_drain"]
+            or status["request_fingerprint"] != expected or resume["request_key"] == upgrade["intent"]
+            or status["counts"] != {"queued": 0, "parked": 0, "deferred": 0, "unfinished": 0,
+                                    "unsafe_turns": 0, "effects": 0, "requests": 0}):
+        raise InstallationError("Recovery requires the exact resumed worker with no outstanding work.")
+    await require_resumed_checkpoint(values, pin, status)
+    if "serving_owners" in upgrade:
+        from .deployment_guard import compatible_owners
+
+        if args.controller_revision != args.revision or not isinstance(upgrade["serving_owners"], list):
+            raise InstallationError("Use the recorded compatible target for drain recovery.")
+        async with compatible_owners(values, owners, worker, expected=upgrade["serving_owners"]):
+            require_history_ingress(environment)
+    directory = source.parent / "ingress"
+    if (await control(values, "status", intent=command) != status
+            or not directory.is_dir() or directory.is_symlink() or os.path.lexists(directory / "ready")
+            or read_runtime_evidence(source, args.state_sha256) != state or read_state(environment) != state):
+        raise InstallationError("The installation or maintenance receipt changed before recovery.")
+    intent = PLANNED_PREFIX + uuid4().hex
+    upgrade.update(
+        previous_drain={"command": command, "resume": resume, "state_sha256": args.state_sha256},
+        intent=intent, drain_command=control_intent(values, status, intent),
+    )
+    write_state(environment, state)
+    return await drain_upgrade(environment, state, values, args.timeout)
+
+
+async def wait_for_idle_source(args: argparse.Namespace, environment: dict[str, str]) -> dict:
+    """Observe the source without taking the installation lock or closing admission."""
+    state = read_state(environment)
+    if (not args.keep_api or not args.source_revision or not state or state.get("upgrade") is not None
+            or state["phase"] != "initialized" or state["revision"] != args.source_revision
+            or args.revision == args.source_revision or not 1 <= args.wait_idle <= 3600):
+        raise InstallationError("Idle wait requires a fresh compatible upgrade and 1-3600 seconds.")
+    values = configuration(environment, state, role="worker")
+    if values["TASKONAUT_BUILD_SHA"] != args.revision:
+        raise InstallationError("Idle wait requires the selected target image.")
+    initial = None
+    try:
+        async with asyncio.timeout(args.wait_idle):
+            while True:
+                status = await control(values, "status")
+                if (status["paused"] or status["state"] != "running" or len(status["workers"]) != 1
+                        or read_state(environment) != state or (initial is not None and (
+                            status["generation"] != initial["generation"] or status["workers"] != initial["workers"]
+                        ))):
+                    raise InstallationError("Source changed while waiting for idle.")
+                if not any(status["counts"].values()):
+                    return status
+                if initial is None:
+                    initial = status
+                await asyncio.sleep(5)
+    except TimeoutError:
+        raise InstallationError("Idle wait timed out before requesting a pause.") from None
+
+
 async def begin_upgrade(args: argparse.Namespace, environment: dict[str, str], state: dict, values: dict[str, str]) -> dict:
+    from .deployment_guard import compatible_owners
     from .product_drain import PLANNED_PREFIX
     from .product_schema import PRODUCT_SCHEMA_VERSION
 
@@ -409,6 +571,15 @@ async def begin_upgrade(args: argparse.Namespace, environment: dict[str, str], s
     upgrade = state.get("upgrade")
     build = values["TASKONAUT_BUILD_SHA"]
     source = args.source_revision
+    keep_api = getattr(args, "keep_api", False)
+    if upgrade is not None and (not isinstance(upgrade, dict) or keep_api != ("serving_owners" in upgrade)):
+        raise InstallationError("The recorded upgrade uses a different admission mode.")
+    if keep_api and (
+        source is None or state.get("activation_pending") is not False
+        or "WORKSPACE_PASSWORD" in state.get("secrets", {})
+        or state.get("schemas", {}).get("product", {}).get("status") != "ready"
+    ):
+        raise InstallationError("Keeping the API requires a pinned, active split installation without migration.")
     if source is not None and (
         not re.fullmatch(r"[0-9a-f]{40}", source) or build != args.revision
         or values["TASKONAUT_PRODUCT_MODE"] != "existing" or state.get("activation_pending")
@@ -424,10 +595,16 @@ async def begin_upgrade(args: argparse.Namespace, environment: dict[str, str], s
         )
     ):
         raise InstallationError("The source installation is not a settled baseline.")
-    await health(values, expected_revision=state["revision"])
+    owners = await health(values, expected_revision=state["revision"])
     if source is not None:
         await deployment_bootstrap.verify(values)
+    if keep_api and upgrade is None:
+        await deployment_checks.check(values)
+        await require_default_graph(values)
     status = await control(values, "status")
+    observed = getattr(args, "idle_observation", None)
+    if observed is not None and (status != observed or upgrade is not None):
+        raise InstallationError("Source changed after the idle observation.")
     if upgrade is None:
         if status["paused"]:
             raise InstallationError("Finish the existing maintenance operation before starting an upgrade.")
@@ -440,17 +617,46 @@ async def begin_upgrade(args: argparse.Namespace, environment: dict[str, str], s
             # Validate the installed worker contract before closing ingress.
             current = await control(values, "status", intent=upgrade["drain_command"])
             if (current["paused"] or current["generation"] != status["generation"]
+                    or (keep_api and any(current["counts"].values()))
                     or current["workers"] != status["workers"] or read_state(environment) != state):
                 raise InstallationError("The installed source changed during drain preflight.")
+    if keep_api:
+        initial = "serving_owners" not in upgrade
+        if not initial and not isinstance(upgrade["serving_owners"], list):
+            raise InstallationError("The initial serving owner receipt is invalid.")
+        async with compatible_owners(
+            values, owners, upgrade["drain_command"]["expected_worker"], expected=upgrade.get("serving_owners"),
+        ) as confirm:
+            directory = state_path(environment).parent / "ingress"
+            command = upgrade["drain_command"]
+            if read_state(environment) != state or upgrade["intent"] != command["request_key"]:
+                raise InstallationError("The recorded compatible upgrade changed.")
+            if initial or os.path.lexists(directory / "ready"):
+                if (directory.is_symlink() or (directory / "ready").is_symlink()
+                        or not (directory / "ready").is_file() or (initial and os.path.lexists(directory / "history"))
+                        or status["paused"] or status["generation"] != command["expected_generation"]
+                        or any(status["counts"].values())):
+                    raise InstallationError("Keep the API open and wait for an idle, active source installation.")
+            else:
+                require_history_ingress(environment)
+            upgrade["serving_owners"] = await confirm()
+    if state.get("upgrade") is None:
         state["upgrade"] = upgrade
         write_state(environment, state)
-    ingress(environment, ready=False)
+    return await drain_upgrade(environment, state, values, args.timeout)
+
+
+async def drain_upgrade(environment: dict[str, str], state: dict, values: dict[str, str], timeout: int) -> dict:
+    from .product_drain import PLANNED_PREFIX
+
+    upgrade = state["upgrade"]
     if "drain_command" not in upgrade:
         raise InstallationError("The earlier upgrade lacks its exact drain command; inspect its native receipt before recovery.")
     if not upgrade["drain_command"].get("request_key", "").startswith(PLANNED_PREFIX):
         raise InstallationError("The earlier upgrade uses a parking drain; inspect and recover it explicitly.")
+    ingress(environment, ready=False, history="serving_owners" in upgrade)
     await reconcile_control(values, "request", upgrade["drain_command"])
-    async with asyncio.timeout(args.timeout):
+    async with asyncio.timeout(timeout):
         while True:
             status = await control(values, "status")
             if not confirms(status, upgrade["drain_command"], paused=True):
@@ -461,7 +667,7 @@ async def begin_upgrade(args: argparse.Namespace, environment: dict[str, str], s
     state["phase"] = "upgrading"
     upgrade.update(phase="drained", generation=status["generation"])
     write_state(environment, state)
-    return {"upgrade": "drained", "source": state["revision"], "target": args.revision}
+    return {"upgrade": "drained", "source": state["revision"], "target": upgrade["target"]}
 
 
 def installed_schema_receipt(state: dict) -> str | None:
@@ -570,7 +776,7 @@ async def apply_upgrade(
     environment: dict[str, str], state: dict, values: dict[str, str], *, verify_only: bool = False,
 ) -> dict:
     """Prepare the drained upgrade, or only verify an already matching target."""
-    from .deployment_guard import recorded_upgrade_pause, split_guard
+    from .deployment_guard import compatible_owners, recorded_upgrade_pause, split_guard
     from .product_schema import MCP_UPGRADE_SOURCE, PRODUCT_SCHEMA_VERSION
 
     installed = installed_schema_receipt(state)
@@ -586,14 +792,30 @@ async def apply_upgrade(
         raise InstallationError("--verify-only cannot upgrade the native schema.")
     pin = recorded_upgrade_pause(state, values, resuming=resuming)
     upgrade = state["upgrade"]
-    ingress(environment, ready=False)
+    keep_api = "serving_owners" in upgrade
+    owners = None
+    if keep_api:
+        from .product_drain import PLANNED_PREFIX
+
+        intent = upgrade["drain_command"]
+        if (not verify_only or installed != PRODUCT_SCHEMA_VERSION or resuming
+                or state.get("activation_pending") is not False
+                or not isinstance(upgrade["serving_owners"], list)
+                or not intent["request_key"].startswith(PLANNED_PREFIX)
+                or upgrade.get("intent") != intent["request_key"]):
+            raise InstallationError("A live API requires the recorded compatible verify-only upgrade.")
+        require_history_ingress(environment)
+        owners = await health(values, expected_revision=upgrade["source"])
+        guard = compatible_owners(
+            values, owners, intent["expected_worker"], expected=upgrade["serving_owners"], pin=pin,
+        )
+    else:
+        ingress(environment, ready=False)
+        guard = split_guard(values, pin.generation, pin.fingerprint, inspect_installed=not transition,
+                            expected_version=installed)
     # During the transition the old receipt and structure are checked in
     # the DDL transaction, still inside the owner lock and pinned pause.
-    async with (
-        deployment_bootstrap.installation_lock(values),
-        split_guard(values, pin.generation, pin.fingerprint, inspect_installed=not transition,
-                    expected_version=installed),
-    ):
+    async with deployment_bootstrap.installation_lock(values), guard as confirm:
         if await asyncio.to_thread(deployment_bootstrap.source_upgrade_state, values) != "current":
             raise InstallationError("The source schema is not current; --verify-only and upgrade require it.")
         schemas = state.get("schemas")
@@ -602,19 +824,26 @@ async def apply_upgrade(
             raise InstallationError("The protected product schema receipt is missing or invalid.")
         if transition:
             if read_state(environment) != state:
-                raise InstallationError("The installation state changed.")
+                raise InstallationError(INSTALLATION_STATE_CHANGED)
             await upgrade_mcp_storage(environment, state, values, resuming=resuming)
         if values.get("TASKONAUT_PRODUCT_MODE") == "existing" and legacy_password:
             await seed_upgrade_local_administrator(environment, state, values)
-        native = await deployment_bootstrap.verify(values)
+        native = await deployment_bootstrap.verify(values, upgrade_harness=not verify_only)
         native["app_schema"] = PRODUCT_SCHEMA_VERSION
-        state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"],
-                     schemas={**schemas, "native": native})
+        prepared = {**state, "phase": "initialized", "revision": values["TASKONAUT_BUILD_SHA"],
+                    "schemas": {**schemas, "native": native}, "upgrade": {**upgrade, "phase": "awaiting_resume"}}
         await catalog_provisioning.materialize(
-            state, deployment_checks.settings(values), revision=values["TASKONAUT_BUILD_SHA"],
+            prepared, deployment_checks.settings(values), revision=values["TASKONAUT_BUILD_SHA"],
         )
-        upgrade["phase"] = "awaiting_resume"
-        write_state(environment, state)
+        if keep_api:
+            if not callable(confirm) or await health(values, expected_revision=upgrade["source"]) != owners:
+                raise InstallationError("The source changed while preparing the compatible upgrade.")
+            await confirm()
+            require_history_ingress(environment)
+            if read_state(environment) != state:
+                raise InstallationError(INSTALLATION_STATE_CHANGED)
+        write_state(environment, prepared)
+        state.update(prepared)
     return {"upgrade": "prepared", "revision": state["revision"], "execution": "paused"}
 
 
@@ -664,7 +893,7 @@ async def standalone_upgrade(
     with standalone_lock(environment):
         async with deployment_bootstrap.installation_lock(values):
             if read_state(environment) != state:
-                raise InstallationError("The installation state changed.")
+                raise InstallationError(INSTALLATION_STATE_CHANGED)
             counts = await standalone_unsettled(values)
             if any(counts.values()):
                 raise InstallationError(
@@ -677,7 +906,7 @@ async def standalone_upgrade(
                 state["upgrade"] = {"source": state["revision"], "target": values["TASKONAUT_BUILD_SHA"]}
             if installed == MCP_UPGRADE_SOURCE:
                 await upgrade_mcp_storage(environment, state, values, resuming=resuming)
-            native = await deployment_bootstrap.verify(values)
+            native = await deployment_bootstrap.verify(values, upgrade_harness=True)
             native["app_schema"] = PRODUCT_SCHEMA_VERSION
             state["schemas"]["native"] = native
             state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"])
@@ -818,11 +1047,8 @@ async def _approve_operating_grant(args: argparse.Namespace, environment: dict[s
     pin = recorded_upgrade_pause(state, values)
     from .settings import _operating_candidate
 
-    token = _operating_candidate.set(candidate)
-    try:
+    with _operating_candidate.set(candidate):
         deployment_checks.validate(values)
-    finally:
-        _operating_candidate.reset(token)
     async with (
         deployment_bootstrap.installation_lock(values),
         split_guard(values, pin.generation, pin.fingerprint, inspect_installed=True,
@@ -918,11 +1144,8 @@ async def _amend_operating_grant(args: argparse.Namespace, environment: dict[str
     pin = recorded_upgrade_pause(state, values)
     from .settings import _operating_candidate
 
-    token = _operating_candidate.set(candidate)
-    try:
+    with _operating_candidate.set(candidate):
         deployment_checks.validate(values)
-    finally:
-        _operating_candidate.reset(token)
     async with (
         deployment_bootstrap.installation_lock(values),
         split_guard(values, pin.generation, pin.fingerprint, inspect_installed=True,
@@ -1024,6 +1247,45 @@ async def reset_administrator_password(
         await database.close()
 
 
+async def verify_refusal_history(runtime, submission_id: str, root_run_id: str, reviewer_run_id: str) -> dict:
+    """Bind immutable answer histories for a later owner release. Never dispatch a write to the tracker."""
+    from sqlalchemy import select
+
+    from .acceptance_models import AcceptanceDispatch
+    from .goal_models import Goal
+    from .models import Event, Session, Turn
+    from .refusal_history import refusal_proof
+    from .saved_answer_history import verified_saved_answer
+
+    if not re.fullmatch(r"[a-f0-9]{64}", submission_id) or root_run_id == reviewer_run_id:
+        raise PermissionError("Expected one submission and two distinct workflow runs.")
+    database = runtime.database
+    service = database.acceptance
+    async with database.sessions() as db:
+        row, _ = await service.load(db, submission_id)
+        dispatch = await db.get(AcceptanceDispatch, submission_id)
+        if dispatch is None or dispatch.state != "blocked" or not dispatch.reviewer_turn_id:
+            raise PermissionError("The submission has no blocked independent review.")
+        root = await db.get(Turn, row.turn_id)
+        reviewer = await db.get(Turn, dispatch.reviewer_turn_id)
+        if root is None or reviewer is None or root.session_id == reviewer.session_id:
+            raise PermissionError("The two independent turns are unavailable.")
+        recovery = await db.scalar(select(Event).where(Event.identity == f"plan-resume:{root.id}"))
+
+    client = await runtime.connect()
+    root_answer = await verified_saved_answer(client, runtime.security, root, root_run_id, recovery=recovery)
+    review_answer = await verified_saved_answer(client, runtime.security, reviewer, reviewer_run_id)
+    async with database.sessions.begin() as db:
+        session = await db.get(Session, root.session_id, with_for_update=True)
+        goal = await db.get(Goal, root.session_id)
+        if session is None or session.active_turn is not None or goal is None or goal.source_turn_id != root.id:
+            raise PermissionError("The source goal is no longer idle and current.")
+        await database.goals.saved_actor(db, goal)
+        proof = await refusal_proof(database, db, submission_id, root_answer, review_answer)
+        receipt = await service.record(db, submission_id, "refusal_history", "release", proof)
+        return {"submission_id": submission_id, "receipt_id": receipt.id, "tracker_operation": "not_requested"}
+
+
 async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dict:
     if args.command == "validate":
         return validate_configuration(environment)
@@ -1033,6 +1295,14 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
         return await amend_operating_grant(args, environment)
     if args.command == "replace-upgrade-target":
         return await replace_upgrade_target(args, environment)
+    if args.command == "recover-upgrade-drain":
+        try:
+            async with asyncio.timeout(360):
+                return await recover_upgrade_drain(args, environment)
+        except InstallationError:
+            raise
+        except Exception:  # noqa: BLE001 - never include private checkpoint or database contents in CLI output.
+            raise InstallationError("Drain recovery failed; inspect the saved intent and native receipt.") from None
     if args.command == "namespace":
         if environment.get("TASKONAUT_TEMPORAL_MODE") != "bundled":
             raise InstallationError("Namespace creation is restricted to the bundled Temporal server.")
@@ -1065,7 +1335,7 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
         return await install_financial_state_command(args, environment)
     state = read_state(environment)
     if state is None:
-        raise InstallationError("Run the initialization service first.")
+        raise InstallationError(INITIALIZATION_SERVICE_FIRST)
     if args.command == "recover-setup":
         with preactivation_provisioning():
             values = configuration(environment, state, role="worker")
@@ -1100,7 +1370,7 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
             raise InstallationError("Activation requires the initialized image revision.")
         async with deployment_bootstrap.installation_lock(values):
             if read_state(environment) != state:
-                raise InstallationError("The installation state changed.")
+                raise InstallationError(INSTALLATION_STATE_CHANGED)
             return await activate(environment, state, values)
     if args.command == "status":
         return await control(values, "status")
@@ -1134,7 +1404,7 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
             raise InstallationError("Administrator password input is empty or too long.")
         async with deployment_bootstrap.installation_lock(values):
             if read_state(environment) != state:
-                raise InstallationError("The installation state changed.")
+                raise InstallationError(INSTALLATION_STATE_CHANGED)
             await deployment_bootstrap.verify(values)
             runtime = Runtime(deployment_checks.settings(values), product_config=load_product_config(values))
             try:
@@ -1191,9 +1461,9 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
             await runtime.close()
     if args.command in {"capture-workspace-runtime-source", "finalize-workspace-runtime-source", "publish-workspace-runtime-repair"}:
         raise InstallationError("Retained computers are read-only; runtime capture and repair are disabled.")
-    if args.command == "verify-runtime-acceptance":
+    if args.command in {"verify-runtime-acceptance", "verify-refusal-history", "inspect-rollout"}:
         if not 1 <= args.timeout <= 60:
-            raise InstallationError("Runtime acceptance timeout must be between 1 and 60 seconds.")
+            raise InstallationError("Acceptance verification timeout must be between 1 and 60 seconds.")
         from .product_config import load_product_config
         from .runtime import Runtime
 
@@ -1201,26 +1471,42 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
             async with asyncio.timeout(args.timeout), deployment_bootstrap.installation_lock(values):
                 state = read_state(environment)
                 if state is None:
-                    raise InstallationError("Runtime acceptance requires an initialized installation.")
+                    raise InstallationError("Acceptance verification requires an initialized installation.")
                 values = configuration(environment, state, role="worker")
                 if (values["TASKONAUT_PRODUCT_MODE"] != "existing" or state["phase"] != "initialized"
                         or state["revision"] != values["TASKONAUT_BUILD_SHA"]
                         or state.get("activation_pending") or state.get("upgrade")):
-                    raise InstallationError("Runtime acceptance requires the active initialized image without a pending upgrade.")
+                    raise InstallationError("Acceptance verification requires the active initialized image without a pending upgrade.")
                 await deployment_bootstrap.verify(values)
                 runtime = Runtime(deployment_checks.settings(values), product_config=load_product_config(values))
                 try:
+                    if args.command == "inspect-rollout":
+                        from .deployment_rollout import RolloutImageMismatch, RolloutTarget, inspect_rollout
+                        from .runtime_operator import read_runtime_evidence
+
+                        target = RolloutTarget.model_validate(read_runtime_evidence(args.target, args.target_sha256))
+                        if runtime.product is None:
+                            raise InstallationError("Rollout inspection requires the existing product resources.")
+                        await runtime.product.start(serving=False)
+                        try:
+                            return await inspect_rollout(runtime.database.acceptance, target)
+                        except RolloutImageMismatch:
+                            raise InstallationError("Rollout image does not match the producer image.") from None
+                    if args.command == "verify-refusal-history":
+                        return await verify_refusal_history(
+                            runtime, args.submission_id, args.root_run_id, args.reviewer_run_id,
+                        )
                     return await runtime.database.acceptance.verify_runtime_operator(
                         args.operator_evidence, args.evidence_sha256,
                     )
                 finally:
                     await runtime.close()
         except TimeoutError:
-            raise InstallationError("Runtime acceptance verification timed out.") from None
+            raise InstallationError("Acceptance verification timed out.") from None
         except InstallationError:
             raise
         except Exception:  # noqa: BLE001 - operator ingress must not print evidence or database details.
-            raise InstallationError("Runtime acceptance verification failed; inspect the installation and receipt.") from None
+            raise InstallationError("Acceptance verification failed; inspect the installation and receipt.") from None
     if args.command == "reconcile-inference-failure":
         # This command verifies existing schemas, but starts no runtime owner,
         # model client, Temporal poller, migration, drain or activation.
@@ -1243,6 +1529,8 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
         finally:
             await runtime.close()
     if args.command == "pause":
+        if state.get("upgrade"):
+            raise InstallationError("An upgrade already owns the maintenance pause.")
         ingress(environment, ready=False)
         await control(values, "request")
         async with asyncio.timeout(args.timeout):
@@ -1254,11 +1542,21 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
     if args.command in {"resume", "finalize-upgrade-paused"}:
         if state["phase"] != "initialized" or state["revision"] != values["TASKONAUT_BUILD_SHA"]:
             raise InstallationError("Resume requires the prepared image revision.")
-        ingress(environment, ready=False)
-        await require_default_graph(values)
-        await health(values)
         upgrade = state.get("upgrade")
-        if args.command == "finalize-upgrade-paused":
+        generation = getattr(args, "upgrade_generation", None)
+        if generation is not None and (not upgrade or generation != upgrade.get("generation")):
+            raise InstallationError("The requested upgrade generation is not pending.")
+        keep_api = isinstance(upgrade, dict) and "serving_owners" in upgrade
+        finalize = args.command == "finalize-upgrade-paused"
+        if keep_api:
+            if not finalize and (generation is None or not upgrade or upgrade.get("phase") != "resuming"):
+                raise InstallationError("Finalize the compatible release and supply its exact upgrade generation.")
+            require_history_ingress(environment)
+        else:
+            ingress(environment, ready=False)
+        await require_default_graph(values)
+        owners = await health(values)
+        if finalize or (upgrade and upgrade.get("phase") == "awaiting_resume"):
             from .deployment_guard import pause_pin_from_intent
             from .product_drain import guard_pause
             from .product_drain_cli import DrainCommand
@@ -1278,27 +1576,41 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
             status = await control(values, "status")
             if (status["state"] != "drained" or status["generation"] != upgrade["generation"]
                     or not confirms(status, intent, paused=True)):
-                raise InstallationError("The recorded maintenance drain changed; ingress remains closed.")
-            await deployment_checks.check(values)
-            await deployment_bootstrap.verify(values)
+                raise InstallationError(MAINTENANCE_DRAIN_CHANGED)
+            if finalize:
+                await deployment_checks.check(values)
+                await deployment_bootstrap.verify(values)
             pin = pause_pin_from_intent(intent, upgrade["generation"], values)
             async with guard_pause(values["TASKONAUT_DATABASE_URL"], pin, allow_workers=True) as status:
-                if not confirms(status, intent, paused=True):
-                    raise InstallationError("The recorded maintenance drain changed; ingress remains closed.")
-                finish_upgrade(environment, state)
-            return {"upgrade": "completed", "execution": "paused", "generation": status["generation"]}
-        if upgrade:
-            if upgrade["phase"] not in {"awaiting_resume", "resuming"}:
-                raise InstallationError("Inspect the pending upgrade and exact maintenance generation before resume.")
-            if upgrade["phase"] == "awaiting_resume":
-                status = await control(values, "status")
-                if status["generation"] != upgrade["generation"] or status["state"] != "drained":
-                    raise InstallationError("Inspect the pending upgrade and exact maintenance generation before resume.")
-                upgrade.update(phase="resuming", resume_command=control_intent(values, status, uuid4().hex))
+                if not confirms(status, intent, paused=True) or read_state(environment) != state:
+                    raise InstallationError(MAINTENANCE_DRAIN_CHANGED)
+                # The live generation and worker must not be reselected by a later resume Job.
+                resume = control_intent(values, status, uuid4().hex)
+                if keep_api:
+                    from .deployment_guard import compatible_owners
+
+                    async with compatible_owners(values, owners, resume["expected_worker"]) as confirm:
+                        require_history_ingress(environment)
+                        upgrade["target_owners"] = await confirm()
+                upgrade.update(phase="resuming", resume_command=resume)
                 write_state(environment, state)
-            if "resume_command" not in upgrade:
-                raise InstallationError("The earlier upgrade lacks its exact resume command; inspect its native receipt.")
-            status = await reconcile_control(values, "resume", upgrade["resume_command"])
+            if finalize:
+                return {"upgrade": "resuming", "execution": "paused", "generation": status["generation"]}
+        if upgrade:
+            if (upgrade["phase"] != "resuming" or upgrade.get("target") != state["revision"]
+                    or not upgrade.get("drain_command") or not upgrade.get("resume_command")
+                    or upgrade["resume_command"].get("expected_generation") != upgrade["generation"]):
+                raise InstallationError("Inspect the pending upgrade and exact maintenance generation before resume.")
+            if keep_api:
+                from .deployment_guard import compatible_owners
+
+                if not isinstance(upgrade.get("target_owners"), list) or read_state(environment) != state:
+                    raise InstallationError("The target changed before admission.")
+                async with compatible_owners(
+                    values, owners, upgrade["resume_command"]["expected_worker"], expected=upgrade["target_owners"],
+                ):
+                    require_history_ingress(environment)
+            status = await reconcile_control(values, "resume", upgrade["resume_command"], drain=upgrade["drain_command"])
         else:
             status = await control(values, "status")
             if status["paused"]:
@@ -1348,10 +1660,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for command in (
-        "validate", "ready", "check", "activate", "status", "resume", "namespace",
+        "validate", "ready", "check", "activate", "status", "namespace",
         "recover-maintenance-bootstrap", "finalize-upgrade-paused",
     ):
         commands.add_parser(command)
+    resume = commands.add_parser("resume")
+    resume.add_argument("--upgrade-generation", type=int, help="Require this pending upgrade's drained generation.")
     for command in ("initialize", "recover-setup"):
         setup = commands.add_parser(command)
         setup.add_argument("--admin-password-stdin", action="store_true")
@@ -1364,7 +1678,18 @@ def main() -> None:
     upgrade = commands.add_parser("begin-upgrade")
     upgrade.add_argument("--revision", required=True)
     upgrade.add_argument("--source-revision", help="Drain from the exact target image with a pinned running source.")
+    upgrade.add_argument("--keep-api", action="store_true",
+                         help="Keep conversation reads live for a verified compatible split release.")
     upgrade.add_argument("--timeout", type=int, default=900)
+    upgrade.add_argument("--wait-idle", type=int, default=0,
+                         help="Wait up to this many seconds for idle before a fresh --keep-api upgrade.")
+    recovery = commands.add_parser("recover-upgrade-drain")
+    recovery.add_argument("--source-revision", required=True)
+    recovery.add_argument("--controller-revision", required=True)
+    recovery.add_argument("--revision", required=True)
+    recovery.add_argument("--state-sha256", required=True)
+    recovery.add_argument("--resumed-generation", required=True, type=int)
+    recovery.add_argument("--timeout", type=int, default=120)
     financial = commands.add_parser("install-financial-state")
     for option in ("manifest", "manifest-sha256", "state-sha256", "source-image", "source-revision"):
         financial.add_argument("--" + option, required=True)
@@ -1380,6 +1705,15 @@ def main() -> None:
     operator.add_argument("--operator-evidence", required=True)
     operator.add_argument("--evidence-sha256", required=True)
     operator.add_argument("--timeout", type=int, default=60)
+    rollout = commands.add_parser("inspect-rollout")
+    rollout.add_argument("--target", required=True)
+    rollout.add_argument("--target-sha256", required=True)
+    rollout.add_argument("--timeout", type=int, default=60)
+    refusal = commands.add_parser("verify-refusal-history")
+    refusal.add_argument("--submission-id", required=True)
+    for role in ("root", "reviewer"):
+        refusal.add_argument(f"--{role}-run-id", required=True, type=lambda value: str(UUID(value)))
+    refusal.add_argument("--timeout", type=int, default=60)
     grant = commands.add_parser("approve-operating-grant")
     for option in ("manifest", "manifest-sha256", "predecessor-configuration", "predecessor-sha256", "state-sha256"):
         grant.add_argument("--" + option, required=True)
@@ -1442,12 +1776,16 @@ def main() -> None:
             # Read-only checks must not wait behind a long-running maintenance command.
             print(json.dumps(asyncio.run(dispatch(args, environment)), sort_keys=True))
             return
-        if args.command in {"approve-operating-grant", "amend-operating-grant", "replace-upgrade-target"}:
+        if args.command in {
+            "approve-operating-grant", "amend-operating-grant", "replace-upgrade-target", "recover-upgrade-drain",
+        }:
             from .deployment_guard import installation_file_lock
 
             with installation_file_lock(str(state_path(environment).parent.absolute())):
                 print(json.dumps(asyncio.run(dispatch(args, environment)), sort_keys=True))
             return
+        if args.command == "begin-upgrade" and args.wait_idle:
+            args.idle_observation = asyncio.run(wait_for_idle_source(args, environment))
         lock = state_path(environment).parent / ".installation.lock"
         lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with lock.open("a") as handle:

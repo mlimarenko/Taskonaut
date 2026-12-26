@@ -1,18 +1,17 @@
 """A provider event continues exactly one pinned wait, once, and only for its own run."""
 
-import hashlib
 import json
 import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from app.automation_sources import EventTrigger
 from cryptography.fernet import Fernet
 from pydantic import ValidationError
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.automation_sources import EventTrigger
 from taskonaut.agent_graph_contracts import (
     AgentEdge,
     AgentGraphDefinition,
@@ -123,11 +122,18 @@ class ExternalEventWaitTests(unittest.IsolatedAsyncioTestCase):
         async def authorize(scope, *, input_id=None, db=None):
             return []
 
+        async def authorize_scope_result(scope, *, input_id=None, db=None):
+            return [], None, None
+
+        async def check_guidance(db, turn_id, input_id):
+            return None
+
         async def frontier(db, turn_id):
             return "turn"
 
         database = SimpleNamespace(
             sessions=self.sessions, security=self.security, authorize_scope=authorize,
+            _authorize_scope=authorize_scope_result, _check_input_guidance=check_guidance,
             goals=SimpleNamespace(acceptance_input_frontier=frontier),
         )
         self.graphs = AgentGraphs(database)

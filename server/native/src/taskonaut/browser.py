@@ -3,10 +3,7 @@
 Browser and native desktop input contend with human control. No model/tool loop, public
 debugger endpoint, arbitrary evaluation API, or legacy computer dependency.
 """
-from __future__ import annotations
-
 import asyncio
-import hashlib
 import json
 import logging
 import re
@@ -15,16 +12,17 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import BinaryContent, ToolCallPart, ToolReturn
 from pydantic_ai.tools import Tool
-from pydantic_ai.workspaces import Workspace, WorkspaceRef
+from pydantic_ai.workspaces import Workspace
 from sqlalchemy import delete, select, update
 
 from . import browser_policy
+from .acceptance_contracts import BrowserAcceptancePolicy, BrowserViewport
 from .browser_outcomes import BrowserNotDispatched, BrowserOutcomeUnknown, browser_result
 from .computer import (
     DESKTOP_VERSION,
@@ -37,7 +35,7 @@ from .computer import (
     reject_other_writers,
     request,
 )
-from .contracts import RunScope
+from .contracts import WORKSPACE_REF, RunScope
 from .database import Database
 from .effects import claim_browser_dispatch, confirm_effect, effect_id
 from .models import ComputerDesktop, ComputerLease, ComputerOperation, Event, Session, User, new_id
@@ -56,7 +54,7 @@ class BrowserAction(BaseModel):
     url: str = Field(default="", max_length=2048)
     new_tab: bool = True
     selector: str = Field(default="", max_length=500)
-    role: Literal["", "button", "link", "textbox", "checkbox", "radio", "combobox", "tab", "menuitem"] = ""
+    role: Literal[""] | browser_policy.BrowserRole = ""
     name: str = Field(default="", max_length=300)
     label: str = Field(default="", max_length=300)
     text: str = Field(default="", max_length=20000)
@@ -104,7 +102,7 @@ async def reserve_agent(database: Database, scope: RunScope, *, starting: bool) 
         session = await db.get(Session, scope.session_id)
         if not session or not session.workspace:
             raise BrowserNotDispatched("No workspace is assigned.")
-        reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
+        reference = WORKSPACE_REF.validate_json(session.workspace)
         try:
             await lock_workspace(db, reference, scope.session_id)
             await reject_other_writers(db, reference, scope.session_id)
@@ -160,13 +158,14 @@ async def agent_request(
     after_dispatch: Callable[[], Awaitable[None]] | None = None,
     surface: Literal["browser", "desktop"] = "browser",
     start_id: str | None = None,
+    viewport: tuple[int, int] | None = None,
 ) -> dict:
     attributes = scope_attributes(scope)
     attributes.update({"taskonaut.browser.surface": surface, "taskonaut.browser.action": _traced_action(command)})
     with database.tracer.start_as_current_span("taskonaut.browser.command", attributes=attributes):
         return await _agent_request(
             database, scope, workspace, command, writing=writing, before_dispatch=before_dispatch,
-            after_dispatch=after_dispatch, surface=surface, start_id=start_id,
+            after_dispatch=after_dispatch, surface=surface, start_id=start_id, viewport=viewport,
         )
 
 
@@ -182,6 +181,7 @@ async def _agent_request(
     after_dispatch: Callable[[], Awaitable[None]] | None = None,
     surface: Literal["browser", "desktop"] = "browser",
     start_id: str | None = None,
+    viewport: tuple[int, int] | None = None,
 ) -> dict:
     identity = None
     reader = "desktop_read" if surface == "desktop" else "browser_read"
@@ -197,7 +197,7 @@ async def _agent_request(
             actor_id=scope.actor_id, workspace_key=scope.workspace_key,
         ):
             raise BrowserNotDispatched("Runner scope changed before dispatch.")
-        await database.save_workspace_reference(scope, TypeAdapter(WorkspaceRef).dump_python(reference, mode="json"))
+        await database.save_workspace_reference(scope, WORKSPACE_REF.dump_python(reference, mode="json"))
         async with database.sessions() as db:
             desktop = await db.get(ComputerDesktop, scope.session_id)
             starting = not desktop or desktop.version != DESKTOP_VERSION or desktop.workspace_id != reference.id
@@ -217,7 +217,9 @@ async def _agent_request(
             # The task's own prepared limits travel with the command. An
             # unknown action or an expired policy is refused before the
             # workspace lock and before any guest dispatch.
-            policy = await browser_policy.for_scope(database, scope, reference, starting=starting)
+            policy = await browser_policy.for_scope(
+                database, scope, reference, starting=starting, viewport=viewport,
+            )
             command = browser_policy.attach(policy, command)
         identity = await reserve_agent(database, scope, starting=starting) if writing else None
         if surface == "desktop":
@@ -282,16 +284,22 @@ async def _agent_request(
 
 
 def browser_capability(database: Database) -> Capability[RunScope]:
-    async def write(ctx: RunContext[RunScope], name: str, command: BrowserAction) -> ToolReturn:
+    async def write(
+        ctx: RunContext[RunScope], name: str, command: BrowserAction, *, viewport: tuple[int, int] | None = None,
+    ) -> ToolReturn:
         if not ctx.tool_call_id:
             return browser_result("not_dispatched", "The browser call has no native tool identity. It did not execute.")
         identity = effect_id(ctx, ToolCallPart(name, {}, tool_call_id=ctx.tool_call_id))
         try:
+            kwargs: dict[str, object] = {}
+            if viewport is not None:
+                kwargs["viewport"] = viewport
             value = await agent_request(
                 database, ctx.deps, ctx.workspace, command.model_dump(), writing=True,
                 before_dispatch=lambda: claim_browser_dispatch(database, ctx.deps, identity, name),
                 after_dispatch=lambda: confirm_effect(database, identity),
                 start_id=identity,
+                **kwargs,
             )
         except BrowserNotDispatched as error:
             return browser_result("not_dispatched", error.message)
@@ -303,7 +311,9 @@ def browser_capability(database: Database) -> Capability[RunScope]:
             return browser_result("unknown", "The browser outcome could not be confirmed.")
         return browser_result("completed", value)
 
-    async def browser_open(ctx: RunContext[RunScope], url: str, new_tab: bool = True) -> ToolReturn:
+    async def browser_open(
+        ctx: RunContext[RunScope], url: str, new_tab: bool = True, viewport: BrowserViewport | None = None,
+    ) -> ToolReturn:
         """Open HTTP(S) in the user's shared visible Chromium in this workspace.
 
         Starts the desktop if needed. Returns stable tab IDs. A person's human
@@ -313,7 +323,14 @@ def browser_capability(database: Database) -> Capability[RunScope]:
             command = BrowserAction(action="open", url=url, new_tab=new_tab)
         except ValueError:
             return browser_result("not_dispatched", "Use an HTTP(S) browser address without embedded credentials.")
-        return await write(ctx, "browser_open", command)
+        requested_viewport = (viewport.width, viewport.height) if viewport is not None else None
+        if requested_viewport is None:
+            terms = getattr(getattr(ctx.deps, "goal_contract", None), "terms", None)
+            acceptance = getattr(terms, "acceptance_policy", None)
+            if isinstance(acceptance, BrowserAcceptancePolicy) and acceptance.viewports is not None:
+                first = acceptance.required_viewports()[0]
+                requested_viewport = (first.width, first.height)
+        return await write(ctx, "browser_open", command, viewport=requested_viewport)
 
     async def browser_read(
         ctx: RunContext[RunScope], tab_id: str = "", mode: Literal["tabs", "inspect", "screenshot"] = "inspect",
@@ -353,9 +370,11 @@ def browser_capability(database: Database) -> Capability[RunScope]:
         """
         return await write(ctx, "browser_action", command)
 
-    async def _record_assertion(ctx: RunContext[RunScope], receipt: dict[str, object]) -> None:
+    async def _record_assertion(
+        ctx: RunContext[RunScope], receipt: dict[str, object], *, viewport_key: str | None = None,
+    ) -> None:
         """Retain the host-owned assertion verdict for the result contract."""
-        identity = "browser-assertion:" + hashlib.sha256(ctx.deps.session_id.encode()).hexdigest()
+        identity = browser_policy.assertion_event_identity(ctx.deps.session_id, viewport_key)
         content = database.security.seal(json.dumps(receipt, sort_keys=True, separators=(",", ":")))
         async with database.sessions.begin() as db:
             row = await db.scalar(select(Event).where(Event.identity == identity))
@@ -377,56 +396,139 @@ def browser_capability(database: Database) -> Capability[RunScope]:
         than the owner authored. URL assertions match the observed address
         exactly; text assertions match the bounded accessibility snapshot. A
         truncated snapshot fails a text assertion instead of passing silently.
-        A screenshot alone is not a pass. The host records the verdict, and the
-        authored result contract checks that record, not the model's summary.
+        Focus requires one unique role and accessible name. The opt-in
+        focus_geometry_in_view assertion also requires the control and its CSS
+        outline to fit the viewport and clipping ancestors; it does not prove
+        contrast, absence of occlusion, or a keyboard sequence. Keyboard
+        sequence assertions press allowlisted keys and record each resulting
+        focused element's role, accessible name, and in-view geometry; a
+        sealed acceptance policy that withholds mutations refuses them before
+        dispatch. The verdict validates the final page URL after the sequence.
+        Horizontal overflow is measured on the document, not on individual
+        scrollable controls. A screenshot alone is not a pass. The host
+        records the verdict per required viewport, and the authored result
+        contract checks those records, not the model's summary.
         """
+        terms = getattr(getattr(ctx.deps, "goal_contract", None), "terms", None)
+        acceptance = getattr(terms, "acceptance_policy", None)
+        policy = acceptance if isinstance(acceptance, BrowserAcceptancePolicy) else None
         if assertions is None:
-            terms = getattr(getattr(ctx.deps, "goal_contract", None), "terms", None)
-            acceptance = getattr(terms, "acceptance_policy", None) if terms is not None else None
-            from .acceptance_contracts import BrowserAcceptancePolicy
-
-            if not isinstance(acceptance, BrowserAcceptancePolicy):
-                raise ToolFailed(
-                    "No sealed browser acceptance policy; pass the assertions explicitly.",
-                )
-            assertions = list(acceptance.assertions)
-            allowed = {browser_policy.origin_key(origin) for origin in acceptance.allowed_origins}
-        else:
-            allowed = None
+            if policy is None:
+                raise ToolFailed("No sealed browser acceptance policy; pass the assertions explicitly.")
+            assertions = list(policy.assertions)
         identity = BrowserAction(action="select", tab_id=tab_id).tab_id
+        command: dict[str, object] = {"action": "inspect", "tab_id": identity}
         try:
-            value = await agent_request(
-                database, ctx.deps, ctx.workspace, {"action": "inspect", "tab_id": identity}, writing=False,
-            )
-        except BrowserNotDispatched as error:
+            target = browser_policy.focus_target(assertions)
+            sequence = browser_policy.keyboard_sequence(assertions)
+        except ValueError as error:
+            raise ToolFailed(str(error)) from None
+        if target:
+            command["focus_target"] = target
+        geometry_requested = any(item.kind == "focus_geometry_in_view" for item in assertions)
+        if geometry_requested:
+            command["focus_geometry"] = True
+        if sequence:
+            command["keyboard_sequence"] = sequence
+        try:
+            # The sequence write rides the shared writing=True lease: the same
+            # reservation and uncertain-outcome fence as every browser write.
+            # The durable Effect claim/confirm ledger stays scoped to
+            # BROWSER_WRITES tools, which deliver dispatch-outcome metadata
+            # instead of raising assertion verdicts.
+            value = await agent_request(database, ctx.deps, ctx.workspace, command, writing=bool(sequence))
+        except ToolFailed as error:
             await _record_assertion(ctx, {
                 "version": 1, "turn_id": ctx.deps.turn_id, "run_id": ctx.deps.root_run_id,
                 "assertions": [item.model_dump(mode="json") for item in assertions],
-                "passed": False, "truncated": False, "url": None, "origin": None, "refusal": error.message,
+                "passed": False, "truncated": False, "url": None, "origin": None,
+                "refusal": error.message if isinstance(error, BrowserNotDispatched) else "Browser inspection failed.",
             })
             raise
         url = str(value.get("url") or "")
         observed = browser_policy.origin_key(url)
-        if allowed is not None and observed not in allowed:
-            # The verdict is bound to the owner's origins: a foreign tab or an
-            # internal page can never satisfy the sealed acceptance.
-            await _record_assertion(ctx, {
+        matched_viewport = (
+            next((vp for vp in policy.required_viewports() if vp.matches(value.get("viewport"))), None)
+            if policy is not None else None
+        )
+        viewport_key = (
+            matched_viewport.key()
+            if policy is not None and policy.viewports is not None and matched_viewport is not None
+            else None
+        )
+        preview_url = (
+            await browser_policy.active_preview_origin(database, ctx.deps.session_id, ctx.workspace.ref.id)
+            if policy is not None and policy.allow_local_preview and ctx.workspace.ref is not None
+            else None
+        )
+        allowed_origins = (
+            {browser_policy.origin_key(origin) for origin in policy.allowed_origins}
+            | ({browser_policy.origin_key(preview_url)} if preview_url is not None else set())
+            if policy is not None else set()
+        )
+        target_matches = False
+        if policy is not None:
+            if policy.matches_page(url):
+                target_matches = True
+            elif preview_url is not None and policy.target_url.startswith("/"):
+                target_matches = url == preview_url.rstrip("/") + policy.target_url
+        refusal = None
+        if value.get("url_truncated") is not False:
+            refusal = "The browser did not confirm the complete page URL."
+        elif policy and observed not in allowed_origins:
+            refusal = "The observed page is outside the owner's allowed origins."
+        elif policy and not target_matches and not any(
+            item.kind == "url" and item in policy.assertions and item.expected != url for item in assertions
+        ):
+            refusal = "The inspected page is not the owner's target."
+        elif policy and matched_viewport is None:
+            refusal = "The inspected viewport does not match the owner's required size."
+        elif target and type(value.get("focused")) is not bool:
+            refusal = "The browser did not report the focused target."
+        elif geometry_requested and type(value.get("focus_geometry_in_view")) is not bool:
+            refusal = "The browser did not measure focus geometry."
+        elif any(item.kind == "horizontal_overflow" for item in assertions) and (
+            type(value.get("horizontal_overflow")) is not int or value["horizontal_overflow"] < 0
+        ):
+            refusal = "The browser did not measure page overflow."
+        elif sequence and (
+            not isinstance(value.get("keyboard_results"), list) or len(value["keyboard_results"]) != len(sequence)
+        ):
+            refusal = "The browser did not record the keyboard sequence."
+        if refusal:
+            refusal_receipt: dict[str, object] = {
                 "version": 1, "turn_id": ctx.deps.turn_id, "run_id": ctx.deps.root_run_id,
                 "assertions": [item.model_dump(mode="json") for item in assertions],
                 "passed": False, "truncated": False, "url": url, "origin": observed,
-                "refusal": "The observed page is outside the owner's allowed origins.",
-            })
-            raise ToolFailed("The observed page is outside the owner's allowed origins.")
+                "refusal": refusal,
+            }
+            if matched_viewport is not None:
+                refusal_receipt["viewport"] = value.get("viewport")
+            if policy is not None and policy.target_binding is not None:
+                refusal_receipt["target_binding"] = policy.target_binding.model_dump(mode="json")
+            await _record_assertion(ctx, refusal_receipt, viewport_key=viewport_key)
+            raise ToolFailed(refusal)
         result = browser_policy.evaluate_assertions(
             assertions, url, str(value.get("snapshot") or ""),
             truncated=bool(value.get("snapshot_truncated")),
+            focused=value.get("focused"), focus_geometry_in_view=value.get("focus_geometry_in_view"),
+            horizontal_overflow=value.get("horizontal_overflow"),
+            keyboard_results=value.get("keyboard_results"),
         )
-        await _record_assertion(ctx, {
+        receipt: dict[str, object] = {
             "version": 1, "turn_id": ctx.deps.turn_id, "run_id": ctx.deps.root_run_id,
             "assertions": [item.model_dump(mode="json") for item in assertions],
             "passed": result["passed"], "truncated": result["truncated"],
             "url": url, "origin": observed, "refusal": None,
-        })
+            "viewport": value.get("viewport"), "focused": value.get("focused"),
+            "focus_geometry_in_view": value.get("focus_geometry_in_view"),
+            "horizontal_overflow": value.get("horizontal_overflow"),
+        }
+        if sequence:
+            receipt["keyboard_results"] = value.get("keyboard_results")
+        if policy is not None and policy.target_binding is not None:
+            receipt["target_binding"] = policy.target_binding.model_dump(mode="json")
+        await _record_assertion(ctx, receipt, viewport_key=viewport_key)
         return ToolReturn(return_value=result)
 
     return Capability(id="taskonaut_browser", tools=[

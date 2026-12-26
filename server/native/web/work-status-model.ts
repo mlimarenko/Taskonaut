@@ -250,6 +250,7 @@ export function laneLabelKey(lane: WorkLane): LaneLabelKey {
 }
 
 export function laneTone(lane: WorkLane): LaneTone {
+  if (lane.key === "acceptance" && lane.state === "accepted") return "done"
   switch (lane.state) {
     case "running": case "starting": case "saving": case "stopping": case "active": return "active"
     case "steering": case "signal_sent": case "accepted": return "active"
@@ -257,10 +258,10 @@ export function laneTone(lane: WorkLane): LaneTone {
     case "waiting": return "waiting"
     case "stopped": case "interrupted": case "cancelled": return "idle"
     case "failed": case "blocked": return "failed"
-    case "complete": case "completed": case "accepted": case "artifact": case "included": return "done"
+    case "complete": case "completed": case "artifact": case "included": return "done"
     case "paused": case "budget_limited": return "blocked"
     case "in_progress": return "active"
-    case "pending": case "candidate": return "waiting"
+    case "pending": case "unsettled": return "waiting"
     case "unknown": return "blocked"
     default: return "idle"
   }

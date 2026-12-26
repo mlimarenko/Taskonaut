@@ -1,7 +1,7 @@
 import { settingsSectionRoute } from "./settings-navigation"
 
 export interface ParsedRouteHash {
-  /** Base route without leading `#` or query string (e.g. `""`, `"<uuid>"`, `"run=<hex>"`, `"settings/usage"`). */
+  /** Base route without leading `#` or query string (e.g. `""`, `"inbox"`, `"<uuid>"`, `"run=<hex>"`, `"settings/usage"`). */
   route: string
   /** Query parameters parsed from the portion after `?` inside the hash. */
   params: URLSearchParams

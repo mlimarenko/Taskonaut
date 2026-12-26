@@ -14,8 +14,9 @@ from app.config import Settings
 from app.connection_authority import AUTHORITY, save_if_unchanged, set_policy
 from app.connector_errors import ConnectorError
 from app.connectors import Connectors
-from app.coordinator_handoff import HookInbox, initialize_schema
+from app.coordinator_handoff import HookInbox
 from app.db import Store, now
+from app.schema_initializers import initialize_coordinator_handoff
 from app.security import Security
 from app.slack_files import SlackFileError, SlackFiles
 from app.slack_origin import verify_organization_installation
@@ -58,7 +59,7 @@ class SlackInstances(unittest.IsolatedAsyncioTestCase):
         )
         self.store = Store(directory)
         self.addCleanup(self.store.close)
-        initialize_schema(self.store)
+        initialize_coordinator_handoff(self.store)
         self.security = Security(self.settings)
         self.connectors = Connectors(self.store, self.security, self.settings)
         self.slack = self.product_slack()

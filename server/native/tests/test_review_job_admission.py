@@ -5,11 +5,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from app.project_connections import gitlab_connection
+from app.integrations.accounts import gitlab_connection
 from taskonaut.agent_graph_contracts import (
     AgentEdge, AgentGraphDefinition, DeterministicNode, InputBinding, LiteralBinding, ReferenceBinding,
 )
-from taskonaut.review_job_admission import REVIEW_JOB_OPERATION, review_job_target, validate_saved_review_job
+from taskonaut.integrations.review_job_admission import REVIEW_JOB_OPERATION, review_job_target, validate_saved_review_job
 from taskonaut.product_connector_execution import CanonicalConnectorExecution
 
 SHA = "a" * 40
@@ -128,9 +128,9 @@ class ReviewJobAdmissionTests(unittest.TestCase):
             validate_saved_review_job(node, altered, outputs)
 
     def test_play_operation_is_host_only(self):
-        from app.gitlab import TOOLS
+        from app.integrations.gitlab import TOOLS
         from taskonaut.connector_effects import OPERATIONS
-        from taskonaut.remediation_admission import requires_host_only
+        from taskonaut.integrations.remediation_admission import requires_host_only
 
         self.assertIn(REVIEW_JOB_OPERATION, TOOLS)
         self.assertIn(REVIEW_JOB_OPERATION, OPERATIONS)

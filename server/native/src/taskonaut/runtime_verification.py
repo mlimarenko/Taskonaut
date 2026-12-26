@@ -7,8 +7,6 @@ through :func:`verify_operator`; that ingress refuses an observation whose kind
 does not match the admitted candidate subject.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import os
@@ -20,6 +18,7 @@ from botocore.exceptions import ClientError
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from pydantic import TypeAdapter
+from sqlalchemy import select
 
 from .acceptance import (
     DeploymentReceipt,
@@ -47,6 +46,9 @@ if TYPE_CHECKING:
 
     from .acceptance_models import AcceptanceSubmission
     from .acceptance_service import AcceptanceService, Submission
+
+
+_OPERATOR_EVIDENCE = TypeAdapter(OperatorEvidence)
 
 
 def canonical(value: Any) -> str:
@@ -91,6 +93,28 @@ def image_digest(image_id: str) -> str:
     if match is None:
         raise PermissionError("An actual immutable running-container imageID is required.")
     return match[1]
+
+
+def deployment_binding(value: Submission, observation: DeploymentObservation) -> None:
+    terms = value.scope.goal_contract.terms if value.scope.goal_contract else None
+    subject = value.candidate.subject
+    expected = terms.deployment if terms else None
+    if value.candidate.phase not in {"runtime", "runnable"} or not isinstance(subject, DeploymentSubject):
+        raise PermissionError("This observation does not describe the admitted deployment candidate.")
+    if expected is None:
+        raise PermissionError("The owner deployment terms are missing.")
+    pinned = (expected.target, expected.source_sha, expected.manifest_digest, expected.artifact_digest)
+    if (subject.target, subject.source_sha, subject.manifest_digest, subject.artifact_digest) != pinned or (
+        observation.target, observation.source_sha, observation.manifest_digest, observation.artifact_digest,
+    ) != pinned:
+        raise PermissionError("The deployment observation names a foreign target, source, manifest or artifact.")
+    if observation.generation < expected.minimum_generation:
+        raise PermissionError("The observed deployment generation is older than the owner minimum.")
+    if observation.recovery != expected.recovery_outcome:
+        raise PermissionError("The observed recovery outcome does not match the owner deployment terms.")
+    completion = terms.review_completion
+    if completion is not None and not set(completion.checks) <= {item.check for item in observation.behavior}:
+        raise PermissionError("The deployment observation omits required review completion checks.")
 
 
 async def authority(
@@ -149,20 +173,7 @@ async def context(
             if actual.native_owner != native or image_digest(actual.image_id) != configured.artifact_id:
                 raise PermissionError("Actual role owner/imageID does not match the current native owner and release.")
     elif isinstance(observation, DeploymentObservation):
-        expected = terms.deployment if terms else None
-        if value.candidate.phase not in {"runtime", "runnable"} or not isinstance(subject, DeploymentSubject):
-            raise PermissionError("This observation does not describe the admitted deployment candidate.")
-        if expected is None:
-            raise PermissionError("The owner deployment terms are missing.")
-        pinned = (expected.target, expected.source_sha, expected.manifest_digest, expected.artifact_digest)
-        if (subject.target, subject.source_sha, subject.manifest_digest, subject.artifact_digest) != pinned or (
-            observation.target, observation.source_sha, observation.manifest_digest, observation.artifact_digest,
-        ) != pinned:
-            raise PermissionError("The deployment observation names a foreign target, source, manifest or artifact.")
-        if observation.generation < expected.minimum_generation:
-            raise PermissionError("The observed deployment generation is older than the owner minimum.")
-        if observation.recovery != expected.recovery_outcome:
-            raise PermissionError("The observed recovery outcome does not match the owner deployment terms.")
+        deployment_binding(value, observation)
     elif isinstance(observation, OperationObservation):
         expected = terms.operation if terms else None
         if value.candidate.phase != "operation" or not isinstance(subject, OperationSubject):
@@ -233,22 +244,125 @@ async def target_probe(
     }
 
 
+async def verified_observation(service: AcceptanceService, data: dict) -> OperatorObservation:
+    """Bind the normalized observation to the exact file admitted by the operator."""
+    from .runtime_operator import InstallationError, parse_runtime_evidence
+
+    try:
+        raw = await service.objects.get(data["evidence_object"])
+        if hashlib.sha256(raw).hexdigest() != data["evidence_sha256"]:
+            raise ValueError
+        observation = _OPERATOR_EVIDENCE.validate_python(parse_runtime_evidence(raw))
+        if canonical(observation.model_dump(mode="json")) != canonical(data["observation"]):
+            raise ValueError
+        return observation
+    except (InstallationError, KeyError, ValueError, TypeError, OSError, InvalidToken, ClientError) as error:
+        raise PermissionError("The original operator evidence is missing or inconsistent.") from error
+
+
+def same_deployment(first: DeploymentObservation, later: DeploymentObservation) -> bool:
+    return first.model_copy(update={
+        "observation_id": later.observation_id, "collected_at": later.collected_at,
+    }) == later
+
+
+async def deployment_history(service, db, original, data, first: DeploymentObservation):
+    """Follow immutable object links; a gap or a conflicting observation ends the proof."""
+    from .acceptance_service import identity
+
+    links = list(await db.scalars(select(AcceptanceRecord).where(
+        AcceptanceRecord.submission_id == original.submission_id, AcceptanceRecord.kind == "deployment_confirmation",
+    ).limit(257)))
+    if len(links) > 256:
+        raise PermissionError("The deployment confirmation limit was exceeded.")
+    previous = original
+    observation = first
+    admitted = datetime.fromisoformat(data["verified_at"])
+    if not first.fresh(admitted) or data["binding"] != binding(service).model_dump(mode="json"):
+        raise PermissionError("The original deployment admission is invalid.")
+    history = {first.observation_id: (original, first, admitted, data["evidence_sha256"])}
+    by_parent = {row.identity: row for row in links}
+    while by_parent:
+        link = by_parent.pop(previous.object_id, None)
+        if link is None or link.id != identity(original.submission_id, "deployment_confirmation", previous.object_id):
+            raise PermissionError("The deployment confirmation chain is incomplete.")
+        stored = json.loads(await service.objects.get(link.object_id))
+        current = await verified_observation(service, stored)
+        verified = datetime.fromisoformat(stored["verified_at"])
+        if (not isinstance(current, DeploymentObservation) or not same_deployment(first, current)
+                or current.observation_id in history or not admitted < current.collected_at
+                or not observation.fresh(verified) or not current.fresh(verified)
+                or stored["previous"] != previous.object_id or stored["original"] != original.object_id
+                or stored["probe"] != data["probe"] or stored["probe"]["outcome"] != "passed"
+                or stored["binding"] != data["binding"] or stored["operator_uid"] != data["operator_uid"]):
+            raise PermissionError("The deployment changed or its evidence expired during review.")
+        history[current.observation_id] = (link, current, verified, stored["evidence_sha256"])
+        previous, observation, admitted = link, current, verified
+    return history
+
+
+async def confirm_deployment(service, db, original, observation, owner, raw, evidence_sha256):
+    data = json.loads(await service.objects.get(original.object_id))
+    first = await verified_observation(service, data)
+    if not isinstance(first, DeploymentObservation) or os.geteuid() != data["operator_uid"]:
+        raise PermissionError("Only the original deployment operator may confirm this observation.")
+    history = await deployment_history(service, db, original, data, first)
+    if observation.observation_id in history:
+        record, saved, _, digest = history[observation.observation_id]
+        if saved == observation and digest == evidence_sha256:
+            return {"submission_id": original.submission_id, "receipt_id": record.id,
+                    "outcome": data["probe"]["outcome"], "duplicate": True}
+        if same_deployment(first, observation):
+            raise PermissionError("The operator observation identity is already in use.")
+    previous, latest, admitted, _ = next(reversed(history.values()))
+    unchanged = same_deployment(first, observation)
+    if unchanged and (len(history) > 256 or observation.collected_at <= admitted):
+        raise PermissionError("A new deployment observation after the previous admission is required.")
+    if unchanged:
+        outcome, gap, extra = await target_probe(service, observation, owner)
+        probe = {"kind": observation.kind, "outcome": outcome, "gap": gap, **extra}
+    else:
+        probe = {"kind": observation.kind, "outcome": "failed", "gap": "deployment_changed"}
+    raw_id = await service.objects.put(raw)
+    await authority(service, db, observation)
+    verified = datetime.now(UTC)
+    if not latest.fresh(verified) or not observation.fresh(verified):
+        raise PermissionError("A deployment confirmation cannot bridge a stale observation.")
+    # Persist a contrary observation under the same lock instead of rolling it back on refusal.
+    matches = probe == data["probe"] and probe["outcome"] == "passed"
+    link = await service.record(db, original.submission_id, "deployment_confirmation", previous.object_id, {
+        "original": original.object_id, "previous": previous.object_id, "probe": probe,
+        "binding": data["binding"], "operator_uid": os.geteuid(), "verified_at": verified.isoformat(),
+        "observation": observation.model_dump(mode="json"), "evidence_object": raw_id,
+        "evidence_sha256": evidence_sha256,
+    })
+    return {"submission_id": original.submission_id, "receipt_id": link.id,
+            "outcome": "passed" if matches else "failed", "duplicate": False}
+
+
 async def verify_operator(service: AcceptanceService, evidence_path, evidence_sha256: str) -> dict[str, Any]:
-    from .runtime_operator import read_runtime_evidence
+    from .runtime_operator import parse_runtime_evidence, read_pinned_bytes
 
     # File protection + installer command authority authenticate admission, not
     # model validation, a receipt-shaped JSON object, or its caller's claims.
-    observation: OperatorObservation = TypeAdapter(OperatorEvidence).validate_python(
-        read_runtime_evidence(evidence_path, evidence_sha256),
-    )
+    raw = read_pinned_bytes(evidence_path, evidence_sha256)
+    observation: OperatorObservation = _OPERATOR_EVIDENCE.validate_python(parse_runtime_evidence(raw))
     async with service.database.sessions.begin() as db:
-        row, _value, owner, dispatch = await context(service, db, observation)
+        if isinstance(observation, DeploymentObservation):
+            row, value, owner, dispatch, _ = await authority(service, db, observation)
+        else:
+            row, value, owner, dispatch = await context(service, db, observation)
         await service.database.goals.lock(db, owner, row.session_id)
-        await context(service, db, observation, final=True)
         previous = await operator_record(service, db, row.id)
+        completion = (isinstance(observation, DeploymentObservation) and value.scope.goal_contract is not None
+                      and value.scope.goal_contract.terms.review_completion is not None)
+        if previous is not None and completion:
+            await authority(service, db, observation)
+            return await confirm_deployment(service, db, previous, observation, owner, raw, evidence_sha256)
+        await context(service, db, observation, final=True)
         if previous is not None:
             retained = json.loads(await service.objects.get(previous.object_id))
-            if retained["evidence_sha256"] != evidence_sha256 or retained["observation"] != observation.model_dump(mode="json"):
+            if await verified_observation(service, retained) != observation or retained["evidence_sha256"] != evidence_sha256:
                 raise PermissionError("This candidate already has a different immutable operator observation.")
             return {"submission_id": row.id, "receipt_id": previous.id, "outcome": retained["probe"]["outcome"], "duplicate": True}
     configured = binding(service)
@@ -258,10 +372,13 @@ async def verify_operator(service: AcceptanceService, evidence_path, evidence_sh
         row, _value, current_owner, dispatch = await context(service, db, observation)
         await service.database.goals.lock(db, current_owner, row.session_id)
         await context(service, db, observation, final=True)
+        if completion and (previous := await operator_record(service, db, row.id)) is not None:
+            return await confirm_deployment(service, db, previous, observation, current_owner, raw, evidence_sha256)
         record = await service.record(db, row.id, "operator_runtime", "verification", {
             "kind": observation.kind, "basis": "operator_attested_main_session_and_host_artifact_materialization",
             "operator_uid": os.geteuid(), "native_owner_basis": "operator_attested_main_session",
             "binding": configured.model_dump(mode="json"), "evidence_sha256": evidence_sha256,
+            "evidence_object": await service.objects.put(raw),
             "observation": observation.model_dump(mode="json"), "verified_at": datetime.now(UTC).isoformat(),
             "probe": probe,
         })
@@ -276,14 +393,37 @@ async def verify_operator(service: AcceptanceService, evidence_path, evidence_sh
         return {"submission_id": row.id, "receipt_id": record.id, "outcome": outcome, "duplicate": False}
 
 
-async def retained(service: AcceptanceService, db: AsyncSession, row: AcceptanceSubmission, value: Submission):
+def covering_observation(history, at: datetime):
+    for record, observation, admitted, _ in reversed(history.values()):
+        if admitted <= at:
+            if observation.fresh(at):
+                return record.object_id
+            break
+    raise PermissionError("The deployment observation is stale or does not cover this decision.")
+
+
+async def retained(service: AcceptanceService, db: AsyncSession, row: AcceptanceSubmission, value: Submission,
+                   *, settlement=None):
     record = await operator_record(service, db, row.id)
     if record is None:
         return None
     data = json.loads(await service.objects.get(record.object_id))
     if data.get("binding") != binding(service).model_dump(mode="json"):
         raise PermissionError("The operator-owned release/scenario binding changed after verification.")
-    observation = TypeAdapter(OperatorEvidence).validate_python(data["observation"])
+    observation = await verified_observation(service, data)
+    del data["evidence_object"]
+    if (isinstance(observation, DeploymentObservation) and value.scope.goal_contract
+            and value.scope.goal_contract.terms.review_completion is not None):
+        history = await deployment_history(service, db, record, data, observation)
+        latest, observation, admitted, _ = next(reversed(history.values()))
+        if admitted > datetime.now(UTC):
+            raise PermissionError("The deployment admission is in the future.")
+        if settlement is not None and settlement.accepted and not settlement.pending:
+            await service.record(db, row.id, "deployment_coverage", "settlement", {
+                "decision": settlement.decision_id, "settled_at": settlement.settled_at,
+                "covering": covering_observation(history, datetime.fromisoformat(settlement.settled_at)),
+                "latest": latest.object_id,
+            })
     current, current_value, _owner, _dispatch = await context(service, db, observation, final=True)
     if current.id != row.id or current_value != value:
         raise PermissionError("Runtime evidence belongs to a different current submission.")
@@ -301,6 +441,10 @@ async def material(service: AcceptanceService, scope) -> str:
         row, value = await service.load(db, dispatch.submission_id)
         if value.candidate.phase not in OPERATOR_VERIFICATION_PHASES:
             raise PermissionError("The assigned review phase does not require runtime verification.")
+        if value.scope.goal_contract and value.scope.goal_contract.terms.review_completion is not None:
+            goal = await service.check(db, row, value)
+            owner = await service.database.goals.saved_actor(db, goal)
+            await service.database.goals.lock(db, owner, row.session_id)
         selected = await retained(service, db, row, value)
         if selected is None:
             raise PermissionError("Independent operator runtime verification is still missing.")
@@ -328,7 +472,7 @@ async def receipt(service: AcceptanceService, db: AsyncSession, row: AcceptanceS
         "turn_id": dispatch.reviewer_turn_id, "material_object": record.object_id,
     }:
         raise PermissionError("The assigned reviewer has not consumed the retained runtime observation.")
-    observation = TypeAdapter(OperatorEvidence).validate_python(data["observation"])
+    observation = _OPERATOR_EVIDENCE.validate_python(data["observation"])
     outcome = data["probe"]["outcome"]
     common = {
         "candidate": value.candidate, "issuer": "taskonaut:operator-verified-target",
@@ -373,3 +517,114 @@ async def receipt(service: AcceptanceService, db: AsyncSession, row: AcceptanceS
     )
     await service.record(db, row.id, "runtime", "executed", execution.model_dump(mode="json"))
     return [target_receipt, execution]
+
+
+async def require_completed_deployment(
+    service: AcceptanceService, db: AsyncSession, row: AcceptanceSubmission, value: Submission,
+    final, owner, dispatch: AcceptanceDispatch,
+) -> None:
+    """Revalidate retained deployment evidence without invoking the active-goal admission path."""
+    from .acceptance_service import identity
+
+    async def record(kind: str, key: str) -> tuple[AcceptanceRecord, Any]:
+        record_id = identity(row.id, kind, key)
+        item = await db.get(AcceptanceRecord, record_id)
+        if item is None or (item.id, item.submission_id, item.kind, item.identity) != (
+            record_id, row.id, kind, key,
+        ):
+            raise PermissionError("The completed deployment evidence is missing or conflicting.")
+        return item, json.loads(await service.objects.get(item.object_id))
+
+    try:
+        terms = value.scope.goal_contract.terms if value.scope.goal_contract else None
+        if (terms is None or terms.review_completion is None or value.candidate.phase != "runtime"
+                or not isinstance(value.candidate.subject, DeploymentSubject)
+                or final is None or not final.accepted or final.pending or final.candidate != value.candidate
+                or final.submission_id != row.id or not final.settled_at
+                or dispatch is None or dispatch.submission_id != row.id
+                or not dispatch.reviewer_session_id or not dispatch.reviewer_turn_id
+                or not await service.matches_final_summary(db, final)):
+            raise PermissionError("The completed deployment decision is unavailable.")
+        configured = binding(service)
+        operator_record_row, data = await record("operator_runtime", "verification")
+        if (not isinstance(data, dict) or set(data) != {
+                "kind", "basis", "operator_uid", "native_owner_basis", "binding",
+                "evidence_sha256", "evidence_object", "observation", "verified_at", "probe",
+            } or data["kind"] != "deployment"
+                or data["basis"] != "operator_attested_main_session_and_host_artifact_materialization"
+                or data["native_owner_basis"] != "operator_attested_main_session"
+                or type(data["operator_uid"]) is not int or data["operator_uid"] < 0
+                or data["binding"] != configured.model_dump(mode="json")):
+            raise PermissionError("The retained operator evidence or binding changed.")
+        observation = await verified_observation(service, data)
+        if not isinstance(observation, DeploymentObservation):
+            raise PermissionError("The retained operator evidence is not a deployment.")
+        reviewer = ReviewerIdentity(principal_id=f"agent:{dispatch.reviewer_session_id}",
+                                    session_id=dispatch.reviewer_session_id)
+        if ((observation.submission_id, observation.candidate, observation.input_id,
+             observation.reviewer, observation.reviewer_turn_id, observation.owner_id,
+             observation.owner_auth_version) != (
+                row.id, value.candidate, row.input_id, reviewer, dispatch.reviewer_turn_id,
+                owner.id, owner.auth_version,
+            ) or observation.observer.principal_id != configured.operator_principal_id
+                or any(identity_.principal_id == implementer.principal_id
+                       or identity_.session_id == implementer.session_id
+                       for identity_ in (reviewer, observation.observer) for implementer in value.implementers)):
+            raise PermissionError("The retained operator evidence has different authority.")
+        deployment_binding(value, observation)
+        now = datetime.now(UTC)
+        verified_at = datetime.fromisoformat(data["verified_at"])
+        settled_at = datetime.fromisoformat(final.settled_at)
+        if (verified_at.tzinfo is None or settled_at.tzinfo is None
+                or not observation.fresh(verified_at) or not verified_at <= settled_at <= now):
+            raise PermissionError("The completed deployment evidence is stale or has inconsistent times.")
+        history = await deployment_history(service, db, operator_record_row, data, observation)
+        coverage_row, coverage = await record("deployment_coverage", "settlement")
+        if (coverage != {
+                "decision": final.decision_id, "settled_at": final.settled_at,
+                "covering": covering_observation(history, settled_at),
+                "latest": covering_observation(history, now),
+            } or not settled_at <= datetime.fromisoformat(coverage_row.created_at) <= now):
+            raise PermissionError("The deployment confirmation does not cover the settled decision.")
+        outcome, gap, extra = await target_probe(service, observation, owner)
+        if data["probe"] != {"kind": "deployment", "outcome": outcome, "gap": gap, **extra} or outcome != "passed":
+            raise PermissionError("The completed deployment behavior or artifact is not confirmed.")
+        read, read_data = await record("material_read", identity(dispatch.reviewer_turn_id, operator_record_row.object_id))
+        if read_data != {"turn_id": dispatch.reviewer_turn_id, "material_object": operator_record_row.object_id}:
+            raise PermissionError("The assigned reviewer did not read this runtime material.")
+
+        target_row, target_data = await record("runtime", "verified")
+        execution_row, execution_data = await record("runtime", "executed")
+        common = {"candidate": value.candidate, "issuer": "taskonaut:operator-verified-target",
+                  "evidence_reference": operator_record_row.object_id, "outcome": "passed"}
+        expected_target = DeploymentReceipt(
+            receipt_id=target_row.id, **common, target=observation.target, source_sha=observation.source_sha,
+            manifest_digest=observation.manifest_digest, artifact_digest=observation.artifact_digest,
+            generation=observation.generation, data_preserved=observation.data_preserved,
+            recovery=observation.recovery,
+        )
+        expected_execution = ExecutionReceipt(
+            receipt_id=execution_row.id, **common, target=observation.target, entrypoints=observation.entrypoints,
+        )
+        runtime_records = list(await db.scalars(select(AcceptanceRecord.id).where(
+            AcceptanceRecord.submission_id == row.id, AcceptanceRecord.kind == "runtime",
+        )))
+        if (DeploymentReceipt.model_validate_json(json.dumps(target_data)) != expected_target
+                or ExecutionReceipt.model_validate_json(json.dumps(execution_data)) != expected_execution
+                or set(runtime_records) != {target_row.id, execution_row.id}
+                or final.receipt_references.count(target_row.id) != 1
+                or final.receipt_references.count(execution_row.id) != 1):
+            raise PermissionError("The final decision does not bind the exact deployment and execution receipts.")
+        times = [datetime.fromisoformat(item.created_at)
+                 for item in (operator_record_row, read, target_row, execution_row)]
+        if any(time.tzinfo is None for time in times) or not (
+            verified_at <= times[0] <= times[1] <= settled_at
+            and times[1] <= times[2] <= settled_at and times[1] <= times[3] <= settled_at
+        ):
+            raise PermissionError("The completed deployment evidence order is inconsistent.")
+        if covering_observation(history, datetime.now(UTC)) != coverage["latest"]:
+            raise PermissionError("The deployment observation expired while checking the tracker evidence.")
+    except PermissionError:
+        raise
+    except (ValueError, TypeError, KeyError, OSError, UnicodeError, InvalidToken, ClientError) as error:
+        raise PermissionError("The completed deployment evidence is unreadable or invalid.") from error

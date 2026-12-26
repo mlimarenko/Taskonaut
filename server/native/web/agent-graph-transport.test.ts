@@ -2,8 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { exportAgentGraph, importAgentGraph, validateAgentGraph } from "./generated/api"
 import { ApiError, validationIssues } from "./api"
-import { parsePortableDocument, portableImportBody } from "./agent-graph-editor-state"
-import { exportGraphDocument, readGraphPublication } from "./agent-graph-portable-data"
+import { parseImportDocument, parsePortableDocument, portableImportBody, bundleImportBody } from "./agent-graph-editor-state"
+import { bundleExportFilename, exportGraphBundleBlob, exportGraphDocument, readGraphPublication } from "./agent-graph-portable-data"
 import { client } from "./generated/api/client.gen"
 
 test("portable download preserves integers outside JavaScript precision byte for byte", async () => {
@@ -101,4 +101,30 @@ test("generated validation and export do not publish, select or dispatch", async
       ["POST", "/api/settings/agent-graphs/validate"], ["GET", "/api/settings/agent-graphs/example/revisions/3/export"],
     ])
   } finally { globalThis.fetch = previous }
+})
+
+test("bundle parse, import body, and export preserve raw bytes and validate format", async () => {
+  const singleRaw = '{"definition":{"id":"precise"},"digest":"' + "a".repeat(64) + '"}'
+  assert.deepEqual(parseImportDocument(singleRaw), parsePortableDocument(singleRaw))
+
+  const bundleRaw = '{"format":"taskonaut-process-bundle","version":1,"exported_at":"2026-12-21T00:00:00+00:00","processes":[{"graph_id":"precise","name":"Precise","source":"published","revision":1,"dependency":false,"document":{"definition":{"id":"precise","nodes":[{"inputs":{"v":{"kind":"literal","value":9007199254740993}}}]},"digest":"' + "a".repeat(64) + '"}}],"skipped":[{"graph_id":"draft_only","name":"Draft","reason":"no_publication"}]}'
+  assert.equal((parseImportDocument(bundleRaw) as { format?: string }).format, "taskonaut-process-bundle")
+  assert.throws(() => parseImportDocument('{"format":"taskonaut-process-bundle","version":2,"exported_at":"2026-12-21T00:00:00+00:00","processes":[]}'))
+  assert.throws(() => parseImportDocument('[]'))
+
+  const options = { mode: "upsert" as const, publish: true, selected_graph_ids: ["precise"], expected_versions: { precise: 2 } }
+  const rawWithDup = '{"format":"taskonaut-process-bundle","version":1,"exported_at":"2026-12-21T00:00:00+00:00","processes":[{"graph_id":"precise","graph_id":"other"}]}'
+  assert.equal(bundleImportBody(rawWithDup, options), `${JSON.stringify(options).slice(0, -1)},"document":${rawWithDup}}`)
+
+  const previous = globalThis.fetch, previousBase = client.getConfig().baseUrl
+  client.setConfig({ baseUrl: "http://preview.test" })
+  globalThis.fetch = async () => new Response(bundleRaw, { headers: { "Content-Type": "application/json" } })
+  try {
+    const { blob, summary } = await exportGraphBundleBlob({ graph_ids: ["precise"], source: "published", include_dependencies: true })
+    assert.equal(await blob.text(), bundleRaw)
+    assert.equal(summary.processes.length, 1)
+    assert.equal(summary.skipped.length, 1)
+    assert.equal(bundleExportFilename(summary.processes), "precise-1.json")
+    assert.match(bundleExportFilename([{ graph_id: "a", revision: 1 }, { graph_id: "b", revision: null }]), /^taskonaut-processes-\d{4}-\d{2}-\d{2}\.json$/)
+  } finally { globalThis.fetch = previous; client.setConfig({ baseUrl: previousBase }) }
 })

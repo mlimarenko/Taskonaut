@@ -1,6 +1,5 @@
 """Saved graph through host execution, real effect rows and synthetic GitLab."""
 
-import json
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -17,9 +16,9 @@ from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphRun, Age
 from taskonaut.connector_effects import load_evidence
 from taskonaut.models import Effect, Turn
 from taskonaut.product_connector_execution import HostInvocation
-from taskonaut.review_job_admission import REVIEW_JOB_OPERATION, review_job_target
+from taskonaut.integrations.review_job_admission import REVIEW_JOB_OPERATION, review_job_target
 from taskonaut.target_claim_models import TargetClaim
-from app.project_connections import gitlab_connection
+from app.integrations.accounts import gitlab_connection
 
 
 class ReviewJobHostIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -90,7 +89,7 @@ class ReviewJobHostIntegrationTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(path)
 
         original = httpx.AsyncClient
-        client_patch = patch("app.gitlab.httpx.AsyncClient",
+        client_patch = patch("app.integrations.gitlab.httpx.AsyncClient",
                              side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
         client_patch.start()
         self.addCleanup(client_patch.stop)

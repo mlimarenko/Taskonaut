@@ -15,9 +15,9 @@ class CustomBuildHook(BuildHookInterface):
         if (repository / "package-lock.json").is_file():
             npm = shutil.which("npm")
             if npm is None:
-                raise RuntimeError("Building Taskonaut from the repository requires Node.js 22 and npm.")
+                raise RuntimeError("Building Taskonaut from the repository requires Node.js 26 and npm 12.")
             subprocess.run([npm, "ci"], cwd=repository, check=True)
-            subprocess.run(["npm", "run", "build"], cwd=repository, check=True)
+            subprocess.run([npm, "run", "build"], cwd=repository, check=True)
         assets = root / "src" / "taskonaut" / "static"
         if not (assets / "index.html").is_file():
             raise FileNotFoundError(

@@ -1,11 +1,9 @@
 """Authenticated, revocable noVNC streams to the conversation's existing computer."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
@@ -14,12 +12,12 @@ from uuid import UUID
 
 from app.db import drain
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
-from pydantic import TypeAdapter
-from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 from sqlalchemy import update
 from websockets.exceptions import ConnectionClosed
 
 from .computer import DESKTOP_VERSION, authorize, lock_workspace, reject_other_writers, supports_surface
+from .contracts import WORKSPACE_REF
 from .models import ComputerDesktop, ComputerLease, ComputerOperation, Session, User, new_id
 from .runner_contracts import RunnerScope
 from .runner_control import RunnerControl
@@ -82,7 +80,7 @@ async def bind(
     async with runtime.database.sessions.begin() as db:
         if not authorized.workspace:
             raise HTTPException(409, "No workspace is assigned.")
-        reference = TypeAdapter(WorkspaceRef).validate_json(authorized.workspace)
+        reference = WORKSPACE_REF.validate_json(authorized.workspace)
         await lock_workspace(db, reference, session_id)
         if controlling:
             await reject_other_writers(db, reference, session_id)
@@ -94,7 +92,7 @@ async def bind(
         desktop = await db.get(ComputerDesktop, session_id)
         if not session.workspace or session.workspace != authorized.workspace:
             raise HTTPException(409, "The computer changed. Reopen its panel.")
-        ref = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
+        ref = WORKSPACE_REF.validate_json(session.workspace)
         if not supports_surface(ref.provider, "stream"):
             raise HTTPException(409, "This computer does not support desktop streaming.")
         if not desktop or desktop.workspace_id != ref.id or desktop.version != DESKTOP_VERSION:
@@ -201,8 +199,8 @@ async def release(runtime: Runtime, access: StreamAccess) -> None:
 
 
 @asynccontextmanager
-async def upstream(runtime: Runtime, access: StreamAccess) -> AsyncIterator[DesktopStream]:
-    reference = TypeAdapter(WorkspaceRef).validate_json(access.workspace)
+async def upstream(runtime: Runtime, access: StreamAccess) -> AsyncGenerator[DesktopStream]:
+    reference = WORKSPACE_REF.validate_json(access.workspace)
     if not supports_surface(reference.provider, "stream"):
         raise HTTPException(409, "This computer does not support desktop streaming.")
     session = await authorize(runtime, access.session_id, access.actor)

@@ -1,7 +1,5 @@
 """A closed mutation vocabulary for the native GitHub publication adapter."""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Mapping
 from urllib.parse import unquote

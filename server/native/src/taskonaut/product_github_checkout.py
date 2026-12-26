@@ -1,7 +1,5 @@
 """Native workspace checkout using credential-free Git bundles."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import tempfile

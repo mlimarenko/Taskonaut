@@ -150,7 +150,7 @@ class TrackerFixture(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(f"Unexpected synthetic YouTrack path {request.method} {path}")
 
         transport = httpx.MockTransport(respond)
-        patcher = patch("app.youtrack_tools.httpx.AsyncClient",
+        patcher = patch("app.integrations.youtrack.httpx.AsyncClient",
                         side_effect=lambda **kw: original(transport=transport, **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -322,7 +322,7 @@ class WorkFixture(TrackerFixture):
 class ClaimRefusalTests(WorkFixture):
     claim_error = True
 
-    async def _unclassified_failure(self, *, post_dispatch):
+    async def _provider_failure(self, *, post_dispatch, status=None, expected=None, record_evidence=True):
         from agent_workspace.youtrack.transport import TrackerError
 
         writes = []
@@ -331,23 +331,25 @@ class ClaimRefusalTests(WorkFixture):
         def request(method, url, params, body):
             if method != "GET":
                 writes.append((method, url))
-                raise TrackerError("private-provider-error")
+                raise TrackerError("private-provider-error", http_status=status)
             if url == "/api/issues" or url == path + "/comments":
                 return []
             if url == path:
                 if not post_dispatch:
-                    raise TrackerError("private-provider-error")
+                    raise TrackerError("private-provider-error", http_status=status)
                 fields = {"State": {"name": "Open"}, "Agent": None, "Agent Host": None, "Agent Session": None}
                 return {**issue(), "created": 1, "customFields": [
                     {"name": name, "value": value} for name, value in fields.items()
                 ]}
             raise AssertionError(url)
 
+        record = ConnectorEffect.record_error if record_evidence else AsyncMock()
         with (patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)),
+              patch.object(ConnectorEffect, "record_error", record),
               patch("agent_workspace.youtrack.transport.http_transport", return_value=request)):
             await self.select_issue()
             result = await self.database.graphs.execute_deterministic(self.scope, "turn")
-            self.assertEqual(result.data, {})
+            self.assertEqual(result.data, expected or {})
             self.assertNotIn("private-provider-error", result.model_dump_json())
             with self.assertRaises((ToolFailed, PermissionError)):
                 await self.database.graphs.recover_deterministic(self.scope, "turn")
@@ -355,11 +357,25 @@ class ClaimRefusalTests(WorkFixture):
 
     @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
     async def test_transport_failure_before_dispatch_has_no_reason(self):
-        await self._unclassified_failure(post_dispatch=False)
+        await self._provider_failure(post_dispatch=False)
 
     @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
     async def test_failure_after_dispatch_has_no_reason_or_replay(self):
-        await self._unclassified_failure(post_dispatch=True)
+        await self._provider_failure(post_dispatch=True)
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_forbidden_claim_read_reports_only_the_proven_status(self):
+        await self._provider_failure(
+            post_dispatch=False, status=403, expected={"failure_reason": "provider_access_denied", "failure_status": 403},
+        )
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_unauthorized_claim_post_does_not_prove_non_dispatch(self):
+        await self._provider_failure(post_dispatch=True, status=401)
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_forbidden_read_without_a_durable_refusal_has_no_reason(self):
+        await self._provider_failure(post_dispatch=False, status=403, record_evidence=False)
 
     @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
     async def test_race_refuses_before_write_and_does_not_replay(self):
@@ -416,7 +432,7 @@ class TrackerClaimTests(WorkFixture):
     async def test_claim_turns_have_distinct_journal_entries(self):
         from agent_workspace.youtrack.claim import claimant
 
-        from taskonaut.youtrack_claim import run_work_operation
+        from taskonaut.integrations.youtrack_claim import run_work_operation
 
         state = {"State": {"name": "Open"}, "Agent": None, "Agent Host": None, "Agent Session": None}
         comments = []
@@ -843,6 +859,8 @@ class TrackerClaimTests(WorkFixture):
                     stopped = await graphs.execute_deterministic(self.scope, turn_id)
                     self.assertEqual(stopped.data["comment_id"], "7-3")
                     self.assertEqual(stopped.data["state"], "Open")
+                    self.assertEqual(stopped.summary, "YouTrack issue ABC-1: Open. "
+                                     "The result was not accepted; the issue is open for further work.")
                     if strip_stop_result:
                         name = scoped_operation_name("youtrack", self.grant.id, "youtrack_issue_stop")
                         async with self.database.sessions.begin() as db:
@@ -1044,6 +1062,7 @@ class TrackerSettlementTests(WorkFixture):
 
     def test_review_policy_is_explicit_and_rejects_unsupported_paths(self):
         from pydantic import ValidationError
+
         from taskonaut.acceptance_contracts import DeliveryAcceptancePolicy
 
         base = {"grant_id": "git", "project_id": "1", "target_branch": "main"}
@@ -1084,9 +1103,10 @@ class TrackerSettlementTests(WorkFixture):
                                   review_only=False):
         from pydantic_ai import Conversation, ConversationTypeAdapter
 
+        from taskonaut.integrations.youtrack_delivery import DeliveryDecision
         from taskonaut.storage import ObjectStore
 
-        decision = SimpleNamespace(
+        decision = DeliveryDecision(
             root_turn_id=root if review_only else "delivery", claim_turn_id=root, issue_id=ISSUE, claim_comment_id="7-10",
             reviewer_session_id="reviewer", accepted=accepted,
             project_id=1, iid=5, sha="a" * 40, mr_url="https://git.example.test/a/b/-/merge_requests/5",
@@ -1144,7 +1164,7 @@ class TrackerSettlementTests(WorkFixture):
         with (
             patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)),
             patch("agent_workspace.youtrack.transport.http_transport", return_value=request),
-            patch("taskonaut.youtrack_delivery.delivery_decision", return_value=decision),
+            patch("taskonaut.integrations.youtrack_delivery.delivery_decision", return_value=decision),
         ):
             await self.select_issue()
             graphs = self.database.graphs
@@ -1401,7 +1421,7 @@ class TrackerChainTests(TrackerFixture):
         before = list(self.calls)
         with (patch.object(self.service, "credentials", new=AsyncMock(side_effect=AssertionError("credentials"))),
               patch.object(self.service.connectors, "call", new=AsyncMock(side_effect=AssertionError("connector"))),
-              patch("app.youtrack_tools.httpx.AsyncClient", side_effect=AssertionError("provider")),
+              patch("app.integrations.youtrack.httpx.AsyncClient", side_effect=AssertionError("provider")),
               patch("taskonaut.runtime.current",
                     return_value=SimpleNamespace(product_connections=self.service))):
             recovered = await self.database.graphs.recover_deterministic(self.scope, "turn")
@@ -1466,7 +1486,7 @@ class TrackerChainTests(TrackerFixture):
         }
         await self.replace_comment_evidence(effect_id, evidence)
         before = list(self.calls)
-        with patch("app.youtrack_tools.httpx.AsyncClient", side_effect=AssertionError("provider")):
+        with patch("app.integrations.youtrack.httpx.AsyncClient", side_effect=AssertionError("provider")):
             recovered = await self.service.execution.recover_host_result(
                 self.scope, self.grant, "youtrack_issue_comment", comment_args,
                 host_invocation=self.host("youtrack_issue_comment", comment_args, 2),
@@ -1486,7 +1506,7 @@ class TrackerChainTests(TrackerFixture):
         evidence.readbacks[-1]["created"] = "x" * (256 * 1024 + 1)
         await self.replace_comment_evidence(effect_id, evidence)
         before = list(self.calls)
-        with (patch("app.youtrack_tools.httpx.AsyncClient", side_effect=AssertionError("provider")),
+        with (patch("app.integrations.youtrack.httpx.AsyncClient", side_effect=AssertionError("provider")),
               self.assertRaises(ToolFailed)):
             await self.service.execution.recover_host_result(
                 self.scope, self.grant, "youtrack_issue_comment", comment_args,
@@ -1607,7 +1627,7 @@ class TrackerChainTests(TrackerFixture):
         self.assertEqual(self.calls, before)
 
     async def test_comment_author_passes_the_strict_graph_boundary(self):
-        from app.youtrack_tools import comment_result, safe_projection, scoped_comment
+        from app.integrations.youtrack import comment_result, safe_projection, scoped_comment
 
         body = json.dumps({"id": "c-1", "text": "Plan ready", "created": 1, "updated": None,
                            "deleted": False, "author": {"id": "2-8", "name": "Writer"}}).encode()
@@ -1619,3 +1639,396 @@ class TrackerChainTests(TrackerFixture):
                                  grant_id=self.grant.id, outputs=("comment",), outcomes=("success",))
         projected = self.database.graphs.deterministic_result(node, result)
         self.assertEqual(projected.data["comment"]["author"], {"id": "2-8", "name": "Writer"})
+
+
+@unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+class YouTrackClaimReadbackRetryTests(WorkFixture):
+    def _effect(self, operation="youtrack_issue_claim", *, authorize=None):
+        return SimpleNamespace(
+            binding=SimpleNamespace(scope=self.scope, operation=operation, grant_id=self.grant.id),
+            database=self.database, loop=asyncio.get_running_loop(),
+            authorize=authorize or AsyncMock(), claim=AsyncMock(), prepare=AsyncMock(),
+            record_progress=AsyncMock(), confirm_progress=AsyncMock(),
+            acknowledge=AsyncMock(), observe=AsyncMock(),
+        )
+
+    def _credentials(self):
+        return {
+            "base_url": "https://youtrack.example.test", "token": self.credential,
+            "project_ids": [PROJECT], "write": True,
+        }
+
+    def _issue_row(self, state):
+        return {
+            **issue(), "created": 1, "customFields": [
+                {"name": name, "value": value} for name, value in state.items()
+            ],
+        }
+
+    def _claim_request(self, *, on_after_get):
+        path = f"/api/issues/{ISSUE}"
+        state = {"State": {"name": "Open"}, "Agent": None, "Agent Host": None, "Agent Session": None}
+        comments = []
+        posts = []
+        stamped = False
+        after_calls = 0
+        total_requests = 0
+
+        def request(method, url, params, body):
+            nonlocal stamped, after_calls, total_requests
+            total_requests += 1
+            if method == "GET":
+                if url == "/api/issues":
+                    return []
+                if url == path + "/comments":
+                    return comments
+                self.assertEqual(url, path)
+                if stamped:
+                    after_calls += 1
+                    on_after_get(after_calls)
+                return self._issue_row(state)
+            posts.append((method, url))
+            if url == path + "/comments":
+                row = {"id": "7-1", "created": 100000, "text": body["text"],
+                       "author": {"id": "2-1"}, "updated": None, "deleted": False}
+                comments.append(row)
+                return row
+            if url == "/api/commands":
+                state["State"] = {"name": "In Progress"}
+                return None
+            self.assertEqual(url, path)
+            state.update({item["name"]: item["value"] for item in body["customFields"]})
+            stamped = True
+            return None
+
+        return request, posts, lambda: after_calls, lambda: total_requests
+
+    async def test_claim_adopts_same_session_active_claim_without_writing(self):
+        from taskonaut.integrations.youtrack_claim import run_work_operation
+
+        path = f"/api/issues/{ISSUE}"
+        host = self.database.settings.installation_id
+        state = {
+            "State": {"name": "In Progress"}, "Agent": "taskonaut",
+            "Agent Host": host, "Agent Session": self.scope.session_id,
+        }
+        comment = {
+            "id": "7-5", "created": 100000, "updated": None, "deleted": False,
+            "text": f"## Взял\n\n- **Кто:** taskonaut, сессия `{self.scope.session_id}`, `{host}`\n",
+        }
+        writes = []
+
+        def request(method, url, params, body):
+            if method == "GET":
+                if url == path:
+                    return self._issue_row(state)
+                if url == path + "/comments":
+                    return [comment]
+                if url == "/api/issues":
+                    return []
+                raise AssertionError(url)
+            writes.append((method, url))
+            raise AssertionError("adopting an active claim must not write")
+
+        effect = self._effect("youtrack_issue_claim")
+        target = {"project": {"id": PROJECT}, "issue_id": ISSUE, "id_readable": READABLE}
+        with patch("agent_workspace.youtrack.transport.http_transport", return_value=request):
+            result = await run_work_operation(effect, target, self._credentials(), shared_account=False)
+        self.assertEqual(result["comment_id"], "7-5")
+        self.assertEqual(result["state"], "In Progress")
+        self.assertEqual(result["claim_turn_id"], self.scope.turn_id)
+        self.assertEqual(writes, [])
+        effect.claim.assert_not_awaited()
+        effect.acknowledge.assert_not_awaited()
+        effect.observe.assert_awaited_once_with(
+            "confirmed", "current_state", result, host_result={"value": result},
+        )
+
+    async def test_claim_post_write_readback_retries_transient_get_without_repeating_post(self):
+        from agent_workspace.youtrack.transport import TrackerError
+
+        from taskonaut.integrations.youtrack_claim import run_work_operation
+
+        path = f"/api/issues/{ISSUE}"
+        after_failures = [
+            TrackerError(f"GET {path}: HTTP 503", http_status=503),
+            TrackerError(f"GET {path}: deadline exceeded"),
+        ]
+
+        def on_after_get(_count):
+            if after_failures:
+                raise after_failures.pop(0)
+
+        request, posts, _after_calls, total_requests = self._claim_request(on_after_get=on_after_get)
+        effect = self._effect("youtrack_issue_claim")
+        target = {"project": {"id": PROJECT}, "issue_id": ISSUE, "id_readable": READABLE}
+        with (patch("agent_workspace.youtrack.transport.http_transport", return_value=request),
+              patch("taskonaut.integrations.youtrack_claim.time.sleep") as sleep):
+            result = await run_work_operation(effect, target, self._credentials(), shared_account=False)
+        self.assertEqual(result["state"], "In Progress")
+        self.assertEqual(result["comment_id"], "7-1")
+        self.assertEqual(posts, [("POST", path + "/comments"), ("POST", "/api/commands"), ("POST", path)])
+        self.assertEqual(effect.authorize.await_count, total_requests())
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1.5])
+        effect.acknowledge.assert_awaited_once_with({"comment_id": "7-1"})
+        effect.observe.assert_awaited_once_with("confirmed", "current_state", result)
+
+    async def test_stop_post_write_comment_readback_retries_transient_get(self):
+        from agent_workspace.youtrack.transport import TrackerError
+
+        from taskonaut.integrations.youtrack_claim import run_work_operation
+
+        path = f"/api/issues/{ISSUE}"
+        host = self.database.settings.installation_id
+        state = {
+            "State": {"name": "In Progress"}, "Agent": "taskonaut",
+            "Agent Host": host, "Agent Session": "session",
+        }
+        comments = [{
+            "id": "7-1", "created": 100000, "updated": None, "deleted": False,
+            "text": "## Взял\n\n- **Кто:** сессия `session`\n",
+        }]
+        posts = []
+        comment_read_failed = False
+        total_requests = 0
+
+        def request(method, url, params, body):
+            nonlocal comment_read_failed, total_requests
+            total_requests += 1
+            if method == "GET":
+                if url == path:
+                    return self._issue_row(state)
+                if url == path + "/comments":
+                    return comments
+                if url == f"{path}/comments/7-2":
+                    if not comment_read_failed:
+                        comment_read_failed = True
+                        raise TrackerError(f"GET {url}: HTTP 502", http_status=502)
+                    return comments[-1]
+                raise AssertionError(url)
+            posts.append((method, url))
+            if url == "/api/commands":
+                state["State"] = {"name": "Open"}
+                return None
+            if url == path:
+                state.update({item["name"]: item["value"] for item in body["customFields"]})
+                return None
+            if url == path + "/comments":
+                row = {"id": "7-2", "created": 200000, "text": body["text"],
+                       "updated": None, "deleted": False}
+                comments.append(row)
+                return row
+            raise AssertionError((method, url))
+
+        effect = self._effect("youtrack_issue_stop")
+        target = {
+            "project": {"id": PROJECT}, "issue_id": ISSUE, "id_readable": READABLE,
+            "state": "In Progress", "comment_id": "7-1", "claim_turn_id": "turn",
+        }
+        with (patch("agent_workspace.youtrack.transport.http_transport", return_value=request),
+              patch("taskonaut.integrations.youtrack_claim.time.sleep") as sleep):
+            result = await run_work_operation(effect, target, self._credentials(), shared_account=False)
+        self.assertEqual(result["state"], "Open")
+        self.assertEqual(result["comment_id"], "7-2")
+        self.assertEqual(posts, [("POST", "/api/commands"), ("POST", path), ("POST", path + "/comments")])
+        self.assertEqual(effect.authorize.await_count, total_requests)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5])
+
+    async def test_post_error_is_never_retried(self):
+        from agent_workspace.youtrack.transport import TrackerError
+        from app.connector_errors import ConnectorError
+
+        from taskonaut.integrations.youtrack_claim import run_work_operation
+
+        path = f"/api/issues/{ISSUE}"
+        state = {"State": {"name": "Open"}, "Agent": None, "Agent Host": None, "Agent Session": None}
+        posts = []
+
+        def request(method, url, params, body):
+            if method == "GET":
+                if url == "/api/issues":
+                    return []
+                return self._issue_row(state)
+            posts.append((method, url))
+            raise TrackerError(f"POST {url}: HTTP 503", http_status=503)
+
+        effect = self._effect("youtrack_issue_claim")
+        target = {"project": {"id": PROJECT}, "issue_id": ISSUE, "id_readable": READABLE}
+        with (patch("agent_workspace.youtrack.transport.http_transport", return_value=request),
+              patch("taskonaut.integrations.youtrack_claim.time.sleep") as sleep,
+              self.assertRaises(ConnectorError) as caught):
+            await run_work_operation(effect, target, self._credentials(), shared_account=False)
+        self.assertEqual(posts, [("POST", path + "/comments")])
+        sleep.assert_not_called()
+        self.assertEqual(
+            (caught.exception.dispatched, caught.exception.status_code, caught.exception.transient_category),
+            (True, 503, "server_error"),
+        )
+
+    async def test_get_non_transient_status_and_authorize_revocation_fail_immediately(self):
+        from agent_workspace.youtrack.transport import TrackerError, TrackerNotFound
+        from app.connector_errors import ConnectorError
+
+        from taskonaut.integrations.youtrack_claim import run_work_operation
+
+        path = f"/api/issues/{ISSUE}"
+        target = {"project": {"id": PROJECT}, "issue_id": ISSUE, "id_readable": READABLE}
+
+        def raise_error(error):
+            def on_after_get(_count):
+                raise error
+
+            return on_after_get
+
+        for status, error in (
+            (403, TrackerError(f"GET {path}: HTTP 403", http_status=403)),
+            (404, TrackerNotFound(f"GET {path}: HTTP 404", http_status=404)),
+        ):
+            with self.subTest(status=status):
+                request, _posts, after_calls, _total = self._claim_request(on_after_get=raise_error(error))
+                effect = self._effect("youtrack_issue_claim")
+                with (patch("agent_workspace.youtrack.transport.http_transport", return_value=request),
+                      patch("taskonaut.integrations.youtrack_claim.time.sleep") as sleep,
+                      self.assertRaises(ConnectorError) as caught):
+                    await run_work_operation(effect, target, self._credentials(), shared_account=False)
+                self.assertEqual(after_calls(), 1)
+                sleep.assert_not_called()
+                self.assertEqual(
+                    (caught.exception.dispatched, caught.exception.status_code, caught.exception.transient_category),
+                    (True, status, None),
+                )
+
+        # Revocation during retry backoff fails closed on re-authorization before the second GET.
+        request, _posts, after_calls, _total = self._claim_request(
+            on_after_get=raise_error(TrackerError(f"GET {path}: HTTP 503", http_status=503)),
+        )
+
+        async def authorize():
+            if after_calls() >= 1:
+                raise PermissionError("Grant revoked.")
+
+        effect = self._effect("youtrack_issue_claim", authorize=AsyncMock(side_effect=authorize))
+        with (patch("agent_workspace.youtrack.transport.http_transport", return_value=request),
+              patch("taskonaut.integrations.youtrack_claim.time.sleep") as sleep,
+              self.assertRaises(PermissionError)):
+            await run_work_operation(effect, target, self._credentials(), shared_account=False)
+        self.assertEqual(after_calls(), 1)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5])
+
+    async def test_pre_dispatch_transient_get_preserves_not_dispatched_and_category(self):
+        from agent_workspace.youtrack.transport import TrackerError
+        from app.connector_errors import ConnectorError
+
+        from taskonaut.integrations.youtrack_claim import run_work_operation
+
+        path = f"/api/issues/{ISSUE}"
+        target = {"project": {"id": PROJECT}, "issue_id": ISSUE, "id_readable": READABLE}
+        for category, error in (
+            ("timeout", TrackerError(f"GET {path}: deadline exceeded")),
+            ("network", TrackerError(f"GET {path}: transport failed")),
+        ):
+            with self.subTest(category=category):
+                calls = []
+
+                def request(method, url, params, body, err=error, log=calls):
+                    log.append((method, url))
+                    raise err
+
+                effect = self._effect("youtrack_issue_claim")
+                with (patch("agent_workspace.youtrack.transport.http_transport", return_value=request),
+                      patch("taskonaut.integrations.youtrack_claim.time.sleep") as sleep,
+                      self.assertRaises(ConnectorError) as caught):
+                    await run_work_operation(effect, target, self._credentials(), shared_account=False)
+                self.assertEqual(calls, [("GET", path)])
+                sleep.assert_not_called()
+                self.assertEqual(
+                    (caught.exception.dispatched, caught.exception.status_code, caught.exception.transient_category),
+                    (False, None, category),
+                )
+
+    async def test_post_write_get_exhaustion_preserves_classification_and_retry_after_cap(self):
+        from agent_workspace.youtrack.transport import TrackerError
+        from app.connector_errors import ConnectorError
+
+        from taskonaut.integrations.youtrack_claim import run_work_operation
+
+        path = f"/api/issues/{ISSUE}"
+        target = {"project": {"id": PROJECT}, "issue_id": ISSUE, "id_readable": READABLE}
+        rate_limited = TrackerError(f"GET {path}: HTTP 429", http_status=429)
+        rate_limited.retry_after = 10
+
+        def raise_error(error):
+            def on_after_get(_count):
+                raise error
+
+            return on_after_get
+
+        for label, error, expected_attempts, expected_sleeps, expected_meta in (
+            (
+                "exhausted_503",
+                TrackerError(f"GET {path}: HTTP 503", http_status=503),
+                3, [0.5, 1.5], (True, 503, None, "server_error"),
+            ),
+            (
+                "retry_after_over_cap",
+                rate_limited,
+                1, [], (True, 429, 10, "rate_limit"),
+            ),
+        ):
+            with self.subTest(label=label):
+                request, _posts, after_calls, _total = self._claim_request(on_after_get=raise_error(error))
+                effect = self._effect("youtrack_issue_claim")
+                with (patch("agent_workspace.youtrack.transport.http_transport", return_value=request),
+                      patch("taskonaut.integrations.youtrack_claim.time.sleep") as sleep,
+                      self.assertRaises(ConnectorError) as caught):
+                    await run_work_operation(effect, target, self._credentials(), shared_account=False)
+                self.assertEqual(after_calls(), expected_attempts)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], expected_sleeps)
+                self.assertEqual(
+                    (caught.exception.dispatched, caught.exception.status_code,
+                     caught.exception.retry_after, caught.exception.transient_category),
+                    expected_meta,
+                )
+
+
+class FailedTurnClaimReleaseTests(unittest.IsolatedAsyncioTestCase):
+    async def _probe(self, *, status="failed", pairs=None):
+        from taskonaut.integrations.youtrack_claim import _failed_turn_unsent
+
+        finished = datetime.now(UTC)
+        root = SimpleNamespace(
+            id="turn", status=status, result=None,
+            error="The agent could not complete this turn.",
+            finished_at=finished,
+        )
+        db = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(all=lambda: pairs or [])))
+        return await _failed_turn_unsent(db, root)
+
+    async def test_only_terminal_requests_on_a_failed_turn_prove_release(self):
+        finished = datetime.now(UTC)
+        completed = SimpleNamespace(
+            status="completed", created_at=finished - timedelta(seconds=2),
+            finished_at=finished - timedelta(seconds=1),
+        )
+        failed = SimpleNamespace(
+            status="failed", created_at=finished - timedelta(seconds=1), finished_at=finished,
+        )
+        self.assertTrue(await self._probe(
+            pairs=[(completed, SimpleNamespace(status="completed")), (failed, None)],
+        ))
+        self.assertFalse(await self._probe(status="completed"))
+
+    async def test_failed_turn_release_hands_unresolved_requests_to_interrupted_proof(self):
+        finished = datetime.now(UTC)
+        unknown = SimpleNamespace(
+            status="unknown", created_at=finished - timedelta(seconds=1), finished_at=finished,
+        )
+        for label, pairs in (
+            ("missing", []),
+            ("unknown", [(unknown, None)]),
+            ("pending_usage", [(SimpleNamespace(
+                status="completed", created_at=finished - timedelta(seconds=1), finished_at=finished,
+            ), SimpleNamespace(status="pending"))]),
+        ):
+            with self.subTest(label=label):
+                self.assertFalse(await self._probe(pairs=pairs))

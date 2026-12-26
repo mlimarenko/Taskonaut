@@ -164,6 +164,13 @@ export type ProcessStarter = {
   prompt: string
 }
 
+export function applyStarter(draft: string, prompt: string): string {
+  const action = prompt.trim()
+  if (!action || draft.trim() === action || draft.trimEnd().endsWith(`\n\n${action}`)) return draft
+  if (!draft.trim()) return action
+  return `${draft}${draft.endsWith("\n\n") ? "" : draft.endsWith("\n") ? "\n" : "\n\n"}${action}`
+}
+
 /**
  * Returns starter prompts only when the selected process publication explicitly
  * defines them. Never infers or guesses starters from process name, model, or locale.

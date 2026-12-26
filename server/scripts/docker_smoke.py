@@ -1,6 +1,5 @@
 """Check the image's API and restart behavior in offline containers."""
 import argparse
-import json
 import os
 import secrets
 from pathlib import Path

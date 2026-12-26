@@ -1,7 +1,5 @@
 """Finite inference qualification with an upfront, operator-verified tariff ceiling."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from datetime import UTC, datetime
@@ -67,7 +65,8 @@ class InferenceAcceptance(BaseModel):
             raise ValueError("The quoted context must conservatively cover the text request bound.")
         return self
 
-    def validate_wire(self, alias: str, body: dict[str, Any], byte_count: int, created_at: str) -> None:
+    def validate_wire(self, alias: str, body: dict[str, Any], byte_count: int, created_at: str,
+                      *, allow_images: bool = False) -> None:
         now = datetime.now(UTC)
         if not self.started_at <= datetime.fromisoformat(created_at) <= now < self.expires_at:
             raise ValueError("The acceptance admission interval is closed.")
@@ -81,7 +80,7 @@ class InferenceAcceptance(BaseModel):
                 isinstance(reasoning, dict) and reasoning.get("effort") == self.selection.effort.value
             )
         metadata = body.get("metadata")
-        validate_wire(body, output_limit=self.output_limit)
+        validate_wire(body, output_limit=self.output_limit, allow_images=allow_images)
         if (
             alias != self.selection.model
             or byte_count > self.request_bytes

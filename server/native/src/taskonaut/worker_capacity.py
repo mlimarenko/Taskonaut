@@ -1,7 +1,5 @@
 """Versioned activity routing through Temporal's public interceptor API."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
@@ -24,6 +22,7 @@ from temporalio.worker import (
 )
 
 WORKER_SHUTDOWN_VERSION = "taskonaut-worker-shared-drain-v1"
+STEP_APPEND_ACTIVITY = "agent__taskonaut__capability__step_persistence__append_event"
 ActivityPool = Literal["model", "tools", "control"]
 
 
@@ -91,7 +90,11 @@ class CapacityOutbound(WorkflowOutboundInterceptor):
         # routes each activity to its own queue.
         if input.task_queue in (None, queue):
             input = replace(input, task_queue=f"{queue}-{pool}")
-        if (
+        if input.activity == STEP_APPEND_ACTIVITY:
+            input = replace(input, retry_policy=RetryPolicy(
+                maximum_attempts=2, initial_interval=timedelta(seconds=1),
+            ))
+        elif (
             input.activity in {
                 "agent__taskonaut__capability__taskonaut_interactive_delegation__start",
                 "agent__taskonaut__capability__taskonaut_interactive_delegation__send_message",

@@ -1,7 +1,5 @@
 """Runtime-owned, best-effort OTLP export. No global OTel configuration."""
 
-from __future__ import annotations
-
 import asyncio
 import threading
 
@@ -67,12 +65,12 @@ class LensSession(requests.Session):
             self.cookies.clear()
             # Ignore headers/verify/cert from the SDK's ambient configuration.
             # Streaming prevents reading an unbounded or slowly delivered body.
-            headers = {"Content-Type": "application/x-protobuf"}
+            outbound_headers = {"Content-Type": "application/x-protobuf"}
             if self._authorization:
-                headers["Authorization"] = self._authorization
+                outbound_headers["Authorization"] = self._authorization
             with super().request(
                 "POST", self._endpoint, data=data,
-                headers=headers,
+                headers=outbound_headers,
                 timeout=request_timeout,
                 allow_redirects=False, stream=True, verify=True,
             ) as remote:

@@ -21,9 +21,9 @@ IDENTITY = {"role": "worker", "owner_pid": "42", "owner_started": "2026-11-02T00
 class NativeCallerSettings(unittest.IsolatedAsyncioTestCase):
     async def test_existing_unsupported_commands_refuse_without_runtime(self):
         product = SimpleNamespace(product_mode="existing", local_rehearsal=False, role="worker")
-        with patch.object(cli, "load_dotenv"), patch.object(cli, "load_product_config", return_value=product), \
-             patch.object(cli, "_settings", return_value=SimpleNamespace()), \
-             patch.object(cli, "require_startable"), patch.object(cli, "Runtime") as runtime:
+        with patch("dotenv.load_dotenv"), patch("taskonaut.product_config.load_product_config", return_value=product), \
+             patch.object(product_start, "_settings", return_value=SimpleNamespace()), \
+             patch.object(product_deployment, "require_startable"), patch("taskonaut.runtime.Runtime") as runtime:
             for command in ("user", "serve", "worker", "dev"):
                 args = SimpleNamespace(command=command, data_dir=None)
                 with self.subTest(command=command), self.assertRaises(product_deployment.ProductDeploymentError):
@@ -33,10 +33,10 @@ class NativeCallerSettings(unittest.IsolatedAsyncioTestCase):
     async def test_standalone_data_dir_is_retained(self):
         settings = SimpleNamespace(data_dir=Path("original"))
         args = SimpleNamespace(command="serve", data_dir="/data/tmp/example", host="127.0.0.1", port=8796)
-        with patch.object(cli, "load_dotenv"), \
-             patch.object(cli, "load_product_config", return_value=SimpleNamespace(product_mode="standalone")), \
-             patch.object(cli, "Settings", return_value=settings), patch.object(cli, "_settings") as projection, \
-             patch.object(cli, "Runtime", side_effect=RuntimeError("fixture stop")), \
+        with patch("dotenv.load_dotenv"), \
+             patch("taskonaut.product_config.load_product_config", return_value=SimpleNamespace(product_mode="standalone")), \
+             patch("taskonaut.settings.Settings", return_value=settings), patch.object(product_start, "_settings") as projection, \
+             patch("taskonaut.runtime.Runtime", side_effect=RuntimeError("fixture stop")), \
              self.assertRaisesRegex(RuntimeError, "fixture stop"):
             await cli.run(args)
         self.assertEqual(settings.data_dir, Path("/data/tmp/example"))
@@ -47,9 +47,9 @@ class NativeCallerSettings(unittest.IsolatedAsyncioTestCase):
         settings = SimpleNamespace()
         runtime = SimpleNamespace(settings=settings, start=AsyncMock(side_effect=RuntimeError("fixture stop")))
         args = SimpleNamespace(command="dev", data_dir=None, host="127.0.0.1")
-        with patch.object(cli, "load_dotenv"), patch.object(cli, "load_product_config", return_value=product), \
-             patch.object(cli, "_settings", return_value=settings), patch.object(cli, "require_startable"), \
-             patch.object(cli, "_check_listener") as listener, patch.object(cli, "Runtime", return_value=runtime) as ctor, \
+        with patch("dotenv.load_dotenv"), patch("taskonaut.product_config.load_product_config", return_value=product), \
+             patch.object(product_start, "_settings", return_value=settings), patch.object(product_deployment, "require_startable"), \
+             patch.object(product_start, "_check_listener") as listener, patch("taskonaut.runtime.Runtime", return_value=runtime) as ctor, \
              self.assertRaisesRegex(RuntimeError, "fixture stop"):
             await cli.run(args)
         listener.assert_called_once_with(product, "127.0.0.1")

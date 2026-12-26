@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -16,6 +17,7 @@ from cryptography.fernet import Fernet
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from taskonaut.inference_budget import InferenceBudget
 from taskonaut.inference_usage import InferenceUsage
 from taskonaut.models import ComputerOperation, Effect, Event, Turn
 from taskonaut.product_drain import ProductDrainError, ProductDrainService
@@ -25,6 +27,7 @@ from taskonaut.product_inference import (
     ProductInferenceService,
     included_attempt,
     included_gateway_scope,
+    read_standing_budget,
 )
 from taskonaut.product_inference_recovery import ProductInferenceRecovery, read_failure_evidence
 from taskonaut.security import Security
@@ -146,6 +149,135 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             event = (await db.scalars(select(Event))).one()
             self.assertEqual(event.kind, "inference_included_route_reconciled")
             self.assertEqual(json.loads(event.content)["evidence_sha256"], "d" * 64)
+
+    async def disconnect_evidence(self):
+        evidence = await self.included_evidence()
+        async with self.sessions.begin() as db:
+            row = await db.get(ProductInferenceRequest, "request")
+            usage = await db.get(InferenceUsage, "usage")
+            row.status, usage.status = "unknown", "interrupted"
+            usage.input_tokens = usage.output_tokens = usage.total_tokens = None
+        evidence["record"].update(
+            endTime="2026-10-30T12:00:08+00:00",
+            metadata={"litellm_call_id": "request", "spend_logs_metadata": {"taskonaut_request_id": "request"},
+                      "attempted_retries": 0, "usage_object": {"prompt_tokens": 13, "completion_tokens": 2, "total_tokens": 15},
+                      "error_information": {"error_class": "ClientDisconnected", "error_code": "499"}},
+        )
+        return evidence
+
+    async def overload_evidence(self):
+        evidence = await self.disconnect_evidence()
+        async with self.sessions.begin() as db:
+            (await db.get(InferenceUsage, "usage")).coverage_error = "inconsistent_response_terminal"
+            db.add(Event(
+                session_id="session", turn_id="turn", kind="failure_diagnostics",
+                identity="failure-diagnostics:turn",
+                content=self.recovery.service.database.security.seal({
+                    "exception_chain": [{"type": "ApplicationError", "application_type": "ModelOverloadedError"}],
+                }),
+            ))
+        evidence["record"].update(
+            request_id="request", status="failure", endTime="2026-10-30T12:00:03+00:00",
+            completion_tokens=0, total_tokens=13,
+            metadata={"litellm_call_id": "request", "status": "failure", "spend_logs_metadata": None,
+                      "attempted_retries": None, "attempted_fallbacks": None, "usage_object": {},
+                      "billed_retry_attempt": False,
+                      "error_information": {"error_code": "server_is_overloaded", "error_class": "InternalServerError"}},
+        )
+        return evidence
+
+    async def test_overload_binds_only_the_subscription_route_and_retains_failure(self):
+        evidence = await self.overload_evidence()
+        budget = InferenceBudget(max_cost_usd=Decimal(10), tariffs=())
+        async with self.sessions() as db:
+            self.assertEqual((await read_standing_budget(db, budget)).unknown_dispatched_count, 1)
+        self.assertTrue(await self.recovery.reconcile_failed_response("request", evidence, "d" * 64))
+        self.assertFalse(await self.recovery.reconcile_failed_response("request", evidence, "d" * 64))
+        async with self.sessions() as db:
+            row = await db.get(ProductInferenceRequest, "request")
+            usage = await db.get(InferenceUsage, "usage")
+            self.assertTrue(included_attempt(vars(row), vars(usage)))
+            self.assertEqual((row.status, usage.status, (await db.get(Turn, "turn")).status),
+                             ("unknown", "interrupted", "failed"))
+            self.assertEqual((usage.input_tokens, usage.output_tokens, usage.total_tokens), (None, None, None))
+            self.assertEqual((row.cost_usd, usage.cost_usd, usage.cost_status), (None, None, "missing"))
+            standing = await read_standing_budget(db, budget)
+            self.assertEqual((standing.coverage, standing.excluded_subscription_requests, standing.remaining_usd),
+                             ("complete", 1, Decimal(10)))
+            event = await db.scalar(select(Event).where(Event.kind == "inference_included_route_reconciled"))
+            receipt = json.loads(event.content)
+            self.assertEqual(receipt["evidence"], "operator_verified_included_overload")
+            self.assertEqual(receipt["previous_coverage_error"], "inconsistent_response_terminal")
+
+    async def test_overload_refuses_conflicting_dispatch_usage_or_local_failure(self):
+        evidence = await self.overload_evidence()
+        for section, key, value in (
+            ("included_route", "single_dispatch", False), ("included_route", "billing", "paid"),
+            ("record", "request_id", "unrelated"), ("record", "status", "success"),
+            ("record", "endTime", "2026-10-30T12:00:05+00:00"), ("record", "model_id", "foreign"),
+            ("record", "spend", "0.01"), ("metadata", "billed_retry_attempt", 0),
+            ("metadata", "attempted_retries", 1), ("metadata", "attempted_fallbacks", 1),
+            ("metadata", "usage_object", {"completion_tokens": 1}),
+            ("metadata", "error_information", {"error_code": "499", "error_class": "ClientDisconnected"}),
+        ):
+            with self.subTest(key=key):
+                changed = copy.deepcopy(evidence)
+                target = changed["record"]["metadata"] if section == "metadata" else changed[section]
+                target[key] = value
+                self.assertFalse(await self.recovery.reconcile_failed_response("request", changed, "d" * 64))
+        changed = copy.deepcopy(evidence)
+        changed["record"].update(completion_tokens=1, total_tokens=14)
+        self.assertFalse(await self.recovery.reconcile_failed_response("request", changed, "d" * 64))
+        async with self.sessions.begin() as db:
+            marker = await db.scalar(select(Event).where(Event.kind == "failure_diagnostics"))
+            marker.content = self.recovery.service.database.security.seal({"exception_chain": [{"type": "TimeoutError"}]})
+        self.assertFalse(await self.recovery.reconcile_failed_response("request", evidence, "d" * 64))
+
+    async def test_included_disconnect_settles_only_coverage_not_delivery_or_local_tokens(self):
+        evidence = await self.disconnect_evidence()
+        budget = InferenceBudget(max_cost_usd=Decimal(10), tariffs=())
+        async with self.sessions() as db:
+            self.assertEqual((await read_standing_budget(db, budget)).unknown_dispatched_count, 1)
+        self.assertTrue(await self.recovery.reconcile_failed_response("request", evidence, "d" * 64))
+        self.assertFalse(await self.recovery.reconcile_failed_response("request", evidence, "d" * 64))
+        async with self.sessions() as db:
+            row = await db.get(ProductInferenceRequest, "request")
+            usage = await db.get(InferenceUsage, "usage")
+            self.assertEqual((row.status, usage.status, (await db.get(Turn, "turn")).status),
+                             ("unknown", "interrupted", "failed"))
+            self.assertEqual((usage.input_tokens, usage.output_tokens, usage.total_tokens), (None, None, None))
+            self.assertEqual((row.cost_usd, usage.cost_usd, usage.cost_status), (None, None, "missing"))
+            self.assertTrue(included_attempt(vars(row), vars(usage)))
+            standing = await read_standing_budget(db, budget)
+            self.assertEqual((standing.coverage, standing.excluded_subscription_requests, standing.remaining_usd),
+                             ("complete", 1, Decimal(10)))
+            event = (await db.scalars(select(Event))).one()
+            self.assertEqual(json.loads(event.content)["evidence"], "operator_verified_included_disconnect")
+            usage.receipt_key = "a" * 64
+            await db.flush()
+            self.assertEqual((await read_standing_budget(db, budget)).unknown_dispatched_count, 1)
+
+    async def test_included_disconnect_requires_exact_terminal_and_paired_evidence(self):
+        evidence = await self.disconnect_evidence()
+        for section, key, value in (
+            ("included_route", "single_dispatch", False), ("included_route", "billing", "unknown"),
+            ("record", "endTime", "2026-10-30T12:00:03+00:00"), ("record", "model_id", "foreign"),
+            ("record", "completion_tokens", 0), ("record", "total_tokens", 18), ("record", "spend", "0.01"),
+            ("record", "status", "failure"), ("metadata", "error_information", None),
+            ("metadata", "error_information", {"error_code": "499", "error_class": "Timeout"}),
+            ("metadata", "spend_logs_metadata", {}), ("metadata", "litellm_call_id", None),
+            ("metadata", "attempted_retries", 1), ("metadata", "attempted_retries", False),
+            ("metadata", "usage_object", {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}),
+            ("metadata", "unknown", True),
+        ):
+            with self.subTest(key=key):
+                changed = copy.deepcopy(evidence)
+                target = changed["record"]["metadata"] if section == "metadata" else changed[section]
+                target[key] = value
+                self.assertFalse(await self.recovery.reconcile_failed_response("request", changed, "d" * 64))
+        async with self.sessions.begin() as db:
+            (await db.get(InferenceUsage, "usage")).input_tokens = 13
+        self.assertFalse(await self.recovery.reconcile_failed_response("request", evidence, "d" * 64))
 
     async def test_included_reconciliation_refuses_unproven_routes_and_conflicting_ledger(self):
         evidence = await self.included_evidence()
@@ -486,6 +618,91 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             control.assert_any_await(values, "status", intent=intent)
             request.assert_awaited_once_with(values, "request", intent)
             self.assertEqual(result, {"upgrade": "drained", "source": source, "target": target})
+
+    async def test_recover_planned_drain_requires_exact_resume_and_records_new_intent_before_request(self):
+        from taskonaut import deployment
+        from taskonaut.product_drain import PLANNED_PREFIX, request_fingerprint
+        from taskonaut.product_schema import PRODUCT_SCHEMA_VERSION
+
+        with tempfile.TemporaryDirectory() as work:
+            environment = {"DATA_DIR": work}
+            ingress = Path(work) / "ingress"
+            ingress.mkdir()
+            source, target, controller = "a" * 40, "b" * 40, "c" * 40
+            worker = {"pid": 42, "backend_start": "2026-01-01T00:00:00+00:00",
+                      "source_policy": "d" * 64, "worker_policy": "e" * 64}
+            values = {"TASKONAUT_BUILD_SHA": controller, "TASKONAUT_PRODUCT_MODE": "existing",
+                      "TASKONAUT_NATIVE_SCHEMA": "native", "TASKONAUT_NATIVE_TASK_QUEUE": "queue"}
+            workers = [{**worker, "maintenance_drain": False}]
+            intent = deployment.control_intent(values, {"generation": 6, "workers": workers}, PLANNED_PREFIX + "one")
+            state = {"revision": source, "phase": "initialized", "activation_pending": False,
+                     "schemas": {"native": {"app_schema": PRODUCT_SCHEMA_VERSION}},
+                     "upgrade": {"source": source, "target": target, "phase": "requesting_drain",
+                                 "intent": intent["request_key"], "drain_command": intent}}
+            args = SimpleNamespace(source_revision=source, revision=target, controller_revision=controller,
+                                   resumed_generation=8, state_sha256="f" * 64, timeout=5)
+            status = {"workers": workers, "generation": 8, "paused": False, "state": "running",
+                      "core": "pydantic-v1", "protocol": 1, "task_queue": "queue", "native_schema": "native",
+                      "requester": {"pid": 42, "backend_start": worker["backend_start"]},
+                      "request_key": "resume", "source_policy": worker["source_policy"],
+                      "counts": {"queued": 0, "parked": 0, "deferred": 0, "unfinished": 0,
+                                 "unsafe_turns": 0, "effects": 0, "requests": 0}}
+            status["request_fingerprint"] = request_fingerprint(
+                paused=False, expected_generation=7, request_key="resume", owner_pid=42,
+                owner_started=worker["backend_start"], source_policy=worker["source_policy"],
+                worker_policy=worker["worker_policy"], native_schema="native", task_queue="queue",
+            )
+            writes = []
+
+            async def request(_values, command, recorded):
+                self.assertEqual(command, "request")
+                self.assertEqual(recorded, writes[0]["upgrade"]["drain_command"])
+                self.assertEqual(recorded["expected_generation"], 8)
+                self.assertEqual(recorded["expected_worker"], worker)
+                self.assertNotEqual(recorded["request_key"], intent["request_key"])
+                status.update(paused=True, generation=9, state="drained", request_key=recorded["request_key"])
+
+            with (
+                patch("taskonaut.runtime_operator.read_runtime_evidence", side_effect=lambda *_: copy.deepcopy(state)),
+                patch.object(deployment, "read_state", return_value=state),
+                patch.object(deployment, "configuration", return_value=values),
+                patch.object(deployment, "health", AsyncMock()),
+                patch.object(deployment.deployment_bootstrap, "verify", AsyncMock()),
+                patch.object(deployment, "control", AsyncMock()) as control,
+                patch.object(deployment, "require_resumed_checkpoint", AsyncMock()) as restored,
+                patch.object(deployment, "reconcile_control", side_effect=request) as reconcile,
+                patch.object(deployment, "write_state", side_effect=lambda _env, value: writes.append(copy.deepcopy(value))),
+            ):
+                for change in ({"generation": 10}, {"paused": True}, {"workers": [{**workers[0], "pid": 12}]},
+                               {"request_fingerprint": "0" * 64}, {"counts": {**status["counts"], "parked": 1}}):
+                    control.return_value = {**status, **change}
+                    with self.assertRaises(deployment.InstallationError):
+                        await deployment.recover_upgrade_drain(args, environment)
+                control.return_value = status
+                for field in ("revision", "controller_revision", "source_revision"):
+                    with patch.object(args, field, "9" * 40), self.assertRaises(deployment.InstallationError):
+                        await deployment.recover_upgrade_drain(args, environment)
+                restored.side_effect = deployment.InstallationError("Wrong checkpoint")
+                with self.assertRaisesRegex(deployment.InstallationError, "Wrong checkpoint"):
+                    await deployment.recover_upgrade_drain(args, environment)
+                restored.side_effect = None
+                (ingress / "ready").touch()
+                with self.assertRaises(deployment.InstallationError):
+                    await deployment.recover_upgrade_drain(args, environment)
+                (ingress / "ready").unlink()
+                control.side_effect = [status, {**status, "generation": 9}]
+                with self.assertRaises(deployment.InstallationError):
+                    await deployment.recover_upgrade_drain(args, environment)
+                self.assertFalse(writes)
+                reconcile.assert_not_awaited()
+                control.side_effect = None
+                result = await deployment.recover_upgrade_drain(args, environment)
+                self.assertEqual(result, {"upgrade": "drained", "source": source, "target": target})
+                self.assertEqual(writes[-1]["upgrade"]["generation"], 9)
+                self.assertEqual(writes[-1]["upgrade"]["previous_drain"]["command"], intent)
+                self.assertEqual(writes[-1]["upgrade"]["previous_drain"]["resume"]["expected_generation"], 7)
+                self.assertEqual(len(writes), 2)
+                reconcile.assert_awaited_once()
 
     async def test_begin_upgrade_waits_for_pending_but_not_terminal_history(self):
         from taskonaut import deployment

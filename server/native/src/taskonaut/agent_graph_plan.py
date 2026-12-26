@@ -5,8 +5,6 @@ reads one definition plus an explicit entry node and outcome choices, so the
 editor can check a saved or still-edited graph before publication.
 """
 
-from __future__ import annotations
-
 from collections import deque
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -98,7 +96,7 @@ def visit_readiness(
         for need in definition.needs if need.node_id == gate.id and need.artifact_ids
     ]
     waits = list(readiness((*needs, *contexts), completed=outcomes, artifacts=artifacts).waits)
-    context_ids = {identity for need in contexts for identity in need.artifact_ids}
+    context_ids = {*need.artifact_ids for need in contexts}
     for gate in definition.nodes:
         if (isinstance(gate, EvidenceGateNode) and context_ids.intersection(gate.subject)
                 and outcomes.get(gate.id) != gate.success_outcome):

@@ -312,6 +312,13 @@ export type AgentGraphDefinitionInput = {
      * Artifact Outputs
      */
     artifact_outputs?: Array<GraphArtifactOutput>;
+    connector_retry?: ConnectorRetryPolicyInput | null;
+    /**
+     * Connector Retry Overrides
+     */
+    connector_retry_overrides?: {
+        [key: string]: ConnectorRetryPolicyInput;
+    };
     /**
      * Edges
      */
@@ -351,6 +358,10 @@ export type AgentGraphDefinitionInput = {
      */
     parameters?: Array<GraphParameterInput>;
     /**
+     * Repo Attachments
+     */
+    repo_attachments?: Array<WorkspaceRepoAttachment>;
+    /**
      * Require Youtrack Issue
      */
     require_youtrack_issue?: boolean;
@@ -381,6 +392,13 @@ export type AgentGraphDefinitionOutput = {
      * Artifact Outputs
      */
     artifact_outputs: Array<GraphArtifactOutput>;
+    connector_retry?: ConnectorRetryPolicyOutput | null;
+    /**
+     * Connector Retry Overrides
+     */
+    connector_retry_overrides?: {
+        [key: string]: ConnectorRetryPolicyOutput;
+    };
     /**
      * Edges
      */
@@ -420,6 +438,10 @@ export type AgentGraphDefinitionOutput = {
      */
     parameters: Array<GraphParameterOutput>;
     /**
+     * Repo Attachments
+     */
+    repo_attachments?: Array<WorkspaceRepoAttachment>;
+    /**
      * Require Youtrack Issue
      */
     require_youtrack_issue: boolean;
@@ -451,6 +473,15 @@ export type AgentNodeInput = {
      */
     connector_tools_default?: boolean;
     context?: ContextRequirements | null;
+    /**
+     * Escalate After Failures
+     */
+    escalate_after_failures?: number | null;
+    escalation_effort?: ReasoningEffort | null;
+    /**
+     * Escalation Model
+     */
+    escalation_model?: string | null;
     fallback_effort?: ReasoningEffort | null;
     /**
      * Fallback Model
@@ -519,6 +550,15 @@ export type AgentNodeOutput = {
      */
     connector_tools_default: boolean;
     context: ContextRequirements | null;
+    /**
+     * Escalate After Failures
+     */
+    escalate_after_failures?: number | null;
+    escalation_effort?: ReasoningEffort | null;
+    /**
+     * Escalation Model
+     */
+    escalation_model?: string | null;
     fallback_effort?: ReasoningEffort | null;
     /**
      * Fallback Model
@@ -1949,6 +1989,28 @@ export type AnalyticsUserAggregate = {
 };
 
 /**
+ * AnswerQuestionsInput
+ *
+ * Input for answering ordinary clarification questions only.
+ */
+export type AnswerQuestionsInput = {
+    /**
+     * Answers
+     */
+    answers: {
+        [key: string]: unknown;
+    };
+    /**
+     * Request Key
+     */
+    request_key: string;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
  * ApprovalReply
  */
 export type ApprovalReply = {
@@ -2035,6 +2097,28 @@ export type AskUserRequest = {
 };
 
 /**
+ * AssertionFailure
+ */
+export type AssertionFailure = {
+    /**
+     * Actual
+     */
+    actual: string;
+    /**
+     * Expected
+     */
+    expected: string;
+    /**
+     * Message
+     */
+    message: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
  * AuthConfig
  */
 export type AuthConfig = {
@@ -2074,6 +2158,10 @@ export type AuthConfig = {
      * Revision
      */
     revision: number | null;
+    /**
+     * Telemetry Enabled
+     */
+    telemetry_enabled: boolean;
 };
 
 /**
@@ -3352,13 +3440,17 @@ export type BrowserAcceptancePolicyInput = {
      */
     actor_ref?: string | null;
     /**
+     * Allow Local Preview
+     */
+    allow_local_preview?: boolean;
+    /**
      * Allow Mutations
      */
     allow_mutations?: boolean;
     /**
      * Allowed Origins
      */
-    allowed_origins: Array<string>;
+    allowed_origins?: Array<string>;
     /**
      * Artifacts
      */
@@ -3379,11 +3471,16 @@ export type BrowserAcceptancePolicyInput = {
      * Scenario
      */
     scenario: string;
+    target_binding?: BrowserTargetBinding | null;
     /**
      * Target Url
      */
     target_url: string;
     viewport?: BrowserViewport;
+    /**
+     * Viewports
+     */
+    viewports?: Array<BrowserViewport> | null;
 };
 
 /**
@@ -3401,6 +3498,10 @@ export type BrowserAcceptancePolicyOutput = {
      * Actor Ref
      */
     actor_ref: string | null;
+    /**
+     * Allow Local Preview
+     */
+    allow_local_preview?: boolean;
     /**
      * Allow Mutations
      */
@@ -3429,11 +3530,16 @@ export type BrowserAcceptancePolicyOutput = {
      * Scenario
      */
     scenario: string;
+    target_binding?: BrowserTargetBinding | null;
     /**
      * Target Url
      */
     target_url: string;
     viewport: BrowserViewport;
+    /**
+     * Viewports
+     */
+    viewports?: Array<BrowserViewport> | null;
 };
 
 /**
@@ -3516,11 +3622,47 @@ export type BrowserAssertion = {
     /**
      * Expected
      */
-    expected: string;
+    expected?: string;
     /**
      * Kind
      */
-    kind: 'url' | 'text';
+    kind: 'url' | 'text' | 'focused' | 'focus_geometry_in_view' | 'horizontal_overflow' | 'keyboard_sequence';
+    /**
+     * Role
+     */
+    role?: 'button' | 'link' | 'textbox' | 'checkbox' | 'radio' | 'combobox' | 'tab' | 'menuitem' | null;
+    /**
+     * Steps
+     */
+    steps?: Array<BrowserKeyboardStep> | null;
+};
+
+/**
+ * BrowserKeyboardStep
+ *
+ * One deterministic keyboard press and expected resulting focus state.
+ */
+export type BrowserKeyboardStep = {
+    /**
+     * Expected
+     */
+    expected?: string | null;
+    /**
+     * Expected Pattern
+     */
+    expected_pattern?: string | null;
+    /**
+     * Key
+     */
+    key: 'Tab' | 'Shift+Tab' | 'Enter' | 'Space' | 'Escape' | 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight' | 'Home' | 'End';
+    /**
+     * Require In View
+     */
+    require_in_view?: boolean;
+    /**
+     * Role
+     */
+    role?: 'button' | 'link' | 'textbox' | 'checkbox' | 'radio' | 'combobox' | 'tab' | 'menuitem' | null;
 };
 
 /**
@@ -3644,6 +3786,26 @@ export type BrowserTabs = {
 };
 
 /**
+ * BrowserTargetBinding
+ *
+ * Owner-pinned target build identity for one browser verification run.
+ */
+export type BrowserTargetBinding = {
+    /**
+     * Deployment Generation
+     */
+    deployment_generation?: number | null;
+    /**
+     * Deployment Target
+     */
+    deployment_target: string;
+    /**
+     * Source Sha
+     */
+    source_sha: string;
+};
+
+/**
  * BrowserViewport
  *
  * Owner-pinned viewport for one browser verification run.
@@ -3670,7 +3832,7 @@ export type BuiltinToolRefInput = {
     /**
      * Name
      */
-    name: 'shell' | 'read_file' | 'write_file' | 'edit_file' | 'list_files' | 'grep' | 'ask_user_question' | 'search_tools' | 'read_plan' | 'write_plan' | 'add_task' | 'update_task_status' | 'update_task_statuses' | 'remove_task' | 'add_subtask' | 'set_dependency' | 'get_available_tasks' | 'read_memory' | 'search_memory' | 'search_conversation_history' | 'attachment_copy' | 'submit_acceptance_candidate' | 'get_goal' | 'update_goal' | 'save_artifact' | 'graph_write_file' | 'graph_read_file' | 'attach_link' | 'browser_open' | 'browser_read' | 'browser_action' | 'browser_assert' | 'desktop_read' | 'desktop_action';
+    name: 'shell' | 'read_file' | 'write_file' | 'edit_file' | 'list_files' | 'grep' | 'ask_user_question' | 'search_tools' | 'read_plan' | 'write_plan' | 'add_task' | 'update_task_status' | 'update_task_statuses' | 'remove_task' | 'add_subtask' | 'set_dependency' | 'get_available_tasks' | 'read_memory' | 'search_memory' | 'search_conversation_history' | 'attachment_copy' | 'submit_acceptance_candidate' | 'get_goal' | 'update_goal' | 'save_artifact' | 'graph_write_file' | 'graph_read_file' | 'attach_link' | 'browser_open' | 'browser_read' | 'browser_action' | 'browser_assert' | 'desktop_read' | 'desktop_action' | 'code_outline' | 'code_find_references' | 'code_diagnostics' | 'code_impact';
     /**
      * Required
      */
@@ -3688,7 +3850,7 @@ export type BuiltinToolRefOutput = {
     /**
      * Name
      */
-    name: 'shell' | 'read_file' | 'write_file' | 'edit_file' | 'list_files' | 'grep' | 'ask_user_question' | 'search_tools' | 'read_plan' | 'write_plan' | 'add_task' | 'update_task_status' | 'update_task_statuses' | 'remove_task' | 'add_subtask' | 'set_dependency' | 'get_available_tasks' | 'read_memory' | 'search_memory' | 'search_conversation_history' | 'attachment_copy' | 'submit_acceptance_candidate' | 'get_goal' | 'update_goal' | 'save_artifact' | 'graph_write_file' | 'graph_read_file' | 'attach_link' | 'browser_open' | 'browser_read' | 'browser_action' | 'browser_assert' | 'desktop_read' | 'desktop_action';
+    name: 'shell' | 'read_file' | 'write_file' | 'edit_file' | 'list_files' | 'grep' | 'ask_user_question' | 'search_tools' | 'read_plan' | 'write_plan' | 'add_task' | 'update_task_status' | 'update_task_statuses' | 'remove_task' | 'add_subtask' | 'set_dependency' | 'get_available_tasks' | 'read_memory' | 'search_memory' | 'search_conversation_history' | 'attachment_copy' | 'submit_acceptance_candidate' | 'get_goal' | 'update_goal' | 'save_artifact' | 'graph_write_file' | 'graph_read_file' | 'attach_link' | 'browser_open' | 'browser_read' | 'browser_action' | 'browser_assert' | 'desktop_read' | 'desktop_action' | 'code_outline' | 'code_find_references' | 'code_diagnostics' | 'code_impact';
     /**
      * Required
      */
@@ -3807,6 +3969,10 @@ export type Commits = {
      * Page
      */
     page?: number;
+    /**
+     * Path
+     */
+    path?: string;
     /**
      * Per Page
      */
@@ -4359,7 +4525,7 @@ export type ConnectionType = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence' | 'wazuh';
     /**
      * Token
      */
@@ -4436,6 +4602,40 @@ export type ConnectionView = {
 };
 
 /**
+ * ConnectorAttempt
+ */
+export type ConnectorAttempt = {
+    /**
+     * Attempt
+     */
+    attempt: number;
+    /**
+     * Finished At
+     */
+    finished_at: string;
+    /**
+     * Outcome
+     */
+    outcome: 'retry' | 'success' | 'failed' | 'exhausted';
+    /**
+     * Reason
+     */
+    reason: 'network' | 'timeout' | 'rate_limit' | 'server_error' | null;
+    /**
+     * Retry At
+     */
+    retry_at: string | null;
+    /**
+     * Started At
+     */
+    started_at: string;
+    /**
+     * Status Code
+     */
+    status_code: number | null;
+};
+
+/**
  * ConnectorObservation
  */
 export type ConnectorObservation = {
@@ -4463,6 +4663,66 @@ export type ConnectorObservation = {
      * Outcome
      */
     outcome: 'confirmed' | 'conflict' | 'unknown' | 'not_dispatched';
+};
+
+/**
+ * ConnectorRetryPolicy
+ */
+export type ConnectorRetryPolicyInput = {
+    /**
+     * Initial Interval Seconds
+     */
+    initial_interval_seconds?: number;
+    /**
+     * Max Attempts
+     */
+    max_attempts?: number;
+    /**
+     * Max Interval Seconds
+     */
+    max_interval_seconds?: number;
+    /**
+     * Multiplier
+     */
+    multiplier?: number;
+    /**
+     * Retry On
+     */
+    retry_on?: Array<'network' | 'timeout' | 'rate_limit' | 'server_error'>;
+    /**
+     * Window Seconds
+     */
+    window_seconds?: number;
+};
+
+/**
+ * ConnectorRetryPolicy
+ */
+export type ConnectorRetryPolicyOutput = {
+    /**
+     * Initial Interval Seconds
+     */
+    initial_interval_seconds: number;
+    /**
+     * Max Attempts
+     */
+    max_attempts: number;
+    /**
+     * Max Interval Seconds
+     */
+    max_interval_seconds: number;
+    /**
+     * Multiplier
+     */
+    multiplier: number;
+    /**
+     * Retry On
+     */
+    retry_on: Array<'network' | 'timeout' | 'rate_limit' | 'server_error'>;
+    /**
+     * Window Seconds
+     */
+    window_seconds: number;
 };
 
 /**
@@ -4777,7 +5037,7 @@ export type CreateConnectionInstance = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence' | 'wazuh';
 };
 
 /**
@@ -5279,9 +5539,11 @@ export type DecisionNodeOutput = {
  * before review and every selected name must appear as a job. Only a selected
  * allow-failure diagnostic's failed result is advisory. Only a selected
  * allow-failure publication in manual state with both timestamps present and
- * null can be deferred at source. Successful jobs remain required and green;
- * all other states, started publications, and bridges remain strict. Actual
- * advisory results are retained. Omitted sets preserve existing identities.
+ * null can be deferred at source. The optional manual check set contains one
+ * to eight exact nonblank names and requires the explicit deploy effect on the
+ * goal terms. Successful jobs remain required and green; all other states,
+ * started publications, and bridges remain strict. Actual advisory results
+ * are retained. Omitted sets preserve existing identities.
  */
 export type DefaultBranchPushPolicyInput = {
     /**
@@ -5309,6 +5571,10 @@ export type DefaultBranchPushPolicyInput = {
      */
     kind?: 'default_branch_push';
     /**
+     * Manual Check Jobs
+     */
+    manual_check_jobs?: Array<string>;
+    /**
      * Target Branch
      */
     target_branch: string;
@@ -5326,9 +5592,11 @@ export type DefaultBranchPushPolicyInput = {
  * before review and every selected name must appear as a job. Only a selected
  * allow-failure diagnostic's failed result is advisory. Only a selected
  * allow-failure publication in manual state with both timestamps present and
- * null can be deferred at source. Successful jobs remain required and green;
- * all other states, started publications, and bridges remain strict. Actual
- * advisory results are retained. Omitted sets preserve existing identities.
+ * null can be deferred at source. The optional manual check set contains one
+ * to eight exact nonblank names and requires the explicit deploy effect on the
+ * goal terms. Successful jobs remain required and green; all other states,
+ * started publications, and bridges remain strict. Actual advisory results
+ * are retained. Omitted sets preserve existing identities.
  */
 export type DefaultBranchPushPolicyOutput = {
     /**
@@ -5355,6 +5623,10 @@ export type DefaultBranchPushPolicyOutput = {
      * Kind
      */
     kind: 'default_branch_push';
+    /**
+     * Manual Check Jobs
+     */
+    manual_check_jobs?: Array<string>;
     /**
      * Target Branch
      */
@@ -5534,6 +5806,10 @@ export type DeliveryAcceptancePolicyInput = {
      */
     project_id: string;
     /**
+     * Review Return
+     */
+    review_return?: 'once' | 'repeated' | null;
+    /**
      * Sonar Project
      */
     sonar_project?: string | null;
@@ -5588,6 +5864,10 @@ export type DeliveryAcceptancePolicyOutput = {
      * Project Id
      */
     project_id: string;
+    /**
+     * Review Return
+     */
+    review_return?: 'once' | 'repeated' | null;
     /**
      * Sonar Project
      */
@@ -5928,6 +6208,7 @@ export type DeploymentAcceptancePolicyInput = {
      * Recovery Outcome
      */
     recovery_outcome: 'rollback_ready' | 'restore_verified';
+    review_completion?: ReviewCompletion;
     /**
      * Source Sha
      */
@@ -5973,6 +6254,7 @@ export type DeploymentAcceptancePolicyOutput = {
      * Recovery Outcome
      */
     recovery_outcome: 'rollback_ready' | 'restore_verified';
+    review_completion?: ReviewCompletion;
     /**
      * Source Sha
      */
@@ -5981,6 +6263,74 @@ export type DeploymentAcceptancePolicyOutput = {
      * Target
      */
     target: string;
+};
+
+/**
+ * DeploymentArtifactReceipt
+ */
+export type DeploymentArtifactReceipt = {
+    /**
+     * Artifact Digest
+     */
+    artifact_digest: string;
+    /**
+     * Artifact Path
+     */
+    artifact_path: string;
+    /**
+     * Content Sha256
+     */
+    content_sha256: string;
+    /**
+     * Job Id
+     */
+    job_id: number;
+    /**
+     * Job Name
+     */
+    job_name: string;
+    /**
+     * Manifest Digest
+     */
+    manifest_digest: string;
+    /**
+     * Pipeline Id
+     */
+    pipeline_id: number;
+    /**
+     * Size
+     */
+    size: number;
+    /**
+     * Source Sha
+     */
+    source_sha: string;
+    /**
+     * Submission Id
+     */
+    submission_id: string;
+};
+
+/**
+ * DeploymentArtifactRequest
+ */
+export type DeploymentArtifactRequest = {
+    /**
+     * Artifact Path
+     */
+    artifact_path: string;
+    /**
+     * Job Name
+     */
+    job_name: string;
+    /**
+     * Pipeline Id
+     */
+    pipeline_id: number;
+    /**
+     * Submission Id
+     */
+    submission_id: string;
 };
 
 /**
@@ -6062,6 +6412,7 @@ export type DeterministicNodeInput = {
      * Outputs
      */
     outputs?: Array<string>;
+    retry?: ConnectorRetryPolicyInput | null;
     /**
      * Success Outcome
      */
@@ -6119,6 +6470,7 @@ export type DeterministicNodeOutput = {
      * Outputs
      */
     outputs: Array<string>;
+    retry?: ConnectorRetryPolicyOutput | null;
     /**
      * Success Outcome
      */
@@ -6273,6 +6625,42 @@ export type EngineeringGoalTermsOutput = {
 };
 
 /**
+ * EvalAssertion
+ *
+ * Grading criteria evaluated against a historical or live process run.
+ */
+export type EvalAssertion = {
+    /**
+     * Expected Status
+     */
+    expected_status?: string | null;
+    /**
+     * Expected Terminal Node
+     */
+    expected_terminal_node?: string | null;
+    /**
+     * Forbidden Substrings
+     */
+    forbidden_substrings?: Array<string>;
+    /**
+     * Max Cost Usd
+     */
+    max_cost_usd?: number | string | null;
+    /**
+     * Max Duration Ms
+     */
+    max_duration_ms?: number | null;
+    /**
+     * Min Pr Publications
+     */
+    min_pr_publications?: number | null;
+    /**
+     * Required Substrings
+     */
+    required_substrings?: Array<string>;
+};
+
+/**
  * EventTrigger
  */
 export type EventTriggerInput = {
@@ -6308,6 +6696,7 @@ export type EventTriggerInput = {
      * Event
      */
     event?: string;
+    filters?: TriggerFiltersInput | null;
     /**
      * Include Thread Replies
      */
@@ -6384,6 +6773,9 @@ export type EventTriggerInput = {
      * Urgency
      */
     urgency?: string;
+    webhook_auth?: WebhookAuthConfigInput | null;
+    webhook_connector?: WebhookConnectorInput | null;
+    webhook_envelope?: WebhookEnvelopeMappingInput | null;
     webhook_mapping?: WebhookMappingInput | null;
 };
 
@@ -6423,6 +6815,7 @@ export type EventTriggerOutput = {
      * Event
      */
     event: string;
+    filters?: TriggerFiltersOutput | null;
     /**
      * Include Thread Replies
      */
@@ -6499,6 +6892,9 @@ export type EventTriggerOutput = {
      * Urgency
      */
     urgency: string;
+    webhook_auth?: WebhookAuthConfigOutput | null;
+    webhook_connector?: WebhookConnectorOutput | null;
+    webhook_envelope?: WebhookEnvelopeMappingOutput | null;
     webhook_mapping?: WebhookMappingOutput | null;
 };
 
@@ -7008,6 +7404,62 @@ export type Field = {
 };
 
 /**
+ * FileRange
+ */
+export type FileRange = {
+    /**
+     * End Line
+     */
+    end_line: number;
+    /**
+     * Start Line
+     */
+    start_line: number;
+};
+
+/**
+ * FolderDelivery
+ *
+ * Owner-configured defaults for an explicitly selected reviewed goal.
+ */
+export type FolderDeliveryInput = {
+    /**
+     * Folder Id
+     */
+    folder_id: string;
+    /**
+     * Graph Id
+     */
+    graph_id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    terms: EngineeringGoalTermsInput;
+};
+
+/**
+ * FolderDelivery
+ *
+ * Owner-configured defaults for an explicitly selected reviewed goal.
+ */
+export type FolderDeliveryOutput = {
+    /**
+     * Folder Id
+     */
+    folder_id: string;
+    /**
+     * Graph Id
+     */
+    graph_id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    terms: EngineeringGoalTermsOutput;
+};
+
+/**
  * FolderName
  */
 export type FolderName = {
@@ -7030,6 +7482,10 @@ export type GeneralPreferencesInput = {
      */
     delivery_mode?: 'when_idle' | 'asap';
     /**
+     * Folder Deliveries
+     */
+    folder_deliveries?: Array<FolderDeliveryInput>;
+    /**
      * Hidden Graph Ids
      */
     hidden_graph_ids?: Array<string>;
@@ -7037,6 +7493,11 @@ export type GeneralPreferencesInput = {
      * Locale
      */
     locale?: 'ru' | 'en' | null;
+    /**
+     * Quick Action Templates
+     */
+    quick_action_templates?: Array<QuickActionTemplate>;
+    session_list?: SessionListPreferencesInput;
 };
 
 /**
@@ -7052,6 +7513,10 @@ export type GeneralPreferencesOutput = {
      */
     delivery_mode: 'when_idle' | 'asap';
     /**
+     * Folder Deliveries
+     */
+    folder_deliveries: Array<FolderDeliveryOutput>;
+    /**
      * Hidden Graph Ids
      */
     hidden_graph_ids: Array<string>;
@@ -7059,6 +7524,11 @@ export type GeneralPreferencesOutput = {
      * Locale
      */
     locale: 'ru' | 'en' | null;
+    /**
+     * Quick Action Templates
+     */
+    quick_action_templates: Array<QuickActionTemplate>;
+    session_list: SessionListPreferencesOutput;
 };
 
 /**
@@ -7944,6 +8414,10 @@ export type GoalStartedResult = {
      */
     created_at: string;
     /**
+     * Elapsed Seconds
+     */
+    elapsed_seconds: number | null;
+    /**
      * Enqueue Id
      */
     enqueue_id: string | null;
@@ -8129,6 +8603,328 @@ export type GraphArtifactOutput = {
 };
 
 /**
+ * GraphBundle
+ */
+export type GraphBundleInput = {
+    /**
+     * Exported At
+     */
+    exported_at: string;
+    /**
+     * Format
+     */
+    format?: 'taskonaut-process-bundle';
+    /**
+     * Processes
+     */
+    processes: Array<GraphBundleEntryInput>;
+    /**
+     * Skipped
+     */
+    skipped?: Array<GraphBundleSkip>;
+    /**
+     * Version
+     */
+    version?: 1;
+};
+
+/**
+ * GraphBundle
+ */
+export type GraphBundleOutput = {
+    /**
+     * Exported At
+     */
+    exported_at: string;
+    /**
+     * Format
+     */
+    format: 'taskonaut-process-bundle';
+    /**
+     * Processes
+     */
+    processes: Array<GraphBundleEntryOutput>;
+    /**
+     * Skipped
+     */
+    skipped: Array<GraphBundleSkip>;
+    /**
+     * Version
+     */
+    version: 1;
+};
+
+/**
+ * GraphBundleEntry
+ */
+export type GraphBundleEntryInput = {
+    /**
+     * Dependency
+     */
+    dependency?: boolean;
+    document: GraphPortable;
+    /**
+     * Graph Id
+     */
+    graph_id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     */
+    revision?: number | null;
+    /**
+     * Source
+     */
+    source: 'published' | 'draft';
+};
+
+/**
+ * GraphBundleEntry
+ */
+export type GraphBundleEntryOutput = {
+    /**
+     * Dependency
+     */
+    dependency: boolean;
+    document: GraphPortable;
+    /**
+     * Graph Id
+     */
+    graph_id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     */
+    revision: number | null;
+    /**
+     * Source
+     */
+    source: 'published' | 'draft';
+};
+
+/**
+ * GraphBundleExportRequest
+ */
+export type GraphBundleExportRequest = {
+    /**
+     * Graph Ids
+     */
+    graph_ids?: Array<string>;
+    /**
+     * Include Archived
+     */
+    include_archived?: boolean;
+    /**
+     * Include Dependencies
+     */
+    include_dependencies?: boolean;
+    /**
+     * Include Internal
+     */
+    include_internal?: boolean;
+    /**
+     * Source
+     */
+    source?: 'published' | 'draft' | 'latest';
+};
+
+/**
+ * GraphBundleImportItemResult
+ */
+export type GraphBundleImportItemResult = {
+    /**
+     * Error
+     */
+    error: string | null;
+    /**
+     * Graph Id
+     */
+    graph_id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Published Revision
+     */
+    published_revision: number | null;
+    /**
+     * Status
+     */
+    status: 'created' | 'updated' | 'copied' | 'skipped' | 'failed';
+    /**
+     * Target Graph Id
+     */
+    target_graph_id: string;
+    /**
+     * Version
+     */
+    version: number | null;
+};
+
+/**
+ * GraphBundleImportReceipt
+ */
+export type GraphBundleImportReceipt = {
+    /**
+     * Copied Count
+     */
+    copied_count: number;
+    /**
+     * Created Count
+     */
+    created_count: number;
+    /**
+     * Failed Count
+     */
+    failed_count: number;
+    /**
+     * Items
+     */
+    items: Array<GraphBundleImportItemResult>;
+    /**
+     * Published Count
+     */
+    published_count: number;
+    /**
+     * Skipped Count
+     */
+    skipped_count: number;
+    /**
+     * Updated Count
+     */
+    updated_count: number;
+};
+
+/**
+ * GraphBundleImportRequest
+ */
+export type GraphBundleImportRequest = {
+    /**
+     * Document
+     */
+    document: GraphBundleInput | GraphPortable;
+    /**
+     * Expected Versions
+     */
+    expected_versions?: {
+        [key: string]: unknown | number;
+    };
+    /**
+     * Mode
+     */
+    mode?: 'upsert' | 'create' | 'update' | 'copy';
+    /**
+     * Publish
+     */
+    publish?: boolean;
+    /**
+     * Selected Graph Ids
+     */
+    selected_graph_ids?: Array<string>;
+};
+
+/**
+ * GraphBundlePreview
+ */
+export type GraphBundlePreview = {
+    /**
+     * Copy Count
+     */
+    copy_count: number;
+    /**
+     * Create Count
+     */
+    create_count: number;
+    /**
+     * Error Count
+     */
+    error_count: number;
+    /**
+     * Format
+     */
+    format: 'single' | 'bundle';
+    /**
+     * Items
+     */
+    items: Array<GraphBundlePreviewItem>;
+    /**
+     * Skip Count
+     */
+    skip_count: number;
+    /**
+     * Update Count
+     */
+    update_count: number;
+};
+
+/**
+ * GraphBundlePreviewItem
+ */
+export type GraphBundlePreviewItem = {
+    /**
+     * Action
+     */
+    action: 'create' | 'update' | 'copy' | 'skip' | 'error';
+    /**
+     * Dependency
+     */
+    dependency: boolean;
+    /**
+     * Digest
+     */
+    digest: string;
+    /**
+     * Error
+     */
+    error: string | null;
+    /**
+     * Existing Version
+     */
+    existing_version: number | null;
+    /**
+     * Graph Id
+     */
+    graph_id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     */
+    revision: number | null;
+    /**
+     * Source
+     */
+    source: 'published' | 'draft';
+};
+
+/**
+ * GraphBundleSkip
+ */
+export type GraphBundleSkip = {
+    /**
+     * Graph Id
+     */
+    graph_id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Reason
+     */
+    reason: 'no_publication' | 'internal' | 'archived' | 'unauthorized' | 'missing';
+};
+
+/**
  * GraphCapabilityState
  *
  * One authored capability and its mechanical admissibility at admission.
@@ -8271,6 +9067,7 @@ export type GraphConnectionsPreview = {
      * Required Excluded
      */
     required_excluded: boolean;
+    reviewed_target?: ReviewedTarget | null;
 };
 
 /**
@@ -8389,6 +9186,82 @@ export type GraphEntryOutput = {
      * Target Node Id
      */
     target_node_id: string;
+};
+
+/**
+ * GraphForkReceipt
+ *
+ * Durable receipt returned when a graph run is forked from a verified prefix.
+ */
+export type GraphForkReceipt = {
+    /**
+     * Copied Visits
+     */
+    copied_visits: Array<number>;
+    /**
+     * Fork Ordinal
+     */
+    fork_ordinal: number;
+    /**
+     * New Turn Id
+     */
+    new_turn_id: string;
+    /**
+     * Open Ordinal
+     */
+    open_ordinal: number;
+    /**
+     * Override Inputs Digest
+     */
+    override_inputs_digest: string | null;
+    /**
+     * Request Key
+     */
+    request_key: string | null;
+    /**
+     * Reused
+     */
+    reused: boolean;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Source Turn Id
+     */
+    source_turn_id: string;
+    /**
+     * Target Node Id
+     */
+    target_node_id: string;
+    /**
+     * Target Visit
+     */
+    target_visit: number | null;
+};
+
+/**
+ * GraphForkRequest
+ */
+export type GraphForkRequest = {
+    /**
+     * Override Inputs
+     */
+    override_inputs?: {
+        [key: string]: unknown;
+    } | null;
+    /**
+     * Request Key
+     */
+    request_key?: string | null;
+    /**
+     * Target Node Id
+     */
+    target_node_id: string;
+    /**
+     * Target Visit
+     */
+    target_visit?: number | null;
 };
 
 /**
@@ -8562,6 +9435,10 @@ export type GraphParameterInput = {
      */
     label: string;
     /**
+     * Multiline
+     */
+    multiline?: boolean;
+    /**
      * Required
      */
     required?: boolean;
@@ -8606,6 +9483,10 @@ export type GraphParameterOutput = {
      * Label
      */
     label: string;
+    /**
+     * Multiline
+     */
+    multiline?: boolean;
     /**
      * Required
      */
@@ -8948,6 +9829,31 @@ export type GraphRevisionSummary = {
 };
 
 /**
+ * GraphRollbackRequest
+ */
+export type GraphRollbackRequest = {
+    /**
+     * Expected Version
+     */
+    expected_version: number;
+    /**
+     * Publish
+     */
+    publish?: boolean;
+};
+
+/**
+ * GraphRollbackResult
+ *
+ * Result of restoring a graph draft (and optionally publishing it) from a retained revision.
+ */
+export type GraphRollbackResult = {
+    draft: GraphDraft;
+    publication?: GraphPublication | null;
+    restored_from: GraphReference;
+};
+
+/**
  * GraphRunLimit
  *
  * One admitted allowance and the durable consumption against it.
@@ -9165,6 +10071,10 @@ export type GraphStep = {
      */
     attempts_limited: boolean;
     branch: GraphStepBranch | null;
+    /**
+     * Connector Attempts
+     */
+    connector_attempts?: Array<ConnectorAttempt>;
     context: ContextReceipt | null;
     /**
      * Conversation Ref
@@ -9474,7 +10384,7 @@ export type GraphStepPlan = {
     /**
      * Workspace
      */
-    workspace: 'none' | 'shared_serial';
+    workspace: 'none' | 'shared_serial' | 'isolated_branch';
 };
 
 /**
@@ -9929,6 +10839,24 @@ export type HistoryCapabilities = {
 };
 
 /**
+ * HistoryChildrenPage
+ */
+export type HistoryChildrenPage = {
+    /**
+     * Has More
+     */
+    has_more: boolean;
+    /**
+     * Next Offset
+     */
+    next_offset: number | null;
+    /**
+     * Sessions
+     */
+    sessions: Array<SourcedHistorySession>;
+};
+
+/**
  * HistoryMatch
  */
 export type HistoryMatch = {
@@ -10104,6 +11032,32 @@ export type HistoryMessagePage = {
 };
 
 /**
+ * HistoryMessagePart
+ */
+export type HistoryMessagePart = {
+    /**
+     * Content
+     */
+    content: string;
+    /**
+     * Message Id
+     */
+    message_id: number;
+    /**
+     * Part
+     */
+    part: number;
+    /**
+     * Revision
+     */
+    revision: string;
+    /**
+     * Session Id
+     */
+    session_id: string;
+};
+
+/**
  * HistoryOwner
  */
 export type HistoryOwner = {
@@ -10115,6 +11069,20 @@ export type HistoryOwner = {
      * Name
      */
     name: string | null;
+};
+
+/**
+ * HistoryReadState
+ */
+export type HistoryReadState = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Unread
+     */
+    unread: boolean | null;
 };
 
 /**
@@ -10133,153 +11101,6 @@ export type HistorySearchLimits = {
      * Native Messages
      */
     native_messages: number;
-};
-
-/**
- * HistorySession
- *
- * A native or earlier-product session row, as listed by history and product routes.
- */
-export type HistorySession = {
-    /**
-     * Active Turn
-     */
-    active_turn: string | null;
-    /**
-     * Archived
-     */
-    archived: boolean;
-    capabilities: HistoryCapabilities;
-    /**
-     * Completion Marker
-     */
-    completion_marker?: string;
-    /**
-     * Created At
-     */
-    created_at: string;
-    /**
-     * Created By Me
-     */
-    created_by_me: boolean;
-    /**
-     * Deleted
-     */
-    deleted: boolean;
-    /**
-     * Deleted At
-     */
-    deleted_at?: string | null;
-    /**
-     * Deleting
-     */
-    deleting?: boolean;
-    /**
-     * Execution Engine
-     */
-    execution_engine: string;
-    /**
-     * Folder
-     */
-    folder: string;
-    /**
-     * Folder Id
-     */
-    folder_id?: string | null;
-    /**
-     * Id
-     */
-    id: string;
-    match?: HistoryMatch | null;
-    /**
-     * Model
-     */
-    model: string;
-    owner?: HistoryOwner;
-    /**
-     * Owner Id
-     */
-    owner_id: string;
-    /**
-     * Parent Session Id
-     */
-    parent_session_id: string | null;
-    /**
-     * Participated
-     */
-    participated: boolean;
-    /**
-     * Pinned
-     */
-    pinned: boolean;
-    /**
-     * Read Marker Key
-     */
-    read_marker_key?: string;
-    /**
-     * Read Only
-     */
-    read_only: boolean;
-    /**
-     * Root Session Id
-     */
-    root_session_id?: string;
-    /**
-     * Save Warning
-     */
-    save_warning: null;
-    /**
-     * Side Chat Of
-     */
-    side_chat_of?: string | null;
-    /**
-     * Source Format
-     */
-    source_format: string;
-    /**
-     * Source Session Id
-     */
-    source_session_id?: string | null;
-    /**
-     * Source Status
-     */
-    source_status?: string;
-    /**
-     * Status
-     */
-    status: string;
-    /**
-     * Surface
-     */
-    surface: string;
-    /**
-     * Title
-     */
-    title: string;
-    /**
-     * Unread
-     */
-    unread: boolean | null;
-    /**
-     * Unread Source
-     */
-    unread_source?: string;
-    /**
-     * Updated At
-     */
-    updated_at: string;
-    /**
-     * Url
-     */
-    url: string;
-    /**
-     * Visibility
-     */
-    visibility: 'private' | 'shared';
-    /**
-     * Workspace
-     */
-    workspace: null;
 };
 
 /**
@@ -10368,6 +11189,204 @@ export type HistoryTurnStatus = {
      * Status
      */
     status: string;
+};
+
+/**
+ * InboxApprovalItem
+ */
+export type InboxApprovalItem = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Session Title
+     */
+    session_title: string;
+    /**
+     * Summary
+     */
+    summary?: string;
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+    /**
+     * Tool Name
+     */
+    tool_name: string;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * InboxAutomationAlert
+ */
+export type InboxAutomationAlert = {
+    /**
+     * Automation Id
+     */
+    automation_id: string;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Detail
+     */
+    detail?: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Session Id
+     */
+    session_id?: string | null;
+    /**
+     * Source
+     */
+    source: 'binding' | 'occurrence' | 'automation' | 'run';
+    /**
+     * Status
+     */
+    status: string;
+};
+
+/**
+ * InboxEffectItem
+ */
+export type InboxEffectItem = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Session Title
+     */
+    session_title: string;
+    /**
+     * Tool Name
+     */
+    tool_name: string;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * InboxQuestionItem
+ */
+export type InboxQuestionItem = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Deadline
+     */
+    deadline?: string | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'question' | 'credentials' | 'browser_login';
+    /**
+     * Prompt
+     */
+    prompt?: string;
+    /**
+     * Required
+     */
+    required?: boolean;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Session Title
+     */
+    session_title: string;
+    /**
+     * Tool Call Id
+     */
+    tool_call_id: string;
+    /**
+     * Tool Name
+     */
+    tool_name: string;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * InboxReviewItem
+ */
+export type InboxReviewItem = {
+    /**
+     * Completed At
+     */
+    completed_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Provider Label
+     */
+    provider_label: string;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Session Title
+     */
+    session_title: string;
+    /**
+     * State
+     */
+    state?: string | null;
+    /**
+     * Title
+     */
+    title: string;
+    /**
+     * Turn Id
+     */
+    turn_id?: string | null;
+    /**
+     * Url
+     */
+    url: string;
 };
 
 /**
@@ -11201,6 +12220,7 @@ export type NewMessage = {
      * Connections
      */
     connections?: Array<string>;
+    delivery_intent?: ReviewedTarget | null;
     engineering_contract?: EngineeringGoalTermsInput | null;
     /**
      * Expected Visibility
@@ -11613,6 +12633,67 @@ export type OperationSubject = {
 };
 
 /**
+ * OperatorInboxResponse
+ */
+export type OperatorInboxResponse = {
+    /**
+     * Approvals
+     */
+    approvals?: Array<InboxApprovalItem>;
+    /**
+     * Automation Alerts
+     */
+    automation_alerts?: Array<InboxAutomationAlert>;
+    /**
+     * Completed Reviews
+     */
+    completed_reviews?: Array<InboxReviewItem>;
+    /**
+     * Generated At
+     */
+    generated_at: string;
+    /**
+     * Pending Effects
+     */
+    pending_effects?: Array<InboxEffectItem>;
+    /**
+     * Questions
+     */
+    questions?: Array<InboxQuestionItem>;
+    summary: OperatorInboxSummary;
+};
+
+/**
+ * OperatorInboxSummary
+ */
+export type OperatorInboxSummary = {
+    /**
+     * Approvals
+     */
+    approvals?: number;
+    /**
+     * Attention Count
+     */
+    attention_count?: number;
+    /**
+     * Automation Alerts
+     */
+    automation_alerts?: number;
+    /**
+     * Completed Reviews
+     */
+    completed_reviews?: number;
+    /**
+     * Pending Effects
+     */
+    pending_effects?: number;
+    /**
+     * Questions
+     */
+    questions?: number;
+};
+
+/**
  * OrganizationConnection
  *
  * One actual named connection instance; credentials stay on the server.
@@ -11673,7 +12754,7 @@ export type OrganizationConnection = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence' | 'wazuh';
     /**
      * Read Only
      */
@@ -12593,6 +13674,67 @@ export type PredicateWaitOutput = {
 };
 
 /**
+ * ProcessEvalRequest
+ */
+export type ProcessEvalRequest = {
+    assertions: EvalAssertion;
+    /**
+     * Case Id
+     */
+    case_id?: string | null;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * ProcessEvalResult
+ */
+export type ProcessEvalResult = {
+    /**
+     * Case Id
+     */
+    case_id: string;
+    /**
+     * Cost Usd
+     */
+    cost_usd?: string | null;
+    /**
+     * Duration Ms
+     */
+    duration_ms?: number | null;
+    /**
+     * Error
+     */
+    error?: string | null;
+    /**
+     * Failures
+     */
+    failures?: Array<AssertionFailure>;
+    /**
+     * Passed
+     */
+    passed: boolean;
+    /**
+     * Pr Publications
+     */
+    pr_publications?: number;
+    /**
+     * Status
+     */
+    status?: string | null;
+    /**
+     * Terminal Node
+     */
+    terminal_node?: string | null;
+    /**
+     * Turn Id
+     */
+    turn_id?: string | null;
+};
+
+/**
  * ProductAutomationCapabilities
  */
 export type ProductAutomationCapabilities = {
@@ -13302,6 +14444,10 @@ export type ProductAutomationWebhookProvider = {
      */
     ready: boolean;
     /**
+     * Secret Required
+     */
+    secret_required: boolean;
+    /**
      * Url
      */
     url: string;
@@ -13339,24 +14485,6 @@ export type ProductAutomationWebhookResult = {
      * Secret
      */
     secret: string;
-};
-
-/**
- * ProductChildrenPage
- */
-export type ProductChildrenPage = {
-    /**
-     * Has More
-     */
-    has_more: boolean;
-    /**
-     * Next Offset
-     */
-    next_offset: number | null;
-    /**
-     * Sessions
-     */
-    sessions: Array<HistorySession>;
 };
 
 /**
@@ -13797,102 +14925,6 @@ export type ProductFilePreview = {
 };
 
 /**
- * ProductFolder
- */
-export type ProductFolder = {
-    /**
-     * Id
-     */
-    id: string;
-    /**
-     * Name
-     */
-    name: string;
-    /**
-     * Revision
-     */
-    revision: number;
-};
-
-/**
- * ProductFolderPage
- */
-export type ProductFolderPage = {
-    /**
-     * Folders
-     */
-    folders: Array<ProductFolder>;
-    /**
-     * Has More
-     */
-    has_more: boolean;
-    /**
-     * Next Offset
-     */
-    next_offset: number | null;
-    /**
-     * Read Only
-     */
-    read_only: boolean;
-};
-
-/**
- * ProductMessagePage
- */
-export type ProductMessagePage = {
-    /**
-     * Attachments Truncated
-     */
-    attachments_truncated: boolean;
-    /**
-     * Content Limit
-     */
-    content_limit: number;
-    /**
-     * Has More
-     */
-    has_more: boolean;
-    /**
-     * Messages
-     */
-    messages: Array<HistoryMessage>;
-    /**
-     * Next Offset
-     */
-    next_offset: number | null;
-    /**
-     * Source Format
-     */
-    source_format: string;
-};
-
-/**
- * ProductMessagePart
- */
-export type ProductMessagePart = {
-    /**
-     * Content
-     */
-    content: string;
-    /**
-     * Message Id
-     */
-    message_id: number;
-    /**
-     * Part
-     */
-    part: number;
-    /**
-     * Revision
-     */
-    revision: string;
-    /**
-     * Session Id
-     */
-    session_id: string;
-};
-
-/**
  * ProductRoleActivity
  */
 export type ProductRoleActivity = {
@@ -14200,77 +15232,6 @@ export type ProductSaveSecret = {
      * Scope
      */
     scope: 'session' | 'personal' | 'organization';
-};
-
-/**
- * ProductSearchPage
- */
-export type ProductSearchPage = {
-    /**
-     * Has More
-     */
-    has_more: boolean;
-    /**
-     * Next Offset
-     */
-    next_offset: number | null;
-    /**
-     * Searched Message Prefix Chars
-     */
-    searched_message_prefix_chars: number;
-    /**
-     * Sessions
-     */
-    sessions: Array<HistorySession>;
-    /**
-     * Source Format
-     */
-    source_format: string;
-};
-
-/**
- * ProductSessionDetail
- */
-export type ProductSessionDetail = {
-    /**
-     * Continuation Supported
-     */
-    continuation_supported: boolean;
-    /**
-     * Effects
-     */
-    effects: Array<unknown>;
-    /**
-     * Has Unsettled Effects
-     */
-    has_unsettled_effects: boolean;
-    session: HistorySession;
-    /**
-     * Turns
-     */
-    turns: Array<unknown>;
-};
-
-/**
- * ProductSessionPage
- */
-export type ProductSessionPage = {
-    /**
-     * Has More
-     */
-    has_more: boolean;
-    /**
-     * Next Offset
-     */
-    next_offset: number | null;
-    /**
-     * Sessions
-     */
-    sessions: Array<HistorySession>;
-    /**
-     * Source Format
-     */
-    source_format: string;
 };
 
 /**
@@ -15676,6 +16637,20 @@ export type QueuedTurnUpdateResult = {
 };
 
 /**
+ * QuickActionTemplate
+ */
+export type QuickActionTemplate = {
+    /**
+     * Label
+     */
+    label: string;
+    /**
+     * Prompt
+     */
+    prompt: string;
+};
+
+/**
  * ReadDocument
  */
 export type ReadDocument = {
@@ -15982,6 +16957,61 @@ export type RenameConnectionInstance = {
      * Name
      */
     name: string;
+};
+
+/**
+ * RepoKnowledgeProfile
+ *
+ * Cached engineering knowledge for a single repository revision.
+ */
+export type RepoKnowledgeProfile = {
+    /**
+     * Build Commands
+     */
+    build_commands?: Array<string>;
+    /**
+     * Key Modules
+     */
+    key_modules?: Array<string>;
+    /**
+     * Notes
+     */
+    notes?: string;
+    /**
+     * Pitfalls
+     */
+    pitfalls?: Array<string>;
+    /**
+     * Repo Key
+     */
+    repo_key: string;
+    /**
+     * Revision Sha
+     */
+    revision_sha?: string;
+    /**
+     * Test Commands
+     */
+    test_commands?: Array<string>;
+    /**
+     * Updated At
+     */
+    updated_at?: string;
+};
+
+/**
+ * RepoKnowledgeUpsertRequest
+ */
+export type RepoKnowledgeUpsertRequest = {
+    /**
+     * Connection Id
+     */
+    connection_id: string;
+    profile: RepoKnowledgeProfile;
+    /**
+     * Session Id
+     */
+    session_id: string;
 };
 
 /**
@@ -16467,6 +17497,22 @@ export type ResultReason = {
 };
 
 /**
+ * ReviewCompletion
+ *
+ * The accepted source submission and live checks required to complete its tracker review.
+ */
+export type ReviewCompletion = {
+    /**
+     * Checks
+     */
+    checks: Array<string>;
+    /**
+     * Submission Id
+     */
+    submission_id: string;
+};
+
+/**
  * ReviewJudgment
  *
  * One required part of a structured independent review.
@@ -16488,6 +17534,24 @@ export type ReviewJudgment = {
      * Verdict
      */
     verdict: 'accepted' | 'changes_requested';
+};
+
+/**
+ * ReviewedTarget
+ */
+export type ReviewedTarget = {
+    /**
+     * Project Id
+     */
+    project_id: string;
+    /**
+     * Target Branch
+     */
+    target_branch: string;
+    /**
+     * Terms Digest
+     */
+    terms_digest: string;
 };
 
 /**
@@ -16691,8 +17755,10 @@ export type Search = {
     project_index?: number;
     /**
      * Query
+     *
+     * One literal, or for a selected project, 2–6 alternative literals (2000 characters total). Alternatives scan once and return matching titles and identities in source order, without bodies. Read individual candidates for details.
      */
-    query: string;
+    query: string | Array<string>;
     /**
      * Skip
      */
@@ -17240,6 +18306,74 @@ export type SessionListItem = {
 };
 
 /**
+ * SessionListPreferences
+ */
+export type SessionListPreferencesInput = {
+    /**
+     * Counts
+     */
+    counts?: boolean;
+    /**
+     * Folder
+     */
+    folder?: boolean;
+    /**
+     * Mode
+     */
+    mode?: 'folders' | 'date' | 'unread' | 'none';
+    /**
+     * Order
+     */
+    order?: Array<string>;
+    /**
+     * Sort
+     */
+    sort?: 'manual' | 'recent' | 'title';
+    /**
+     * Time
+     */
+    time?: boolean;
+    /**
+     * Unread Only
+     */
+    unread_only?: boolean;
+};
+
+/**
+ * SessionListPreferences
+ */
+export type SessionListPreferencesOutput = {
+    /**
+     * Counts
+     */
+    counts: boolean;
+    /**
+     * Folder
+     */
+    folder: boolean;
+    /**
+     * Mode
+     */
+    mode: 'folders' | 'date' | 'unread' | 'none';
+    /**
+     * Order
+     */
+    order: Array<string>;
+    /**
+     * Sort
+     */
+    sort: 'manual' | 'recent' | 'title';
+    /**
+     * Time
+     */
+    time: boolean;
+    /**
+     * Unread Only
+     */
+    unread_only: boolean;
+};
+
+/**
  * SessionMessage
  */
 export type SessionMessage = {
@@ -17607,6 +18741,10 @@ export type SessionTurn = {
      * Created At
      */
     created_at: string;
+    /**
+     * Elapsed Seconds
+     */
+    elapsed_seconds: number | null;
     /**
      * Enqueue Id
      */
@@ -18309,10 +19447,6 @@ export type SourcedHistorySession = {
     can_manage?: boolean;
     capabilities: HistoryCapabilities;
     /**
-     * Completion Marker
-     */
-    completion_marker?: string;
-    /**
      * Created At
      */
     created_at: string;
@@ -18375,10 +19509,6 @@ export type SourcedHistorySession = {
      */
     pinned: boolean;
     /**
-     * Read Marker Key
-     */
-    read_marker_key?: string;
-    /**
      * Read Only
      */
     read_only: boolean;
@@ -18426,10 +19556,6 @@ export type SourcedHistorySession = {
      * Unread
      */
     unread: boolean | null;
-    /**
-     * Unread Source
-     */
-    unread_source?: string;
     /**
      * Updated At
      */
@@ -18510,6 +19636,79 @@ export type StandingInferenceBudget = {
      * Unknown Dispatched Count
      */
     unknown_dispatched_count: number;
+};
+
+/**
+ * StartSessionRunInput
+ *
+ * Single-step input to create a session and submit its initial run.
+ */
+export type StartSessionRunInput = {
+    /**
+     * Attachments
+     */
+    attachments?: Array<string>;
+    /**
+     * Connections
+     */
+    connections?: Array<string>;
+    /**
+     * Folder Id
+     */
+    folder_id?: string | null;
+    graph?: GraphReference | null;
+    /**
+     * Mode
+     */
+    mode?: 'asap' | 'when_idle';
+    /**
+     * Model
+     */
+    model?: string | null;
+    /**
+     * Parameters
+     */
+    parameters?: {
+        [key: string]: unknown | string | number | boolean;
+    } | null;
+    /**
+     * Prompt
+     */
+    prompt?: string;
+    /**
+     * Request Key
+     */
+    request_key: string;
+    selection?: ModelSelectionInput | null;
+    /**
+     * Title
+     */
+    title?: string;
+    /**
+     * Visibility
+     */
+    visibility?: 'private' | 'shared';
+    youtrack_issue?: YouTrackIssueScope | null;
+};
+
+/**
+ * StartSessionRunReceipt
+ *
+ * Minimal receipt returned after creating a session and submitting its first turn.
+ */
+export type StartSessionRunReceipt = {
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Status
+     */
+    status: string;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
 };
 
 /**
@@ -18747,6 +19946,7 @@ export type SubworkflowNodeInput = {
             kind: 'exclusive_reference';
         } & ExclusiveReferenceBindingInput);
     };
+    isolation?: WorkspaceIsolationConfig | null;
     /**
      * Kind
      */
@@ -18789,7 +19989,7 @@ export type SubworkflowNodeInput = {
     /**
      * Workspace
      */
-    workspace?: 'none' | 'shared_serial';
+    workspace?: 'none' | 'shared_serial' | 'isolated_branch';
 };
 
 /**
@@ -18823,6 +20023,7 @@ export type SubworkflowNodeOutput = {
             kind: 'exclusive_reference';
         } & ExclusiveReferenceBindingOutput);
     };
+    isolation?: WorkspaceIsolationConfig | null;
     /**
      * Kind
      */
@@ -18865,7 +20066,7 @@ export type SubworkflowNodeOutput = {
     /**
      * Workspace
      */
-    workspace: 'none' | 'shared_serial';
+    workspace: 'none' | 'shared_serial' | 'isolated_branch';
 };
 
 /**
@@ -19642,6 +20843,126 @@ export type TriggerOutput = {
 };
 
 /**
+ * TriggerFilters
+ *
+ * Universal provider-agnostic event filters evaluated on NormalizedEvent.
+ */
+export type TriggerFiltersInput = {
+    /**
+     * Allow Self Mention
+     */
+    allow_self_mention?: boolean;
+    /**
+     * Branches
+     */
+    branches?: Array<string>;
+    /**
+     * Event Types
+     */
+    event_types?: Array<string>;
+    /**
+     * Exclude Authors
+     */
+    exclude_authors?: Array<string>;
+    /**
+     * Labels All
+     */
+    labels_all?: Array<string>;
+    /**
+     * Labels Any
+     */
+    labels_any?: Array<string>;
+    /**
+     * Mention Fields
+     */
+    mention_fields?: Array<string>;
+    /**
+     * Mention Handles
+     */
+    mention_handles?: Array<string>;
+    /**
+     * Path Globs
+     */
+    path_globs?: Array<string>;
+    /**
+     * Regex Match
+     */
+    regex_match?: string;
+    /**
+     * Sender Type
+     */
+    sender_type?: 'any' | 'human' | 'bot';
+    /**
+     * States
+     */
+    states?: Array<string>;
+    /**
+     * Target Branches
+     */
+    target_branches?: Array<string>;
+};
+
+/**
+ * TriggerFilters
+ *
+ * Universal provider-agnostic event filters evaluated on NormalizedEvent.
+ */
+export type TriggerFiltersOutput = {
+    /**
+     * Allow Self Mention
+     */
+    allow_self_mention: boolean;
+    /**
+     * Branches
+     */
+    branches: Array<string>;
+    /**
+     * Event Types
+     */
+    event_types: Array<string>;
+    /**
+     * Exclude Authors
+     */
+    exclude_authors: Array<string>;
+    /**
+     * Labels All
+     */
+    labels_all: Array<string>;
+    /**
+     * Labels Any
+     */
+    labels_any: Array<string>;
+    /**
+     * Mention Fields
+     */
+    mention_fields: Array<string>;
+    /**
+     * Mention Handles
+     */
+    mention_handles: Array<string>;
+    /**
+     * Path Globs
+     */
+    path_globs: Array<string>;
+    /**
+     * Regex Match
+     */
+    regex_match: string;
+    /**
+     * Sender Type
+     */
+    sender_type: 'any' | 'human' | 'bot';
+    /**
+     * States
+     */
+    states: Array<string>;
+    /**
+     * Target Branches
+     */
+    target_branches?: Array<string>;
+};
+
+/**
  * TurnAcceptance
  *
  * Whether the retained result was accepted; never inferred from delivery.
@@ -19706,6 +21027,14 @@ export type TurnExecution = {
  */
 export type TurnFailureDetails = {
     /**
+     * Completed Steps
+     */
+    completed_steps: number;
+    /**
+     * Completed Tool Calls
+     */
+    completed_tool_calls: number;
+    /**
      * Confirmed Actions
      */
     confirmed_actions: number;
@@ -19722,6 +21051,10 @@ export type TurnFailureDetails = {
      */
     finished_at: string | null;
     last_action: FailureActionView | null;
+    /**
+     * Last Completed Step
+     */
+    last_completed_step: string | null;
     /**
      * Models
      */
@@ -19786,6 +21119,10 @@ export type TurnView = {
      * Created At
      */
     created_at: string;
+    /**
+     * Elapsed Seconds
+     */
+    elapsed_seconds: number | null;
     /**
      * Enqueue Id
      */
@@ -20098,6 +21435,308 @@ export type WaitNodeOutput = {
     } & ApprovalWaitOutput) | ({
         kind: 'external_event';
     } & ExternalWaitOutput);
+};
+
+/**
+ * WebhookAuthConfig
+ *
+ * Configurable authentication for incoming webhooks.
+ */
+export type WebhookAuthConfigInput = {
+    /**
+     * Event Header
+     */
+    event_header?: string;
+    /**
+     * Mode
+     */
+    mode?: 'auto' | 'bearer' | 'hmac_sha256' | 'taskonaut_hmac';
+    /**
+     * Signature Header
+     */
+    signature_header?: string;
+    /**
+     * Signature Prefix
+     */
+    signature_prefix?: string;
+};
+
+/**
+ * WebhookAuthConfig
+ *
+ * Configurable authentication for incoming webhooks.
+ */
+export type WebhookAuthConfigOutput = {
+    /**
+     * Event Header
+     */
+    event_header: string;
+    /**
+     * Mode
+     */
+    mode: 'auto' | 'bearer' | 'hmac_sha256' | 'taskonaut_hmac';
+    /**
+     * Signature Header
+     */
+    signature_header: string;
+    /**
+     * Signature Prefix
+     */
+    signature_prefix: string;
+};
+
+/**
+ * WebhookCondition
+ */
+export type WebhookCondition = {
+    /**
+     * One Of
+     */
+    one_of: Array<string | number | boolean>;
+    /**
+     * Path
+     */
+    path: Array<string>;
+};
+
+/**
+ * WebhookConnector
+ *
+ * Portable event catalogue. Authentication belongs to the receiver, never the description.
+ */
+export type WebhookConnectorInput = {
+    envelope: WebhookEnvelopeMappingInput;
+    /**
+     * Events
+     */
+    events: Array<WebhookEvent>;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * WebhookConnector
+ *
+ * Portable event catalogue. Authentication belongs to the receiver, never the description.
+ */
+export type WebhookConnectorOutput = {
+    envelope: WebhookEnvelopeMappingOutput;
+    /**
+     * Events
+     */
+    events: Array<WebhookEvent>;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * WebhookEnvelopeMapping
+ *
+ * Dot-path or tuple-path extraction from arbitrary JSON payloads into NormalizedEvent.
+ */
+export type WebhookEnvelopeMappingInput = {
+    /**
+     * Action
+     */
+    action?: Array<string> | null;
+    /**
+     * Actor Id
+     */
+    actor_id?: Array<string> | null;
+    /**
+     * Actor Is Bot
+     */
+    actor_is_bot?: Array<string> | null;
+    /**
+     * Actor Is System
+     */
+    actor_is_system?: Array<string> | null;
+    /**
+     * Actor Username
+     */
+    actor_username?: Array<string> | null;
+    /**
+     * Body
+     */
+    body?: Array<string> | null;
+    /**
+     * Branch
+     */
+    branch?: Array<string> | null;
+    /**
+     * Comment
+     */
+    comment?: Array<string> | null;
+    /**
+     * Conclusion
+     */
+    conclusion?: Array<string> | null;
+    /**
+     * Description
+     */
+    description?: Array<string> | null;
+    /**
+     * Event Type
+     */
+    event_type?: Array<string> | null;
+    /**
+     * Labels
+     */
+    labels?: Array<string> | null;
+    /**
+     * Paths
+     */
+    paths?: Array<string> | null;
+    /**
+     * Resource Id
+     */
+    resource_id?: Array<string> | null;
+    /**
+     * Resource Type
+     */
+    resource_type?: Array<string> | null;
+    /**
+     * Sha
+     */
+    sha?: Array<string> | null;
+    /**
+     * State
+     */
+    state?: Array<string> | null;
+    /**
+     * Target Branch
+     */
+    target_branch?: Array<string> | null;
+    /**
+     * Text Fields
+     */
+    text_fields?: {
+        [key: string]: Array<string>;
+    };
+    /**
+     * Title
+     */
+    title?: Array<string> | null;
+    /**
+     * Url
+     */
+    url?: Array<string> | null;
+};
+
+/**
+ * WebhookEnvelopeMapping
+ *
+ * Dot-path or tuple-path extraction from arbitrary JSON payloads into NormalizedEvent.
+ */
+export type WebhookEnvelopeMappingOutput = {
+    /**
+     * Action
+     */
+    action: Array<string> | null;
+    /**
+     * Actor Id
+     */
+    actor_id: Array<string> | null;
+    /**
+     * Actor Is Bot
+     */
+    actor_is_bot: Array<string> | null;
+    /**
+     * Actor Is System
+     */
+    actor_is_system: Array<string> | null;
+    /**
+     * Actor Username
+     */
+    actor_username: Array<string> | null;
+    /**
+     * Body
+     */
+    body: Array<string> | null;
+    /**
+     * Branch
+     */
+    branch: Array<string> | null;
+    /**
+     * Comment
+     */
+    comment: Array<string> | null;
+    /**
+     * Conclusion
+     */
+    conclusion: Array<string> | null;
+    /**
+     * Description
+     */
+    description: Array<string> | null;
+    /**
+     * Event Type
+     */
+    event_type: Array<string> | null;
+    /**
+     * Labels
+     */
+    labels: Array<string> | null;
+    /**
+     * Paths
+     */
+    paths: Array<string> | null;
+    /**
+     * Resource Id
+     */
+    resource_id: Array<string> | null;
+    /**
+     * Resource Type
+     */
+    resource_type: Array<string> | null;
+    /**
+     * Sha
+     */
+    sha: Array<string> | null;
+    /**
+     * State
+     */
+    state: Array<string> | null;
+    /**
+     * Target Branch
+     */
+    target_branch: Array<string> | null;
+    /**
+     * Text Fields
+     */
+    text_fields: {
+        [key: string]: Array<string>;
+    };
+    /**
+     * Title
+     */
+    title: Array<string> | null;
+    /**
+     * Url
+     */
+    url: Array<string> | null;
+};
+
+/**
+ * WebhookEvent
+ */
+export type WebhookEvent = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Label
+     */
+    label: string;
+    /**
+     * Where
+     */
+    where: Array<WebhookCondition>;
 };
 
 /**
@@ -20776,6 +22415,26 @@ export type WorkspaceFile = {
 };
 
 /**
+ * WorkspaceIsolationConfig
+ *
+ * Per-node or per-workflow git branch isolation and merge configuration.
+ */
+export type WorkspaceIsolationConfig = {
+    /**
+     * Base Ref
+     */
+    base_ref?: string;
+    /**
+     * Branch Prefix
+     */
+    branch_prefix?: string;
+    /**
+     * Merge Strategy
+     */
+    merge_strategy?: 'none' | 'parent_worktree' | 'stacked_mr';
+};
+
+/**
  * WorkspaceLink
  */
 export type WorkspaceLink = {
@@ -20947,6 +22606,34 @@ export type WorkspaceNodeOutput = {
      */
     timeout_outcome: string;
     workspace: RunnerIdentity;
+};
+
+/**
+ * WorkspaceRepoAttachment
+ *
+ * Explicit repository attachment mounted into /workspace/<mount_dir>.
+ */
+export type WorkspaceRepoAttachment = {
+    /**
+     * Grant Id
+     */
+    grant_id: string;
+    /**
+     * Mount Dir
+     */
+    mount_dir: string;
+    /**
+     * Provider
+     */
+    provider: 'github' | 'gitlab';
+    /**
+     * Ref
+     */
+    ref: string;
+    /**
+     * Repository
+     */
+    repository: string;
 };
 
 /**
@@ -21218,6 +22905,12 @@ export type AppGitlabFile = {
      * Project Id
      */
     project_id: string;
+    /**
+     * Ranges
+     *
+     * Up to 16 ordered, non-overlapping inclusive ranges at an exact commit SHA.
+     */
+    ranges?: Array<FileRange> | null;
     /**
      * Ref
      */
@@ -23093,6 +24786,49 @@ export type GetHistorySessionResponses = {
 
 export type GetHistorySessionResponse = GetHistorySessionResponses[keyof GetHistorySessionResponses];
 
+export type ListHistorySessionChildrenData = {
+    body?: never;
+    path: {
+        /**
+         * Run Id
+         */
+        run_id: string;
+    };
+    query: {
+        /**
+         * Source
+         */
+        source: 'native' | 'legacy';
+        /**
+         * Limit
+         */
+        limit?: number;
+        /**
+         * Offset
+         */
+        offset?: number;
+    };
+    url: '/api/history/sessions/{run_id}/children';
+};
+
+export type ListHistorySessionChildrenErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListHistorySessionChildrenError = ListHistorySessionChildrenErrors[keyof ListHistorySessionChildrenErrors];
+
+export type ListHistorySessionChildrenResponses = {
+    /**
+     * Successful Response
+     */
+    200: HistoryChildrenPage;
+};
+
+export type ListHistorySessionChildrenResponse = ListHistorySessionChildrenResponses[keyof ListHistorySessionChildrenResponses];
+
 export type ListHistoryMessagesData = {
     body?: never;
     path: {
@@ -23135,6 +24871,88 @@ export type ListHistoryMessagesResponses = {
 };
 
 export type ListHistoryMessagesResponse = ListHistoryMessagesResponses[keyof ListHistoryMessagesResponses];
+
+export type GetHistoryMessagePartData = {
+    body?: never;
+    path: {
+        /**
+         * Run Id
+         */
+        run_id: string;
+        /**
+         * Message Id
+         */
+        message_id: number;
+    };
+    query: {
+        /**
+         * Source
+         */
+        source: 'native' | 'legacy';
+        /**
+         * Revision
+         */
+        revision: string;
+        /**
+         * Part
+         */
+        part: number;
+    };
+    url: '/api/history/sessions/{run_id}/messages/{message_id}';
+};
+
+export type GetHistoryMessagePartErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetHistoryMessagePartError = GetHistoryMessagePartErrors[keyof GetHistoryMessagePartErrors];
+
+export type GetHistoryMessagePartResponses = {
+    /**
+     * Successful Response
+     */
+    200: HistoryMessagePart;
+};
+
+export type GetHistoryMessagePartResponse = GetHistoryMessagePartResponses[keyof GetHistoryMessagePartResponses];
+
+export type MarkHistorySessionReadData = {
+    body?: never;
+    path: {
+        /**
+         * Run Id
+         */
+        run_id: string;
+    };
+    query: {
+        /**
+         * Source
+         */
+        source: 'native' | 'legacy';
+    };
+    url: '/api/history/sessions/{run_id}/read';
+};
+
+export type MarkHistorySessionReadErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MarkHistorySessionReadError = MarkHistorySessionReadErrors[keyof MarkHistorySessionReadErrors];
+
+export type MarkHistorySessionReadResponses = {
+    /**
+     * Successful Response
+     */
+    200: HistoryReadState;
+};
+
+export type MarkHistorySessionReadResponse = MarkHistorySessionReadResponses[keyof MarkHistorySessionReadResponses];
 
 export type LoginWithPasswordData = {
     body: LoginWritable;
@@ -23210,6 +25028,22 @@ export type ListModelCatalogResponses = {
 };
 
 export type ListModelCatalogResponse = ListModelCatalogResponses[keyof ListModelCatalogResponses];
+
+export type GetOperatorInboxData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/operator/inbox';
+};
+
+export type GetOperatorInboxResponses = {
+    /**
+     * Successful Response
+     */
+    200: OperatorInboxResponse;
+};
+
+export type GetOperatorInboxResponse = GetOperatorInboxResponses[keyof GetOperatorInboxResponses];
 
 export type ListProductAutomationsData = {
     body?: never;
@@ -23306,6 +25140,31 @@ export type PreviewProductAutomationLaunchFieldsResponses = {
 };
 
 export type PreviewProductAutomationLaunchFieldsResponse = PreviewProductAutomationLaunchFieldsResponses[keyof PreviewProductAutomationLaunchFieldsResponses];
+
+export type ValidateProductWebhookConnectorData = {
+    body: WebhookConnectorInput;
+    path?: never;
+    query?: never;
+    url: '/api/product/automations/validate-connector';
+};
+
+export type ValidateProductWebhookConnectorErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ValidateProductWebhookConnectorError = ValidateProductWebhookConnectorErrors[keyof ValidateProductWebhookConnectorErrors];
+
+export type ValidateProductWebhookConnectorResponses = {
+    /**
+     * Successful Response
+     */
+    200: WebhookConnectorOutput;
+};
+
+export type ValidateProductWebhookConnectorResponse = ValidateProductWebhookConnectorResponses[keyof ValidateProductWebhookConnectorResponses];
 
 export type UpdateProductAutomationData = {
     body: Save;
@@ -24192,40 +26051,6 @@ export type ListProductEnvironmentsResponses = {
 
 export type ListProductEnvironmentsResponse = ListProductEnvironmentsResponses[keyof ListProductEnvironmentsResponses];
 
-export type ListProductFoldersData = {
-    body?: never;
-    path?: never;
-    query?: {
-        /**
-         * Limit
-         */
-        limit?: number;
-        /**
-         * Offset
-         */
-        offset?: number;
-    };
-    url: '/api/product/folders';
-};
-
-export type ListProductFoldersErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type ListProductFoldersError = ListProductFoldersErrors[keyof ListProductFoldersErrors];
-
-export type ListProductFoldersResponses = {
-    /**
-     * Successful Response
-     */
-    200: ProductFolderPage;
-};
-
-export type ListProductFoldersResponse = ListProductFoldersResponses[keyof ListProductFoldersResponses];
-
 export type ListNotificationDestinationsData = {
     body?: never;
     path?: never;
@@ -24326,6 +26151,71 @@ export type UpdateNotificationDestinationResponses = {
 };
 
 export type UpdateNotificationDestinationResponse = UpdateNotificationDestinationResponses[keyof UpdateNotificationDestinationResponses];
+
+export type GetRepoKnowledgeData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+        /**
+         * Connection Id
+         */
+        connection_id: string;
+        /**
+         * Repo Key
+         */
+        repo_key: string;
+    };
+    url: '/api/product/repo-knowledge';
+};
+
+export type GetRepoKnowledgeErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetRepoKnowledgeError = GetRepoKnowledgeErrors[keyof GetRepoKnowledgeErrors];
+
+export type GetRepoKnowledgeResponses = {
+    /**
+     * Response Getrepoknowledge
+     *
+     * Successful Response
+     */
+    200: RepoKnowledgeProfile | null;
+};
+
+export type GetRepoKnowledgeResponse = GetRepoKnowledgeResponses[keyof GetRepoKnowledgeResponses];
+
+export type UpsertRepoKnowledgeData = {
+    body: RepoKnowledgeUpsertRequest;
+    path?: never;
+    query?: never;
+    url: '/api/product/repo-knowledge';
+};
+
+export type UpsertRepoKnowledgeErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UpsertRepoKnowledgeError = UpsertRepoKnowledgeErrors[keyof UpsertRepoKnowledgeErrors];
+
+export type UpsertRepoKnowledgeResponses = {
+    /**
+     * Successful Response
+     */
+    200: RepoKnowledgeProfile;
+};
+
+export type UpsertRepoKnowledgeResponse = UpsertRepoKnowledgeResponses[keyof UpsertRepoKnowledgeResponses];
 
 export type AdmitProductRunData = {
     body: ProductRunCreate;
@@ -24515,155 +26405,6 @@ export type ResumeProductRunResponses = {
 };
 
 export type ResumeProductRunResponse = ResumeProductRunResponses[keyof ResumeProductRunResponses];
-
-export type SearchProductSessionsData = {
-    body?: never;
-    path?: never;
-    query: {
-        /**
-         * Q
-         */
-        q: string;
-        /**
-         * Limit
-         */
-        limit?: number;
-        /**
-         * Offset
-         */
-        offset?: number;
-    };
-    url: '/api/product/search';
-};
-
-export type SearchProductSessionsErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type SearchProductSessionsError = SearchProductSessionsErrors[keyof SearchProductSessionsErrors];
-
-export type SearchProductSessionsResponses = {
-    /**
-     * Successful Response
-     */
-    200: ProductSearchPage;
-};
-
-export type SearchProductSessionsResponse = SearchProductSessionsResponses[keyof SearchProductSessionsResponses];
-
-export type ListProductSessionsData = {
-    body?: never;
-    path?: never;
-    query?: {
-        /**
-         * Limit
-         */
-        limit?: number;
-        /**
-         * Offset
-         */
-        offset?: number;
-        /**
-         * Archived
-         */
-        archived?: boolean;
-        /**
-         * Deleted
-         */
-        deleted?: boolean;
-    };
-    url: '/api/product/sessions';
-};
-
-export type ListProductSessionsErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type ListProductSessionsError = ListProductSessionsErrors[keyof ListProductSessionsErrors];
-
-export type ListProductSessionsResponses = {
-    /**
-     * Successful Response
-     */
-    200: ProductSessionPage;
-};
-
-export type ListProductSessionsResponse = ListProductSessionsResponses[keyof ListProductSessionsResponses];
-
-export type GetProductSessionData = {
-    body?: never;
-    path: {
-        /**
-         * Run Id
-         */
-        run_id: string;
-    };
-    query?: never;
-    url: '/api/product/sessions/{run_id}';
-};
-
-export type GetProductSessionErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type GetProductSessionError = GetProductSessionErrors[keyof GetProductSessionErrors];
-
-export type GetProductSessionResponses = {
-    /**
-     * Successful Response
-     */
-    200: ProductSessionDetail;
-};
-
-export type GetProductSessionResponse = GetProductSessionResponses[keyof GetProductSessionResponses];
-
-export type ListProductSessionChildrenData = {
-    body?: never;
-    path: {
-        /**
-         * Run Id
-         */
-        run_id: string;
-    };
-    query?: {
-        /**
-         * Limit
-         */
-        limit?: number;
-        /**
-         * Offset
-         */
-        offset?: number;
-    };
-    url: '/api/product/sessions/{run_id}/children';
-};
-
-export type ListProductSessionChildrenErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type ListProductSessionChildrenError = ListProductSessionChildrenErrors[keyof ListProductSessionChildrenErrors];
-
-export type ListProductSessionChildrenResponses = {
-    /**
-     * Successful Response
-     */
-    200: ProductChildrenPage;
-};
-
-export type ListProductSessionChildrenResponse = ListProductSessionChildrenResponses[keyof ListProductSessionChildrenResponses];
 
 export type PreviewProductContinuationData = {
     body?: never;
@@ -24876,88 +26617,6 @@ export type GetProductSessionFileContentResponses = {
 };
 
 export type GetProductSessionFileContentResponse = GetProductSessionFileContentResponses[keyof GetProductSessionFileContentResponses];
-
-export type ListProductSessionMessagesData = {
-    body?: never;
-    path: {
-        /**
-         * Run Id
-         */
-        run_id: string;
-    };
-    query?: {
-        /**
-         * Limit
-         */
-        limit?: number;
-        /**
-         * Offset
-         */
-        offset?: number;
-    };
-    url: '/api/product/sessions/{run_id}/messages';
-};
-
-export type ListProductSessionMessagesErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type ListProductSessionMessagesError = ListProductSessionMessagesErrors[keyof ListProductSessionMessagesErrors];
-
-export type ListProductSessionMessagesResponses = {
-    /**
-     * Successful Response
-     */
-    200: ProductMessagePage;
-};
-
-export type ListProductSessionMessagesResponse = ListProductSessionMessagesResponses[keyof ListProductSessionMessagesResponses];
-
-export type GetProductSessionMessagePartData = {
-    body?: never;
-    path: {
-        /**
-         * Run Id
-         */
-        run_id: string;
-        /**
-         * Message Id
-         */
-        message_id: number;
-    };
-    query: {
-        /**
-         * Revision
-         */
-        revision: string;
-        /**
-         * Part
-         */
-        part: number;
-    };
-    url: '/api/product/sessions/{run_id}/messages/{message_id}';
-};
-
-export type GetProductSessionMessagePartErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type GetProductSessionMessagePartError = GetProductSessionMessagePartErrors[keyof GetProductSessionMessagePartErrors];
-
-export type GetProductSessionMessagePartResponses = {
-    /**
-     * Successful Response
-     */
-    200: ProductMessagePart;
-};
-
-export type GetProductSessionMessagePartResponse = GetProductSessionMessagePartResponses[keyof GetProductSessionMessagePartResponses];
 
 export type ListProductSessionWorkspaceData = {
     body?: never;
@@ -25533,6 +27192,31 @@ export type SearchSessionsResponses = {
 
 export type SearchSessionsResponse = SearchSessionsResponses[keyof SearchSessionsResponses];
 
+export type StartSessionRunData = {
+    body: StartSessionRunInput;
+    path?: never;
+    query?: never;
+    url: '/api/sessions/start-run';
+};
+
+export type StartSessionRunErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type StartSessionRunError = StartSessionRunErrors[keyof StartSessionRunErrors];
+
+export type StartSessionRunResponses = {
+    /**
+     * Successful Response
+     */
+    202: StartSessionRunReceipt;
+};
+
+export type StartSessionRunResponse = StartSessionRunResponses[keyof StartSessionRunResponses];
+
 export type DeleteSessionData = {
     body?: never;
     path: {
@@ -25939,6 +27623,38 @@ export type GetSessionDeliveryResponses = {
 
 export type GetSessionDeliveryResponse = GetSessionDeliveryResponses[keyof GetSessionDeliveryResponses];
 
+export type CheckDeliveryReceiptData = {
+    body: NewMessage;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/delivery-receipt';
+};
+
+export type CheckDeliveryReceiptErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CheckDeliveryReceiptError = CheckDeliveryReceiptErrors[keyof CheckDeliveryReceiptErrors];
+
+export type CheckDeliveryReceiptResponses = {
+    /**
+     * Response Checkdeliveryreceipt
+     *
+     * Successful Response
+     */
+    200: boolean;
+};
+
+export type CheckDeliveryReceiptResponse = CheckDeliveryReceiptResponses[keyof CheckDeliveryReceiptResponses];
+
 export type ListSessionEffectsData = {
     body?: never;
     path: {
@@ -26330,6 +28046,36 @@ export type StartDeliveryReturnResponses = {
 
 export type StartDeliveryReturnResponse = StartDeliveryReturnResponses[keyof StartDeliveryReturnResponses];
 
+export type MaterializeGoalDeploymentArtifactData = {
+    body: DeploymentArtifactRequest;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/goal/deployment-artifact';
+};
+
+export type MaterializeGoalDeploymentArtifactErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MaterializeGoalDeploymentArtifactError = MaterializeGoalDeploymentArtifactErrors[keyof MaterializeGoalDeploymentArtifactErrors];
+
+export type MaterializeGoalDeploymentArtifactResponses = {
+    /**
+     * Successful Response
+     */
+    200: DeploymentArtifactReceipt;
+};
+
+export type MaterializeGoalDeploymentArtifactResponse = MaterializeGoalDeploymentArtifactResponses[keyof MaterializeGoalDeploymentArtifactResponses];
+
 export type ReobserveGoalPushPipelineData = {
     body: PushReobservationRequest;
     path: {
@@ -26713,6 +28459,36 @@ export type GetPullRequestResponses = {
 };
 
 export type GetPullRequestResponse = GetPullRequestResponses[keyof GetPullRequestResponses];
+
+export type AnswerSessionQuestionsData = {
+    body: AnswerQuestionsInput;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/questions/answers';
+};
+
+export type AnswerSessionQuestionsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type AnswerSessionQuestionsError = AnswerSessionQuestionsErrors[keyof AnswerSessionQuestionsErrors];
+
+export type AnswerSessionQuestionsResponses = {
+    /**
+     * Successful Response
+     */
+    202: TurnView;
+};
+
+export type AnswerSessionQuestionsResponse = AnswerSessionQuestionsResponses[keyof AnswerSessionQuestionsResponses];
 
 export type MarkSessionReadData = {
     body: ReadThrough;
@@ -27108,6 +28884,31 @@ export type CreateAgentGraphResponses = {
 
 export type CreateAgentGraphResponse = CreateAgentGraphResponses[keyof CreateAgentGraphResponses];
 
+export type ExportAgentGraphBundleData = {
+    body: GraphBundleExportRequest;
+    path?: never;
+    query?: never;
+    url: '/api/settings/agent-graphs/export';
+};
+
+export type ExportAgentGraphBundleErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ExportAgentGraphBundleError = ExportAgentGraphBundleErrors[keyof ExportAgentGraphBundleErrors];
+
+export type ExportAgentGraphBundleResponses = {
+    /**
+     * Successful Response
+     */
+    200: GraphBundleOutput;
+};
+
+export type ExportAgentGraphBundleResponse = ExportAgentGraphBundleResponses[keyof ExportAgentGraphBundleResponses];
+
 export type ImportAgentGraphData = {
     body: GraphImport;
     path?: never;
@@ -27132,6 +28933,56 @@ export type ImportAgentGraphResponses = {
 };
 
 export type ImportAgentGraphResponse = ImportAgentGraphResponses[keyof ImportAgentGraphResponses];
+
+export type ImportAgentGraphBundleData = {
+    body: GraphBundleImportRequest;
+    path?: never;
+    query?: never;
+    url: '/api/settings/agent-graphs/import/bundle';
+};
+
+export type ImportAgentGraphBundleErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ImportAgentGraphBundleError = ImportAgentGraphBundleErrors[keyof ImportAgentGraphBundleErrors];
+
+export type ImportAgentGraphBundleResponses = {
+    /**
+     * Successful Response
+     */
+    200: GraphBundleImportReceipt;
+};
+
+export type ImportAgentGraphBundleResponse = ImportAgentGraphBundleResponses[keyof ImportAgentGraphBundleResponses];
+
+export type PreviewAgentGraphImportData = {
+    body: GraphBundleImportRequest;
+    path?: never;
+    query?: never;
+    url: '/api/settings/agent-graphs/import/preview';
+};
+
+export type PreviewAgentGraphImportErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PreviewAgentGraphImportError = PreviewAgentGraphImportErrors[keyof PreviewAgentGraphImportErrors];
+
+export type PreviewAgentGraphImportResponses = {
+    /**
+     * Successful Response
+     */
+    200: GraphBundlePreview;
+};
+
+export type PreviewAgentGraphImportResponse = PreviewAgentGraphImportResponses[keyof PreviewAgentGraphImportResponses];
 
 export type PreviewAgentGraphPlanData = {
     body: GraphPlanRequest;
@@ -27303,6 +29154,36 @@ export type SetAgentGraphCatalogPresenceResponses = {
 
 export type SetAgentGraphCatalogPresenceResponse = SetAgentGraphCatalogPresenceResponses[keyof SetAgentGraphCatalogPresenceResponses];
 
+export type RunProcessEvalData = {
+    body: ProcessEvalRequest;
+    path: {
+        /**
+         * Graph Id
+         */
+        graph_id: string;
+    };
+    query?: never;
+    url: '/api/settings/agent-graphs/{graph_id}/eval';
+};
+
+export type RunProcessEvalErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RunProcessEvalError = RunProcessEvalErrors[keyof RunProcessEvalErrors];
+
+export type RunProcessEvalResponses = {
+    /**
+     * Successful Response
+     */
+    200: ProcessEvalResult;
+};
+
+export type RunProcessEvalResponse = RunProcessEvalResponses[keyof RunProcessEvalResponses];
+
 export type PublishAgentGraphData = {
     body: GraphPublish;
     path: {
@@ -27471,6 +29352,40 @@ export type ExportAgentGraphResponses = {
 };
 
 export type ExportAgentGraphResponse = ExportAgentGraphResponses[keyof ExportAgentGraphResponses];
+
+export type RollbackAgentGraphRevisionData = {
+    body: GraphRollbackRequest;
+    path: {
+        /**
+         * Graph Id
+         */
+        graph_id: string;
+        /**
+         * Revision
+         */
+        revision: number;
+    };
+    query?: never;
+    url: '/api/settings/agent-graphs/{graph_id}/revisions/{revision}/rollback';
+};
+
+export type RollbackAgentGraphRevisionErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RollbackAgentGraphRevisionError = RollbackAgentGraphRevisionErrors[keyof RollbackAgentGraphRevisionErrors];
+
+export type RollbackAgentGraphRevisionResponses = {
+    /**
+     * Successful Response
+     */
+    200: GraphRollbackResult;
+};
+
+export type RollbackAgentGraphRevisionResponse = RollbackAgentGraphRevisionResponses[keyof RollbackAgentGraphRevisionResponses];
 
 export type UnpublishAgentGraphData = {
     body: GraphPublish;
@@ -28797,6 +30712,36 @@ export type GetAgentGraphRunResponses = {
 
 export type GetAgentGraphRunResponse = GetAgentGraphRunResponses[keyof GetAgentGraphRunResponses];
 
+export type ForkAgentGraphRunData = {
+    body: GraphForkRequest;
+    path: {
+        /**
+         * Turn Id
+         */
+        turn_id: string;
+    };
+    query?: never;
+    url: '/api/turns/{turn_id}/agent-graph/fork';
+};
+
+export type ForkAgentGraphRunErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ForkAgentGraphRunError = ForkAgentGraphRunErrors[keyof ForkAgentGraphRunErrors];
+
+export type ForkAgentGraphRunResponses = {
+    /**
+     * Successful Response
+     */
+    202: GraphForkReceipt;
+};
+
+export type ForkAgentGraphRunResponse = ForkAgentGraphRunResponses[keyof ForkAgentGraphRunResponses];
+
 export type GetAgentGraphStepsData = {
     body?: never;
     path: {
@@ -29250,7 +31195,7 @@ export type CallbackOauthProviderCallbackGetData = {
         /**
          * Provider
          */
-        provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
+        provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence' | 'wazuh';
     };
     query?: {
         /**

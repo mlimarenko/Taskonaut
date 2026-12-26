@@ -6,7 +6,7 @@ import { decodeString } from "micromark-util-decode-string"
 import { CodeBlock } from "./code-block"
 import { MessageImage, MessageImageLink } from "./message-image"
 import { SkillMention } from "./skill-content"
-import { transcriptSkills, skillMentions, type SkillReference } from "./skill-mentions"
+import { skillMentions, type SkillReference } from "./skill-mentions"
 
 const SkillReferences = createContext<ReadonlyMap<string, SkillReference>>(new Map())
 
@@ -18,7 +18,7 @@ export function SkillMarkdownProvider({ messages, children }: {
     const selected = new Map<string, SkillReference>()
     for (const message of messages) {
       if (message.role !== "user") continue
-      for (const skill of transcriptSkills(message.content)) selected.set(skill.reference, skill)
+      for (const skill of skillMentions(message.content)) selected.set(skill.reference, skill)
     }
     return selected
   }, [messages])

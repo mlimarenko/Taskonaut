@@ -82,7 +82,7 @@ class YouTrackIssueScopeTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(f"Unexpected synthetic path {path}")
 
         transport = httpx.MockTransport(respond)
-        client_patch = patch("app.youtrack_tools.httpx.AsyncClient",
+        client_patch = patch("app.integrations.youtrack.httpx.AsyncClient",
                              side_effect=lambda **kw: original(transport=transport, **kw))
         client_patch.start()
         self.addCleanup(client_patch.stop)
@@ -567,7 +567,7 @@ class YouTrackIssueScopeTests(unittest.IsolatedAsyncioTestCase):
         from test_subworkflows import subworkflow_node, workspace_child
 
         from taskonaut.agent_graph_contracts import ExternalWait, PredicateWait, YouTrackIssueScope
-        from taskonaut.youtrack_issue_scope import compatible_issue_node
+        from taskonaut.integrations.youtrack_issue_scope import compatible_issue_node
 
         scope = YouTrackIssueScope(grant_id=self.selected.id, issue_id="ABC-123")
         wait = WaitNode(id="wait", label="Wait", wait={"kind": "question", "question": "Clarify?"},

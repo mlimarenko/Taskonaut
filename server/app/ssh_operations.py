@@ -5,8 +5,6 @@ operation result. Every remote invocation is a fixed argv built from validated
 fields, never an arbitrary local or remote shell string.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import os
@@ -214,7 +212,7 @@ class SSH:
             )
             return {"returncode": result.returncode, "stdout": result.stdout.decode("utf-8", "replace")}
         if action == "ssh_file_write":
-            path, content = str(payload["path"]), str(payload.get("content", ""))
+            remote_path, content = str(payload["path"]), str(payload.get("content", ""))
             encoded = content.encode("utf-8")
             desired_sha = hashlib.sha256(encoded).hexdigest()
 
@@ -227,7 +225,7 @@ class SSH:
             # Stage beside the destination so the replacement is atomic; mktemp
             # reserves a 0600 inode under a name no local account can predict,
             # and the target keeps its bytes until the copy is proven identical.
-            directory = posixpath.dirname(path)
+            directory = posixpath.dirname(remote_path)
             created = await transport().run(
                 target, ("mktemp", "--", f"{directory}/.taskonaut-XXXXXX"), stdin=None,
                 timeout=descriptor.timeout_seconds, max_bytes=descriptor.max_bytes,
@@ -267,14 +265,14 @@ class SSH:
                 ("chgrp", "The staged SSH write could not preserve the file group. The file is unchanged."),
             ):
                 preserved = await transport().run(
-                    target, (reference, f"--reference={path}", "--", staged), stdin=None,
+                    target, (reference, f"--reference={remote_path}", "--", staged), stdin=None,
                     timeout=descriptor.timeout_seconds, max_bytes=descriptor.max_bytes,
                 )
                 if preserved.returncode != 0:
                     await discard()
                     raise ConnectorError(message, code="provider_error", dispatched=True)
             replaced = await transport().run(
-                target, ("mv", "-f", "--", staged, path), stdin=None,
+                target, ("mv", "-f", "--", staged, remote_path), stdin=None,
                 timeout=descriptor.timeout_seconds, max_bytes=descriptor.max_bytes,
             )
             if replaced.returncode != 0:

@@ -5,8 +5,6 @@ records. Configuration accepts no such route: every active transport is the
 LiteLLM gateway.
 """
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import json
@@ -16,6 +14,8 @@ from typing import Literal, Self, get_args, get_origin
 
 from openai.types.shared import ReasoningEffort as SDKReasoningEffort
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+PRINTABLE_ASCII_PATTERN = r"^[!-~]+$"
 
 SUBSCRIPTION_BASE = "https://chatgpt.com/backend-api/codex"
 SUBSCRIPTION_GATEWAY_SCOPE = hashlib.sha256(SUBSCRIPTION_BASE.encode()).hexdigest()
@@ -33,7 +33,7 @@ class NativeModelWindow(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    model: str = Field(min_length=1, max_length=200, pattern=r"^[!-~]+$")
+    model: str = Field(min_length=1, max_length=200, pattern=PRINTABLE_ASCII_PATTERN)
     input_tokens: int = Field(gt=0, strict=True)
     output_tokens: int = Field(ge=0, strict=True)
     shared_context: bool = Field(default=False, strict=True)
@@ -81,10 +81,10 @@ class DecisionBound(BaseModel):
 
     gateway_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     key_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-    model: str = Field(min_length=1, max_length=200, pattern=r"^[!-~]+$")
+    model: str = Field(min_length=1, max_length=200, pattern=PRINTABLE_ASCII_PATTERN)
     # Exact provider model ID echoed in the response, when the gateway routes
     # under a provider-qualified ID such as `typesafe/jev-1.14.0`.
-    response_model: str | None = Field(default=None, min_length=1, max_length=200, pattern=r"^[!-~]+$")
+    response_model: str | None = Field(default=None, min_length=1, max_length=200, pattern=PRINTABLE_ASCII_PATTERN)
     max_output_tokens: int | None = Field(default=None, strict=True, ge=1, le=DECISION_OUTPUT_CEILING)
     max_input_tokens: int | None = Field(default=None, strict=True, ge=1024)
     evidence: str = Field(min_length=1, max_length=500)
@@ -113,8 +113,8 @@ class DecisionBound(BaseModel):
 class InferenceRoute(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    alias: str = Field(min_length=1, max_length=200, pattern=r"^[!-~]+$")
-    model: str = Field(min_length=1, max_length=200, pattern=r"^[!-~]+$")
+    alias: str = Field(min_length=1, max_length=200, pattern=PRINTABLE_ASCII_PATTERN)
+    model: str = Field(min_length=1, max_length=200, pattern=PRINTABLE_ASCII_PATTERN)
     transport: InferenceTransport
     account: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
     roles: tuple[str, ...] = Field(default=("admin", "member"), min_length=1, max_length=32)
@@ -127,11 +127,20 @@ class InferenceRoute(BaseModel):
     decision_bound: DecisionBound | None = None
     included_only: bool = Field(default=False, strict=True)
     native_window: NativeModelWindow | None = None
+    supports_images: bool = Field(default=False, strict=True)
+    thinking_enabled_by_default: bool = Field(default=False, strict=True)
+    supports_forced_tool_choice_with_thinking: bool = Field(default=True, strict=True)
+    send_reasoning_ids: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def complete(self) -> Self:
         if (self.transport == "openai_subscription") != (self.account is not None):
             raise ValueError("Only subscription routes require an explicit account.")
+        if any((
+            self.supports_images, self.thinking_enabled_by_default,
+            not self.supports_forced_tool_choice_with_thinking, self.send_reasoning_ids,
+        )) and (self.transport != "litellm" or self.protocol != "responses"):
+            raise ValueError("Only gateway Responses routes may declare response capabilities.")
         if not self.roles or any(not role or not role.isascii() or not role.isidentifier() for role in self.roles):
             raise ValueError("Routes require explicit valid roles.")
         for value in (self.label, self.provider):

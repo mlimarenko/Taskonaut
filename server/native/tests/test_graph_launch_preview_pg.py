@@ -100,8 +100,7 @@ class PrivateLaunchPreviewTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.store.database.close)
         self.initialize_source()
 
-        token = _operating_candidate.set({})
-        try:
+        with _operating_candidate.set({}):
             self.native_settings = Settings(
                 _env_file=None,
                 data_dir=Path(self.directory.name),
@@ -112,8 +111,6 @@ class PrivateLaunchPreviewTests(unittest.IsolatedAsyncioTestCase):
                 default_model=MODEL,
                 model_routes=[InferenceRoute(alias=MODEL, model=MODEL, transport="litellm")],
             )
-        finally:
-            _operating_candidate.reset(token)
         self.native_settings.provision_models((MODEL,))
         self.database = Database(self.native_settings, Security(Fernet.generate_key()))
         self.database.graphs.live_model_routes = None

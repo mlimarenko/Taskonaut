@@ -243,6 +243,8 @@ class PlanfixEventTemplateTests(unittest.TestCase):
         )
         dumped = legacy.model_dump(mode="json")
         self.assertNotIn("account", dumped["triggers"][0]["event"])
+        for optional_key in ("filters", "webhook_auth", "webhook_envelope"):
+            self.assertNotIn(optional_key, dumped["triggers"][0]["event"])
         planfix = Definition.model_validate({
             "name": "Ready task", "prompt": "Read the ready task.",
             "triggers": [{"id": "ready", "event": EVENT.model_dump(mode="json")}],
@@ -514,7 +516,7 @@ class PlanfixAdmissionTests(unittest.IsolatedAsyncioTestCase):
             execution=SimpleNamespace(tool=tool, recover_host_result=AsyncMock()),
         ))
         grants = [grant(), grant(grant_id=OTHER_GRANT)]
-        self.database.authorize_scope = AsyncMock(return_value=grants)
+        self.database._authorize_scope = AsyncMock(return_value=(grants, None, None))
         scope = RunScope(
             session_id="session", turn_id="turn", actor_id="actor", model="test",
             grants=grants, graph=binding,

@@ -63,6 +63,20 @@ product-owned immutable triggers and the single `taskonaut-baseline-v3` receipt
 in one transaction. The SDK then provisions its lazy stores and writes its own
 receipt.
 
+## Offline upgrade to Harness 1.0
+
+Finish all turns on the previous image before upgrading Pydantic AI 2.59.0
+and Harness 0.59.0 to 2.84.0 and 1.0.0. Use the normal stopped
+`standalone-upgrade` or drained `apply-upgrade` command. Startup and
+`--verify-only` never change the SDK receipt.
+
+The installer checks the prior receipt and database structure, then adds
+`agent_memory.write_metadata`, the memory path index and
+`step_persistence_instructions` in the same transaction as the updated SDK
+receipt. Existing messages and memories are not rewritten. If interrupted,
+keep the roles stopped and retry the same upgrade. An unknown version or
+changed structure is refused. Do not start the old SDK after the commit.
+
 ## Offline upgrade from native v2
 
 Only the maintenance commands can replace a `taskonaut-baseline-v2` receipt.

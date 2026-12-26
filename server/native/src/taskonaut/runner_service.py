@@ -1,6 +1,4 @@
 """Prepared runner command protocol. Ingress must be private and authenticated."""
-from __future__ import annotations
-
 import argparse
 import base64
 import codecs
@@ -47,6 +45,221 @@ from .runner_preparation import (
 
 MAX_OUTPUT = 32 * 1024 * 1024
 MAX_REQUEST = 1024 * 1024
+CACHE_ROOT = Path("/var/cache/taskonaut")
+CACHE_SUBDIRS = (
+    ("uv", "UV_CACHE_DIR"),
+    ("pip", "PIP_CACHE_DIR"),
+    ("npm", "npm_config_cache"),
+    ("pnpm", "PNPM_STORE_DIR"),
+    ("cargo", "CARGO_HOME"),
+)
+PREVIEW_MIN_PORT = 10000
+PREVIEW_MAX_PORT = 19999
+PREVIEW_DEFAULT_TTL = 600
+PREVIEW_MAX_TTL = 1800
+_FORBIDDEN_BIND_HOSTS = frozenset({"0.0.0.0", "::", "::0", "[::]", "*"})
+
+
+def _prepare_cache_env(cache_root: Path = CACHE_ROOT) -> dict[str, str]:
+    """Return warm package-cache env vars when cache_root is a safe writable dir."""
+    try:
+        info = os.lstat(cache_root)
+    except OSError:
+        return {}
+    if not stat.S_ISDIR(info.st_mode):
+        return {}
+    running_as_root = os.geteuid() == 0
+    writable_by_guest = (
+        (info.st_uid == 10000 and bool(info.st_mode & 0o200))
+        or (info.st_gid == 10000 and bool(info.st_mode & 0o020))
+        or bool(info.st_mode & 0o002)
+    )
+    if not writable_by_guest:
+        return {}
+    try:
+        root_fd = os.open(cache_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return {}
+    env: dict[str, str] = {}
+    try:
+        root_stat = os.fstat(root_fd)
+        if not stat.S_ISDIR(root_stat.st_mode):
+            return {}
+        for subdir, key in CACHE_SUBDIRS:
+            sub_fd: int | None = None
+            try:
+                try:
+                    sub_info = os.stat(subdir, dir_fd=root_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    os.mkdir(subdir, 0o755, dir_fd=root_fd)
+                    sub_fd = os.open(subdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+                    if running_as_root:
+                        os.fchown(sub_fd, 10000, 10000)
+                    os.fchmod(sub_fd, 0o755)
+                    sub_info = os.fstat(sub_fd)
+                if not stat.S_ISDIR(sub_info.st_mode):
+                    continue
+                if running_as_root and not (
+                    (sub_info.st_uid == 10000 and bool(sub_info.st_mode & 0o200))
+                    or (sub_info.st_gid == 10000 and bool(sub_info.st_mode & 0o020))
+                ):
+                    continue
+                env[key] = str(cache_root / subdir)
+            except OSError:
+                continue
+            finally:
+                if sub_fd is not None:
+                    os.close(sub_fd)
+    finally:
+        os.close(root_fd)
+    if env:
+        env["UV_LINK_MODE"] = "copy"
+    return env
+
+
+def _validate_preview_argv(argv: Any) -> list[str]:
+    if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or "\0" in x or not x for x in argv):
+        raise ValueError("Invalid preview command")
+    for idx, arg in enumerate(argv):
+        if arg in _FORBIDDEN_BIND_HOSTS:
+            raise ValueError("Preview must bind only to 127.0.0.1")
+        if "=" in arg:
+            flag, value = arg.split("=", 1)
+            if flag.lower() in {"--host", "-h", "--bind", "--hostname"} and value != "127.0.0.1":
+                raise ValueError("Preview must bind only to 127.0.0.1")
+        if arg.lower() in {"--host", "--bind", "--hostname"} and idx + 1 < len(argv) and argv[idx + 1] != "127.0.0.1":
+            raise ValueError("Preview must bind only to 127.0.0.1")
+    return list(argv)
+
+
+class PreviewManager:
+    """Single bounded localhost preview process for desktop runners."""
+
+    def __init__(self, workspace: Path, *, cache_root: Path = CACHE_ROOT, drop_privileges: bool | None = None):
+        self.workspace = workspace
+        self.cache_root = cache_root
+        self.drop_privileges = (os.geteuid() == 0) if drop_privileges is None else drop_privileges
+        self.lock = threading.RLock()
+        self.process: subprocess.Popen | None = None
+        self.preview_id: str | None = None
+        self.port: int | None = None
+        self.expires_at: float | None = None
+        self.timer: threading.Timer | None = None
+
+    def _clear_locked(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        self.process = None
+        self.preview_id = None
+        self.port = None
+        self.expires_at = None
+
+    def _terminate(self, process: subprocess.Popen) -> None:
+        if process.poll() is not None:
+            return
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            process.kill()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def _reap_if_match(self, preview_id: str) -> None:
+        with self.lock:
+            if self.preview_id != preview_id or self.process is None:
+                return
+            process = self.process
+            self._clear_locked()
+        self._terminate(process)
+
+    def start(self, body: dict[str, Any]) -> dict[str, Any]:
+        argv = _validate_preview_argv(body.get("command"))
+        port = body.get("port")
+        ttl_seconds = body.get("ttl_seconds", PREVIEW_DEFAULT_TTL)
+        if type(port) is not int or not PREVIEW_MIN_PORT <= port <= PREVIEW_MAX_PORT:
+            raise ValueError("Invalid preview port")
+        if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= PREVIEW_MAX_TTL:
+            raise ValueError("Invalid preview TTL")
+        with self.lock:
+            if self.process is not None:
+                if self.process.poll() is None:
+                    raise RuntimeError("Preview is already running")
+                self._clear_locked()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                except OSError as exc:
+                    raise RuntimeError(f"Preview port {port} is unavailable") from exc
+            preview_id = hashlib.sha256(os.urandom(16)).hexdigest()[:32]
+            expires_at = time.time() + ttl_seconds
+            prepared_env = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": "/home/taskonaut",
+                "LANG": "C.UTF-8",
+                "DISPLAY": ":99",
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/taskonaut-dbus",
+                "XDG_RUNTIME_DIR": "/tmp/taskonaut-xdg",
+                "NO_AT_BRIDGE": "0",
+                "GTK_A11Y": "always",
+                **_prepare_cache_env(self.cache_root),
+                "HOST": "127.0.0.1",
+                "HOSTNAME": "127.0.0.1",
+                "BIND_HOST": "127.0.0.1",
+                "PREVIEW_HOST": "127.0.0.1",
+                "PREVIEW_PORT": str(port),
+                "PORT": str(port),
+            }
+            command = [
+                "/bin/bash", "--noprofile", "--norc", "-p", "-c",
+                'cd -- "$1" || exit; shift; exec -- "$@"',
+                "taskonaut-preview", str(self.workspace), *argv,
+            ]
+            popen_kwargs: dict[str, Any] = {
+                "cwd": "/",
+                "env": prepared_env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "start_new_session": True,
+            }
+            if self.drop_privileges:
+                popen_kwargs.update({"user": 10000, "group": 10000, "extra_groups": ()})
+            process = subprocess.Popen(command, **popen_kwargs)
+            timer = threading.Timer(ttl_seconds, self._reap_if_match, args=(preview_id,))
+            timer.daemon = True
+            self.process = process
+            self.preview_id = preview_id
+            self.port = port
+            self.expires_at = expires_at
+            self.timer = timer
+            timer.start()
+            return {
+                "state": "running",
+                "preview_id": preview_id,
+                "host": "127.0.0.1",
+                "port": port,
+                "url": f"http://127.0.0.1:{port}",
+                "ttl_seconds": ttl_seconds,
+                "expires_at": expires_at,
+            }
+
+    def stop(self, preview_id: str | None = None) -> dict[str, Any]:
+        with self.lock:
+            if self.process is None:
+                self._clear_locked()
+                return {"state": "stopped", "stopped": False}
+            if preview_id is not None and preview_id != self.preview_id:
+                return {"state": "running", "stopped": False, "preview_id": self.preview_id}
+            process = self.process
+            stopped_id = self.preview_id
+            self._clear_locked()
+        self._terminate(process)
+        return {"state": "stopped", "stopped": True, "preview_id": stopped_id}
 
 
 class UnknownCommand(LookupError):
@@ -54,10 +267,21 @@ class UnknownCommand(LookupError):
 
 
 class Runtime:
-    def __init__(self, identity: RunnerIdentity, mode: str, root: Path, workspace: Path):
+    def __init__(
+        self,
+        identity: RunnerIdentity,
+        mode: str,
+        root: Path,
+        workspace: Path,
+        *,
+        cache_root: Path = CACHE_ROOT,
+        commands_dir: str = "commands",
+    ):
         if mode not in {"shell", "desktop"}:
             raise ValueError("Invalid mode")
         self.identity, self.mode, self.root, self.workspace = identity, mode, root, workspace
+        self.cache_root = cache_root
+        self.commands_dir = commands_dir
         self.lock = threading.RLock()
         self.processes: dict[str, subprocess.Popen] = {}
         self.monitoring: set[str] = set()
@@ -89,7 +313,7 @@ class Runtime:
             raise PermissionError("Runner identity mismatch")
         with self.lock:
             job = self._id(body)
-            directory = self.root / "commands" / job
+            directory = self.root / self.commands_dir / job
             receipt = directory / "receipt.json"
             if path == "/command":
                 argv, env, timeout = body.get("command"), body.get("env", {}), body.get("timeout")
@@ -132,6 +356,7 @@ class Runtime:
                 for name in ("stdout", "stderr"):
                     (directory / name).touch()
                 prepared_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/taskonaut", "LANG": "C.UTF-8"}
+                prepared_env.update(_prepare_cache_env(self.cache_root))
                 if self.mode == "desktop":
                     prepared_env.update({"DISPLAY": ":99", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/taskonaut-dbus",
                                          "XDG_RUNTIME_DIR": "/tmp/taskonaut-xdg", "NO_AT_BRIDGE": "0", "GTK_A11Y": "always"})
@@ -199,6 +424,35 @@ class Runtime:
                     stream.seek(offset)
                     result[name] = base64.b64encode(stream.read(128 * 1024)).decode()
             return result
+
+    def stop_all(self, timeout: float = 5.0) -> None:
+        with self.lock:
+            processes = list(self.processes.items())
+        for job, process in processes:
+            if process.poll() is not None:
+                continue
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=min(2.0, timeout))
+            except subprocess.TimeoutExpired:
+                pass
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                if not self.monitoring:
+                    break
+            threading.Event().wait(0.01)
+        with self.lock:
+            self.processes.clear()
+            self.monitoring.clear()
 
     def _stop(self, job: str) -> None:
         with self.lock:
@@ -537,8 +791,9 @@ def desktop_guest() -> None:
 class DesktopLifecycle:
     """Explicit, journal-fenced desktop startup for one prepared assignment."""
 
-    def __init__(self, slot: PreparedRunnerSlot, root: Path, home: Path, *, launcher=None):
+    def __init__(self, slot: PreparedRunnerSlot, root: Path, home: Path, *, launcher=None, mode: str = "desktop"):
         self.slot, self.root, self.home = slot, root, home
+        self.mode = mode
         self.launcher = launcher or self._launch
         self.process = None
         self.lock = threading.RLock()
@@ -572,7 +827,7 @@ class DesktopLifecycle:
                     [sys.executable, "-I", "-c", code, "create" if create else "resume"],
                     env=env, user=10000, group=10000, extra_groups=(), start_new_session=True,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - propagate every launch failure to the waiting thread
                 launched.set_exception(exc)
                 return
             launched.set_result(process)
@@ -720,7 +975,10 @@ class DesktopLifecycle:
                 if _private(receipt_path) != _encoded(self._profile_receipt(request.identity)):
                     raise PermissionError("Desktop profile provenance mismatch")
             else:
-                if set(os.listdir(self.home)) != {MARKER} or os.path.lexists(self.root / "desktop-profile-intent.json"):
+                if self.mode == "unified":
+                    if os.path.lexists(self.root / "desktop-profile-intent.json"):
+                        raise PermissionError("Desktop home is not virgin")
+                elif set(os.listdir(self.home)) != {MARKER} or os.path.lexists(self.root / "desktop-profile-intent.json"):
                     raise PermissionError("Desktop home is not virgin")
                 _create(self.root / "desktop-profile-intent.json", _encoded({
                     "version": 1, "slot_digest": slot_digest(self.slot), "identity_digest": identity_digest(request.identity),
@@ -832,23 +1090,44 @@ class SlotRuntime:
         self.root, self.workspace = root, workspace
         self.lock = threading.RLock()
         self.runtime: Runtime | None = None
+        self.shell_runtime: Runtime | None = None
+        self.desktop_runtime: Runtime | None = None
         self.draining = False
-        self.desktop = DesktopLifecycle(slot, root, home) if mode == "desktop" else None
+        self.desktop = DesktopLifecycle(slot, root, home, mode=mode) if mode in {"desktop", "unified"} else None
+        self.preview = PreviewManager(workspace) if mode in {"desktop", "unified"} else None
         self._refresh()
+
+    def _active_runtimes(self) -> tuple[Runtime, ...]:
+        items: list[Runtime] = []
+        for candidate in (self.shell_runtime, self.desktop_runtime, self.runtime):
+            if candidate is not None and candidate not in items:
+                items.append(candidate)
+        return tuple(items)
 
     def _refresh(self) -> Runtime | None:
         identity = self.assignment.load()
         if identity is not None:
-            if self.runtime is None:
+            if self.mode == "unified":
+                if self.shell_runtime is None or self.desktop_runtime is None:
+                    self.shell_runtime = Runtime(
+                        identity, "shell", self.root, self.workspace, commands_dir="shell-commands",
+                    )
+                    self.desktop_runtime = Runtime(
+                        identity, "desktop", self.root, self.workspace, commands_dir="desktop-commands",
+                    )
+                    self.runtime = self.shell_runtime
+                elif self.shell_runtime.identity != identity or self.desktop_runtime.identity != identity:
+                    raise PermissionError("Retained assignment changed")
+            elif self.runtime is None:
                 self.runtime = Runtime(identity, self.mode, self.root, self.workspace)
             elif self.runtime.identity != identity:
                 raise PermissionError("Retained assignment changed")
-        elif self.runtime is not None:
+        elif self.runtime is not None or self.shell_runtime is not None or self.desktop_runtime is not None:
             raise PermissionError("Retained assignment disappeared")
         return self.runtime
 
     def expected_digest(self, path: str) -> str:
-        if path in {"/assignment", "/assignment/read"}:
+        if path in {"/assignment", "/assignment/read", "/reset"}:
             return slot_digest(self.slot)
         with self.lock:
             runtime = self._refresh()
@@ -856,10 +1135,40 @@ class SlotRuntime:
                 raise ValueError("Slot is unassigned")
             return identity_digest(runtime.identity)
 
+    def reset(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Stop all workload processes, fence UID 10000, wipe slot state, and return unassigned."""
+        with self.lock:
+            if self.draining:
+                raise PermissionError("Runner is draining")
+            if body:
+                if "slot" in body and PreparedRunnerSlot.model_validate(body["slot"]) != self.slot:
+                    raise PermissionError("Reset slot does not match configured slot")
+                reservation = body.get("reservation_id")
+                if reservation is not None and (
+                    not isinstance(reservation, str) or not re.fullmatch(r"[0-9a-f]{64}", reservation)
+                ):
+                    raise ValueError("Invalid reservation ID")
+            if self.preview is not None:
+                self.preview.stop()
+            for runtime in self._active_runtimes():
+                runtime.stop_all()
+            if self.desktop is not None:
+                self.desktop.close()
+            fence_guest_processes(uid=10000)
+            result = self.assignment.reset()
+            self.runtime = None
+            self.shell_runtime = None
+            self.desktop_runtime = None
+            if self.desktop is not None:
+                self.desktop.process = None
+            return result
+
     def dispatch(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             if self.draining:
                 raise PermissionError("Runner is draining")
+            if path == "/reset":
+                return self.reset(body)
             if path in {"/assignment", "/assignment/read"}:
                 result = self.assignment.access(body, create=path == "/assignment")
                 self._refresh()
@@ -867,6 +1176,8 @@ class SlotRuntime:
             runtime = self._refresh()
             if runtime is None:
                 raise PermissionError("Slot is unassigned")
+            if path == "/health" and self.mode == "unified":
+                return {**runtime.identity.model_dump(), "mode": "unified", "status": "ready", "protocol": 2}
             if path in {"/desktop/start", "/desktop/read"}:
                 if self.desktop is None:
                     raise ValueError("Desktop is unavailable")
@@ -878,6 +1189,31 @@ class SlotRuntime:
                 if observation.start_id not in (None, request.start_id):
                     raise PermissionError("Desktop start identity mismatch")
                 return observation.model_dump()
+            if path in {"/preview/start", "/preview/stop"}:
+                if self.preview is None:
+                    raise ValueError("Preview is unavailable")
+                if self.mode != "unified" and self.desktop is not None and self.desktop.observe().status != "ready":
+                    raise PermissionError("Desktop is not ready")
+                allowed_modes = {"shell", "desktop", "unified"} if self.mode == "unified" else {self.mode}
+                if body.get("identity") != runtime.identity.model_dump() or body.get("mode") not in allowed_modes:
+                    raise PermissionError("Runner identity mismatch")
+                if path == "/preview/start":
+                    return self.preview.start(body)
+                preview_id = body.get("preview_id")
+                if preview_id is not None and (not isinstance(preview_id, str) or not preview_id):
+                    raise ValueError("Invalid preview identity")
+                return self.preview.stop(preview_id)
+            if self.mode == "unified":
+                req_mode = body.get("mode")
+                if req_mode == "shell":
+                    assert self.shell_runtime is not None
+                    return self.shell_runtime.dispatch(path, body)
+                if req_mode == "desktop":
+                    if self.desktop is not None and self.desktop.observe().status != "ready":
+                        raise PermissionError("Desktop is not ready")
+                    assert self.desktop_runtime is not None
+                    return self.desktop_runtime.dispatch(path, body)
+                raise PermissionError("Runner mode mismatch")
             if self.desktop is not None and path != "/health" and self.desktop.observe().status != "ready":
                 raise PermissionError("Desktop is not ready")
             return runtime.dispatch(path, body)
@@ -955,17 +1291,74 @@ def fence_private_namespace(wait_monitors: Callable[[], None]) -> None:
         threading.Event().wait(.01)
 
 
+def fence_guest_processes(uid: int = 10000, timeout: float = 10.0) -> None:
+    """Kill and wait for every non-supervisor process running under guest UID."""
+    self_pid = os.getpid()
+    deadline = time.monotonic() + timeout
+    while True:
+        surviving: list[int] = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in (1, self_pid):
+                continue
+            try:
+                status_text = (entry / "status").read_text()
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            state = ""
+            uids: set[int] = set()
+            for line in status_text.splitlines():
+                if line.startswith("State:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        state = parts[1]
+                elif line.startswith("Uid:"):
+                    for token in line.split()[1:4]:
+                        try:
+                            uids.add(int(token))
+                        except ValueError:
+                            pass
+            if uid not in uids or state == "Z":
+                continue
+            surviving.append(pid)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        while True:
+            try:
+                child, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if child == 0:
+                break
+        if not surviving:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Guest UID {uid} processes survived reset fence")
+        threading.Event().wait(0.01)
+
+
 def shutdown_desktop(runtime: SlotRuntime, server: ThreadingHTTPServer) -> None:
     runtime.begin_draining()
+    if runtime.preview is not None:
+        runtime.preview.stop()
     server.server_close()
     identity = runtime.drain()
     deadline = time.monotonic() + 5
 
     def wait_monitors() -> None:
-        while runtime.runtime is not None:
-            with runtime.runtime.lock:
-                if not runtime.runtime.monitoring:
-                    break
+        while True:
+            active = False
+            for candidate in runtime._active_runtimes():
+                with candidate.lock:
+                    if candidate.monitoring:
+                        active = True
+                        break
+            if not active:
+                break
             if time.monotonic() >= deadline:
                 raise TimeoutError("Desktop command monitors did not drain")
             threading.Event().wait(.01)
@@ -978,7 +1371,7 @@ def shutdown_desktop(runtime: SlotRuntime, server: ThreadingHTTPServer) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", required=True, choices=("shell", "desktop"))
+    parser.add_argument("--mode", required=True, choices=("shell", "desktop", "unified"))
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit("Runner supervisor requires container UID 0")
@@ -987,7 +1380,7 @@ def main() -> None:
     authority = RunnerAuthority.load(Path("/etc/taskonaut/runner-authority.json"))
     root = Path("/var/lib/taskonaut-runtime")
     if slot is not None:
-        if args.mode == "desktop":
+        if args.mode in {"desktop", "unified"}:
             require_private_pid1()
             if any(path.name.isdigit() and path.name != "1" for path in Path("/proc").iterdir()):
                 raise PermissionError("Desktop namespace must initially contain only its supervisor")
@@ -996,7 +1389,7 @@ def main() -> None:
         runtime = SlotRuntime(slot, root, Path("/workspace"), Path("/home/taskonaut"), Path("/downloads"), mode=args.mode)
     else:
         assert identity is not None
-        if args.mode == "desktop":
+        if args.mode in {"desktop", "unified"}:
             raise ValueError("Desktop requires prepared storage and explicit assignment")
         require_journal(root, identity.storage_id)
         runtime = Runtime(identity, args.mode, root, Path("/workspace"))
@@ -1023,8 +1416,8 @@ def make_server(runtime: Runtime | SlotRuntime, authority: RunnerAuthority, addr
                 if len(auth) != 1 or len(identities) != 1 or not auth[0].startswith("Bearer "):
                     raise ValueError("Invalid authorization headers")
                 self.auth_expiry = authority.verify(auth[0][7:])
-                if isinstance(runtime, Runtime) and self.path in {"/assignment", "/assignment/read"}:
-                    raise ValueError("Bound runners have no assignment endpoint")
+                if isinstance(runtime, Runtime) and self.path in {"/assignment", "/assignment/read", "/reset"}:
+                    raise ValueError("Bound runners have no assignment or reset endpoint")
                 expected_identity = runtime.expected_digest(self.path) if isinstance(runtime, SlotRuntime) else identity_digest(runtime.identity)
                 if not hmac.compare_digest(identities[0].encode(), expected_identity.encode()):
                     raise ValueError("Runner identity mismatch")
@@ -1063,7 +1456,7 @@ def make_server(runtime: Runtime | SlotRuntime, authority: RunnerAuthority, addr
             if not self.authenticated():
                 return
             ports = {"/desktop/stream/control": 5900, "/desktop/stream/view": 5901}
-            if runtime.mode != "desktop" or self.path not in ports:
+            if runtime.mode not in {"desktop", "unified"} or self.path not in ports:
                 self.send_error(404)
                 return
             if (not isinstance(runtime, SlotRuntime) or runtime.desktop is None

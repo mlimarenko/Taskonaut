@@ -1,7 +1,5 @@
 """Readable route capabilities, separate from account entitlement and execution authority."""
 
-from __future__ import annotations
-
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -60,13 +58,6 @@ _OPENAI_MODELS: dict[str, tuple[str, tuple[ReasoningEffort, ...], ReasoningEffor
 }
 
 
-def is_deepseek_flash_responses(route: InferenceRoute) -> bool:
-    return (
-        route.transport == "litellm" and route.protocol == "responses"
-        and route.model.removeprefix("deepseek/") == "deepseek-flash"
-    )
-
-
 def describe_model(route: InferenceRoute) -> ModelDescriptor:
     known = _OPENAI_MODELS.get(route.model) if route.transport == "openai_subscription" else None
     if known:
@@ -105,6 +96,6 @@ def validate_selection(
             raise ValueError("The selected model does not support this reasoning effort.")
     elif selection.effort is not None and selection.effort not in describe_model(route).supported_efforts:
         raise ValueError("The selected model does not support this reasoning effort.")
-    if (requires_forced_tool_choice and is_deepseek_flash_responses(route)
+    if (requires_forced_tool_choice and not route.supports_forced_tool_choice_with_thinking
             and selection.effort != ReasoningEffort.NONE):
-        raise ValueError("DeepSeek Flash requires explicit reasoning effort 'none' for a forced tool choice.")
+        raise ValueError("The route requires explicit reasoning effort 'none' for a forced tool choice.")

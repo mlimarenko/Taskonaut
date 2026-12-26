@@ -1,35 +1,33 @@
 """Versioned lazy startup around the pinned SDK's native workspace lifecycle."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re
 from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import replace
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 import anyio
-from pydantic import TypeAdapter
 from pydantic_ai import RunContext
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, WrapperCapability
 from pydantic_ai.capabilities.abstract import WrapRunHandler
+from pydantic_ai.durable_exec.temporal import TemporalDurability
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import AgentStreamEvent, ToolCallPart
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
-from pydantic_ai_harness import Coder, RepoContext, Shell
+from pydantic_ai_harness import AnnounceWorkingDirectory, Coder, FileSystem, RepoContext, Shell
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from temporalio import workflow
 
-from .contracts import NativeToolInvocation, RunScope
+from .contracts import WORKSPACE_REF, NativeToolInvocation, RunScope
 from .database import Database
 from .delegation import delegation_mode
 from .effects import EffectReceipts
-from .live_events import StreamReplayDurability, public_workflow_event, publish_workflow_event
+from .live_events import public_workflow_event, publish_workflow_event
 from .models import Event
 from .shell_recovery import RecoveringShell
 
@@ -37,8 +35,8 @@ COMPUTER_TOOLS = frozenset({
     "shell", "read_file", "write_file", "edit_file", "list_files", "grep",
     "save_artifact", "attachment_copy", "browser_open", "browser_read", "browser_action",
     "browser_assert", "desktop_read", "desktop_action", "credentials_run", "delegate_task", "github_checkout",
+    "code_outline", "code_find_references", "code_diagnostics", "code_impact",
 })
-ProjectInstructions = Callable[[RunContext[RunScope]], Awaitable[str]]
 PublishWorkspace = Callable[[RunScope, dict[str, Any]], Awaitable[None]]
 RETAINED_PROVIDERS = frozenset({"modal", "lambda", "docker"})
 
@@ -84,7 +82,7 @@ class OnDemandAcquisition(WrapperCapability[RunScope]):
         return await self.wrapped.wrap_run(ctx, handler=handler)
 
 
-class OnDemandDurability(StreamReplayDurability):
+class OnDemandDurability(TemporalDurability[RunScope]):
     async def wrap_run(
         self, ctx: RunContext[RunScope], *, handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
@@ -131,26 +129,6 @@ class OnDemandDurability(StreamReplayDurability):
         if result is None or len(matches) != 1:
             raise TypeError("Review the pinned SDK workspace startup contract before upgrading.")
         return result
-
-
-class OnDemandProjectInstructions(WrapperCapability[RunScope]):
-    async def for_run(self, ctx: RunContext[RunScope]) -> AbstractCapability[RunScope]:
-        return await super().for_run(ctx)
-
-    def get_instructions(self) -> list[str | ProjectInstructions]:
-        instructions = self.wrapped.get_instructions()
-        if (
-            not isinstance(instructions, list) or len(instructions) != 2
-            or not isinstance(instructions[0], str) or not callable(instructions[1])
-        ):
-            raise TypeError("Review the pinned Coder project-instruction contract before upgrading.")
-        project = cast(ProjectInstructions, instructions[1])
-
-        async def when_available(ctx: RunContext[RunScope]) -> str:
-            return await project(ctx) if ctx.workspace.ref is not None and not retained(ctx.workspace.ref) else ""
-
-        return [instructions[0], when_available]
-
 
 
 class PrepareComputer(Protocol):
@@ -228,7 +206,7 @@ class OnDemandRepository(WrapperCapability[RunScope]):
                 reference = ctx.workspace.ref
                 if reference is None:
                     raise RuntimeError("Computer acquisition returned no durable workspace reference.")
-                await self.publish(ctx.deps, TypeAdapter(WorkspaceRef).dump_python(reference, mode="json"))
+                await self.publish(ctx.deps, WORKSPACE_REF.dump_python(reference, mode="json"))
                 if not isinstance(self.wrapped, RepoContext):
                     raise TypeError("The native repository context capability changed.")
                 await self.wrapped.before_run(ctx)
@@ -250,18 +228,32 @@ class OnDemandRepository(WrapperCapability[RunScope]):
         return args
 
 
+class OnDemandDirectory(WrapperCapability[RunScope]):
+    async def for_run(self, ctx: RunContext[RunScope]) -> AbstractCapability[RunScope]:
+        bound = await super().for_run(ctx)
+        if ctx.workspace.ref is not None and not retained(ctx.workspace.ref):
+            return bound
+        # Shell and FileSystem add a prompt-time directory probe before any tool is authorized.
+        result = bound.visit_and_replace(lambda cap: None if isinstance(cap, AnnounceWorkingDirectory) else cap)
+        if result is None:
+            raise TypeError("The native computer capability is unavailable.")
+        return result
+
+
 def on_demand_coder(publish: PublishWorkspace, database: Database,
                     prepare: PrepareComputer | None = None) -> AbstractCapability[RunScope]:
     def replace(capability: AbstractCapability[RunScope]) -> AbstractCapability[RunScope]:
         if isinstance(capability, RepoContext):
             return OnDemandRepository(capability, publish, prepare=prepare)
-        if capability.id == "coder_instructions":
-            return OnDemandProjectInstructions(capability)
         if isinstance(capability, Shell):
-            return RecoveringShell(capability, database)
+            return OnDemandDirectory(RecoveringShell(capability, database))
+        if isinstance(capability, FileSystem):
+            return OnDemandDirectory(capability)
         return capability
 
-    result = Coder[RunScope]().visit_and_replace(replace)
+    # StartupSkills owns discovery. Leave strictness as registered so the
+    # SDK presents exactly the definition pinned at graph publication.
+    result = Coder[RunScope](skills=False, strict=None).visit_and_replace(replace)
     if result is None:
         raise TypeError("The native Coder capability is unavailable.")
     return result

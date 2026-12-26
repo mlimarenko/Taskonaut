@@ -65,7 +65,7 @@ class ContextManifest(BaseModel):
     status: Literal["complete", "partial", "blocked"]
 
     @model_validator(mode="after")
-    def consistent_facets(self) -> "ContextManifest":
+    def consistent_facets(self) -> ContextManifest:
         requirements = {facet.name: facet for facet in self.requirements.facets}
         names = [item.facet for item in self.evidence] + [gap.facet for gap in self.gaps]
         if len(names) != len(set(names)) or set(names) != set(requirements):

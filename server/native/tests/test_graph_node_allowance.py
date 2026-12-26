@@ -145,7 +145,9 @@ class GraphNodeAllowanceTests(unittest.IsolatedAsyncioTestCase):
     def database(self, node, *, product=False):
         database = type("Database", (), {})()
         database.sessions = self.sessions
+        database.settings = SimpleNamespace(included_routes=())
         database.authorize_scope = AsyncMock()
+        database._authorize_scope = AsyncMock(return_value=([], None, None))
         database.product_mode = "existing" if product else "standalone"
         graphs = AgentGraphs(database)
         graphs.authorize = AsyncMock(return_value=node)
@@ -345,6 +347,48 @@ class GraphNodeAllowanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(binding, NodeRequestAllowance)
         self.assertEqual((binding.used, binding.limit, binding.remaining), (1, 3, 2))
 
+    async def test_included_reminder_changes_only_the_request_tail(self):
+        database = self.database(self.node(limit=2))
+        database.settings.included_routes = (SimpleNamespace(alias="test"),)
+        policy = NodePolicy(database)
+        wire = []
+
+        def gateway(request):
+            wire.append(json.loads(request.content))
+            return httpx2.Response(200, json={
+                "id": "response", "object": "response", "model": "fixture", "created_at": 1,
+                "status": "completed", "output": [{
+                    "type": "function_call", "name": "read_file" if len(wire) == 1 else "final_result",
+                    "call_id": f"call_{len(wire)}", "id": f"fc_{len(wire)}", "status": "completed",
+                    "arguments": '{}' if len(wire) == 1 else '{"outcome":"done","summary":"ok","data":{}}',
+                }], "usage": {"input_tokens": 2, "output_tokens": 2, "total_tokens": 4},
+            })
+
+        async def read_file() -> str:
+            await self.add_usage("first")
+            return "receipt"
+
+        client = AsyncOpenAI(
+            api_key="fixture", base_url="https://fixture.invalid/v1", max_retries=0,
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(gateway)),
+        )
+        self.addAsyncCleanup(client.close)
+        model = OpenAIResponsesModel("fixture", provider=OpenAIProvider(openai_client=client))
+        agent = Agent(model, deps_type=RunScope, output_type=NodeResult, instructions="Stable policy.",
+                      tools=[read_file], capabilities=[policy])
+        result = await agent.run("fixture", deps=self.scope(), metadata={"fixture": True})
+        first, last = wire
+        self.assertEqual(first["instructions"], "Stable policy.")
+        self.assertEqual(first["instructions"], last["instructions"])
+        self.assertEqual(first["input"][:-1], last["input"][:len(first["input"]) - 1])
+        for remaining, body in ((2, first), (1, last)):
+            self.assertEqual(body["input"][-1]["role"], "system")
+            self.assertIn(f"{remaining} of 2 inference requests", body["input"][-1]["content"])
+        self.assertEqual([tool["name"] for tool in last["tools"]], ["final_result"])
+        self.assertIn("last authorized", last["input"][-1]["content"])
+        self.assertNotIn("2 of 2 inference requests", str(last))
+        self.assertNotIn("inference requests remaining", str(result.all_messages()))
+
     async def test_product_last_request_fences_sdk_execution_table_on_the_wire(self):
         async with self.sessions.begin() as db:
             db.add(AgentGraphAdmission(
@@ -495,6 +539,145 @@ class GraphNodeAllowanceTests(unittest.IsolatedAsyncioTestCase):
             ctx, call=call, tool_def=definition, args={"path": "README.md"},
         )
         self.assertEqual(events, ["reserve", "computer"])
+
+    async def test_correct_handoff_before_dispatch_without_replaying_tools(self):
+        from app.capabilities import descriptor_for
+        from pydantic_ai.exceptions import UnexpectedModelBehavior
+        from pydantic_ai.messages import ModelResponse, ToolReturnPart
+        from pydantic_ai.models.function import FunctionModel
+        from temporalio.exceptions import ApplicationError
+
+        from taskonaut.agent_graph_contracts import (
+            AgentEdge,
+            AgentGraphDefinition,
+            ConditionNode,
+            DeterministicNode,
+            ExclusiveReferenceBinding,
+            ReferenceBinding,
+            graph_result_output,
+        )
+        from taskonaut.failure_diagnostics import exhausted_output_error, output_failure_notice
+
+        source = self.node(limit=40).model_copy(update={"outputs": ("edits",)})
+        ref = ReferenceBinding(node_id=source.id, field="edits")
+        gate = ConditionNode(id="gate", label="Gate", predicate="len(items) > 0", inputs={"items": ref},
+                             outcomes=("true", "false", "missing", "error"))
+        target = DeterministicNode(
+            id="publish", label="Publish", operation="gitlab_create_commit", grant_id="grant",
+            outcomes=("success",), inputs={
+                "actions": ExclusiveReferenceBinding(kind="exclusive_reference", sources=(
+                    ref, ReferenceBinding(node_id="other", field="edits"),
+                )),
+                "project_id": {"kind": "literal", "value": "1"},
+                "start_sha": {"kind": "literal", "value": "b" * 40},
+                "commit_message": {"kind": "literal", "value": "Update"},
+            },
+        )
+        graph = AgentGraphDefinition.model_construct(
+            nodes=(source, gate, target), edges=(
+                AgentEdge(id="a", source_node_id=source.id, on_outcome="done", target_node_id=gate.id),
+                AgentEdge(id="b", source_node_id=gate.id, on_outcome="true", target_node_id=target.id),
+            ),
+        )
+        database = self.database(source)
+        graphs = database.graphs
+        graphs.definition_for = AsyncMock(return_value=(None, graph, {}))
+        graphs.node_prompt = AsyncMock(return_value="fixture")
+        graphs.previous_outputs = AsyncMock(return_value={})
+        graphs.execute_deterministic = AsyncMock()
+        calls = []
+
+        def read_file() -> str:
+            calls.append("read")
+            return "source"
+
+        def edits(length):
+            items = [{"action": "create", "file_path": f"src/{i}.rs", "content": "private body"}
+                     for i in range(13)]
+            items[11] = {"action": "update", "file_path": "src/router.rs", "replace_exact": {
+                "start_line": 748, "end_line": 748, "range_sha256": "c" * 64,
+                "file_sha256": "a" * length, "replacement": "private replacement",
+            }}
+            return items
+
+        attempts = []
+
+        def model(messages, info):
+            attempts.append(1)
+            if len(attempts) == 1:
+                return ModelResponse(parts=[ToolCallPart("read_file", {})])
+            if len(attempts) > 2:
+                feedback = next(part.content for part in messages[-1].parts if isinstance(part, ToolReturnPart))
+                self.assertIn("actions[11].replace_exact.file_sha256", feedback)
+                self.assertIn("src/router.rs:748", feedback)
+                self.assertIn("expected 64 characters (lowercase hex), got 40", feedback)
+                self.assertNotIn("private", feedback)
+                self.assertNotIn("a" * 40, feedback)
+                self.assertEqual(info.function_tools, [])
+            return ModelResponse(parts=[ToolCallPart("final_result", {
+                "outcome": "done", "summary": "Ready.", "data": {"edits": edits(64 if fix and len(attempts) > 2 else 40)},
+            })])
+
+        policy = NodePolicy(database)
+        policy.permitted_tools = AsyncMock(return_value=[True])
+        policy.permitted_tool = AsyncMock(return_value=True)
+        agent = Agent(FunctionModel(model), tools=[read_file], capabilities=[ConnectionToolSearch(), policy],
+                      deps_type=RunScope, output_type=graph_result_output(source, ()), retries=2)
+        fix = True
+        result = await agent.run("fixture", deps=self.scope(), metadata={"fixture": True})
+        self.assertEqual(result.output.data["edits"], edits(64))
+        self.assertEqual((len(attempts), calls), (3, ["read"]))
+        args = graphs.resolve_inputs(target, {source.id: result.output.data}, "", graph)
+        descriptor_for(target.operation).schema.model_validate(args)
+        attempts.clear()
+        fix = False
+        with self.assertRaises(UnexpectedModelBehavior) as failure:
+            await agent.run("fixture", deps=self.scope(), metadata={"fixture": True})
+        diagnostic = exhausted_output_error(failure.exception)
+        self.assertIsInstance(diagnostic, ApplicationError)
+        transported = ApplicationError("untrusted", *diagnostic.details, type=diagnostic.type)
+        self.assertIn("src/router.rs:748", output_failure_notice(transported))
+        self.assertNotIn("private", output_failure_notice(transported))
+        self.assertEqual((len(attempts), calls), (4, ["read", "read"]))
+        graphs.execute_deterministic.assert_not_awaited()
+
+        invalid = edits(64)
+        invalid[11]["file_path"] = "../private\npath"
+        invalid[11]["replace_exact"]["range_sha256"] = "Z" * 64
+        proposal = NodeResult(outcome="done", summary="Ready.", data={"edits": invalid})
+        async with self.sessions() as db:
+            issue = await graphs.check_handoff(db, self.scope(), source, proposal)
+            self.assertIn("actions[11].replace_exact.range_sha256", issue.notice())
+            self.assertNotIn("private", issue.notice())
+            skipped = proposal.model_copy(update={"outcome": "blocked"})
+            self.assertIsNone(await graphs.check_handoff(db, self.scope(), source, skipped))
+            empty = proposal.model_copy(update={"data": {"edits": []}})
+            self.assertIsNone(await graphs.check_handoff(db, self.scope(), source, empty))
+            with self.subTest("a failed scalar export does not reach the connector"):
+                failed_gate = gate.model_copy(update={"outputs": ("items",)})
+                graphs.definition_for.return_value = (None, graph.model_copy(update={
+                    "nodes": (source, failed_gate, target),
+                }), {})
+                self.assertIsNone(await graphs.check_handoff(db, self.scope(), source, proposal))
+            with self.subTest("the connector consumes the condition's exported scalar"):
+                exported = gate.model_copy(update={
+                    "inputs": {**gate.inputs, "project": target.inputs["project_id"]}, "outputs": ("project",),
+                })
+                downstream = target.model_copy(update={"inputs": {
+                    **target.inputs, "project_id": ReferenceBinding(node_id=gate.id, field="project"),
+                }})
+                graphs.definition_for.return_value = (None, graph.model_copy(update={
+                    "nodes": (source, exported, downstream),
+                }), {})
+                issue = await graphs.check_handoff(db, self.scope(), source, proposal)
+                self.assertIsNotNone(issue)
+                self.assertEqual(issue.issue.field, "actions[11].replace_exact.range_sha256")
+        with patch("taskonaut.agent_graph_runtime.workflow.in_workflow", return_value=True), \
+                patch("taskonaut.agent_graph_runtime.workflow.patched", return_value=False), \
+                patch.object(policy, "binding", AsyncMock(return_value=source)) as binding:
+            ctx = self.ctx(self.scope())
+            self.assertIs(await policy.after_output_validate(ctx, output_context=None, output=proposal), proposal)
+            binding.assert_awaited_once_with(ctx.deps)
 
     async def test_last_request_without_run_metadata_fails_closed(self):
         await self.add_usage("used-1")

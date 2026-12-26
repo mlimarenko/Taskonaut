@@ -74,29 +74,9 @@ class ConnectionPolicy(BaseModel):
         if operation == "slack_search" and self.product is not None and self.product.get("access") == "bot":
             return False
         from app.capabilities import descriptor_for
-        from app.mcp_tools import MCP_OPERATIONS
-        from app.youtrack_tools import ACCOUNT_WRITE_OPERATIONS, PROJECT_WRITE_OPERATIONS, WORK_OPERATIONS
+        from app.integrations.catalog import grant_allows
 
-        product = self.product or {}
-        if operation == MCP_OPERATIONS["ironrag"] and product.get("account_scope") != "full":
-            return False
-        if operation in PROJECT_WRITE_OPERATIONS:
-            shared = product.get("account_scope") == "full" and "project_id" not in product
-            if (shared or operation in WORK_OPERATIONS) and product.get("claim") is not True:
-                return False
-            if product.get("write") is not True or (
-                not shared and (not product.get("project_id") or product.get("account_scope"))
-            ):
-                return False
-        elif operation == "youtrack_issue_comment":
-            if product.get("account_scope") == "full":
-                pass  # The existing account-wide consent is unchanged.
-            elif (product.get("write") is True and product.get("project_id")
-                  and not product.get("account_scope")):
-                pass  # The host binds this comment to the confirmed tracker issue.
-            else:
-                return False
-        elif operation in ACCOUNT_WRITE_OPERATIONS and product.get("account_scope") != "full":
+        if not grant_allows(operation, self.product or {}):
             return False
         desc = descriptor_for(operation)
         if desc is not None:
@@ -119,7 +99,7 @@ class ConnectionPolicy(BaseModel):
             case _:
                 assert_never(requirement)
 
-    def permits_connector(self, descriptor: "CapabilityDescriptor", *, kind: str, read_only: bool) -> bool:
+    def permits_connector(self, descriptor: CapabilityDescriptor, *, kind: str, read_only: bool) -> bool:
         from app.mcp_tools import toolbox_operation
 
         if kind == "toolbox" and descriptor.operation != toolbox_operation(read_only):

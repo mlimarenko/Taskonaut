@@ -10,15 +10,32 @@ import hashlib
 import inspect
 import json
 import unittest
-from types import SimpleNamespace
+from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from app.gitlab import GitLab
 from app.connector_errors import ConnectorError
+from app.integrations.gitlab import GitLab
+from fastapi import HTTPException
+from native.tests.test_reviewed_merge import (
+    HEAD,
+    MERGE,
+    TARGET_BRANCH,
+    UPDATED,
+    ReviewedDelivery,
+    SyntheticGitLab,
+)
 from sqlalchemy import select
-from taskonaut.acceptance_service import AcceptanceService, provider_checks
-from taskonaut.acceptance_service import ReviewOpinion
+
+from taskonaut.acceptance import (
+    AcceptancePolicy,
+    Candidate,
+    MergeReceipt,
+    ReviewerIdentity,
+    ReviewReceipt,
+    evaluate_acceptance,
+)
 from taskonaut.acceptance_contracts import (
     AdvisoryCIPolicy,
     DefaultBranchPushPolicy,
@@ -27,21 +44,17 @@ from taskonaut.acceptance_contracts import (
     DeliverySubject,
     ExternalDecisionPolicy,
 )
-from taskonaut.acceptance import (
-    AcceptancePolicy,
-    Candidate,
-    CheckReceipt,
-    MergeReceipt,
-    ReviewerIdentity,
-    ReviewReceipt,
-    evaluate_acceptance,
-)
-from native.tests.test_reviewed_merge import (
-    HEAD, MERGE, SOURCE_BRANCH, TARGET_BRANCH, UPDATED, ReviewedDelivery, SyntheticGitLab,
-)
-from taskonaut.goal_models import Goal, GoalTurn
-from taskonaut.goal_contracts import EngineeringGoalTerms
 from taskonaut.acceptance_models import AcceptanceRecord
+from taskonaut.acceptance_service import (
+    AcceptanceService,
+    PushReobservationRequest,
+    ReviewOpinion,
+    provider_checks,
+    same_push_policy,
+)
+from taskonaut.goal_contracts import EngineeringGoalTerms
+from taskonaut.goal_models import Goal, GoalTurn
+from taskonaut.models import Session
 
 SHA = "a" * 40
 BASE_SHA = "b" * 40
@@ -101,6 +114,102 @@ class DefaultBranchPushContractTests(unittest.TestCase):
             push_policy(diagnostic_jobs=("scan", "scan"))
         with self.assertRaises(ValueError):
             push_policy(diagnostic_jobs=("scan",), deferred_publication_jobs=("scan",))
+
+    def test_manual_check_jobs_round_trip(self):
+        names = tuple(f"manual:{index}" for index in range(8))
+        policy = push_policy(manual_check_jobs=names)
+        dumped = policy.model_dump(mode="json")
+        self.assertEqual(dumped["manual_check_jobs"], list(names))
+        self.assertEqual(DefaultBranchPushPolicy.model_validate_json(policy.model_dump_json()), policy)
+
+    def test_manual_check_jobs_absent_keeps_prior_policy_identity(self):
+        stored = {
+            "kind": "default_branch_push",
+            "target_branch": "main",
+            "ci_config_path": ".gitlab-ci.yml",
+            "base_sha": BASE_SHA,
+            "ci_config_digest": DIGEST,
+        }
+        policy = DefaultBranchPushPolicy.model_validate(stored)
+        self.assertEqual(policy.model_dump(mode="json"), stored)
+        self.assertNotIn("manual_check_jobs", policy.model_dump())
+        terms = EngineeringGoalTerms.model_validate({
+            "version": 1, "allowed_targets": ["grant:g"], "allowed_effects": ["read", "publish"],
+            "deadline": None, "acceptance_phase": "source", "acceptance_policy": {
+                "kind": "delivery", "grant_id": "g", "project_id": "1", "target_branch": "main",
+                "default_branch_push": stored,
+            },
+        })
+        self.assertEqual(terms.acceptance_policy.default_branch_push.model_dump(mode="json"), stored)
+        self.assertNotIn(
+            "manual_check_jobs",
+            terms.model_dump(mode="json")["acceptance_policy"]["default_branch_push"],
+        )
+
+    def test_manual_check_jobs_cardinality_uniqueness_and_exact_names(self):
+        eight = tuple(f"job:{index}" for index in range(8))
+        self.assertEqual(push_policy(manual_check_jobs=eight).manual_check_jobs, eight)
+        self.assertEqual(
+            push_policy(manual_check_jobs=("quality check",)).manual_check_jobs,
+            ("quality check",),
+        )
+        for names in (
+            (), tuple(f"job:{index}" for index in range(9)), ("scan", "scan"),
+            ("",), (" ",), (" scan",), ("scan ",), ("scan\n",),
+        ):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                push_policy(manual_check_jobs=names)
+
+    def test_manual_check_jobs_conflict_with_other_selected_sets(self):
+        with self.assertRaisesRegex(ValueError, "disjoint"):
+            push_policy(manual_check_jobs=("scan",), diagnostic_jobs=("scan",))
+        with self.assertRaisesRegex(ValueError, "disjoint"):
+            push_policy(manual_check_jobs=("publish",), deferred_publication_jobs=("publish",))
+        with self.assertRaisesRegex(ValueError, "disjoint"):
+            push_policy(
+                manual_check_jobs=("scan",), diagnostic_jobs=("build",),
+                deferred_publication_jobs=("scan",),
+            )
+
+    def test_manual_check_jobs_require_explicit_deploy_effect(self):
+        stored = {
+            "version": 1, "allowed_targets": ["grant:g"], "allowed_effects": ["read", "publish"],
+            "deadline": None, "acceptance_phase": "source", "acceptance_policy": {
+                "kind": "delivery", "grant_id": "g", "project_id": "1", "target_branch": "main",
+                "default_branch_push": push_policy(manual_check_jobs=("approval",)).model_dump(mode="json"),
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "deploy"):
+            EngineeringGoalTerms.model_validate(stored)
+        stored["allowed_effects"] = ["read", "deploy"]
+        terms = EngineeringGoalTerms.model_validate(stored)
+        self.assertEqual(terms.acceptance_policy.default_branch_push.manual_check_jobs, ("approval",))
+
+    def test_reobservation_request_does_not_accept_manual_check_jobs(self):
+        with self.assertRaises(ValueError):
+            PushReobservationRequest.model_validate({
+                "submission_id": "a" * 64, "pipeline_id": 1, "diagnostic_jobs": [],
+                "deferred_publication_jobs": [], "consent": True, "manual_check_jobs": ["approval"],
+            })
+
+    def test_reobservation_same_policy_keeps_exact_existing_exceptions(self):
+        original = push_policy(diagnostic_jobs=("scan",), deferred_publication_jobs=("publish",))
+        self.assertTrue(same_push_policy(
+            original,
+            push_policy(diagnostic_jobs=("scan",), deferred_publication_jobs=("publish",)),
+        ))
+        self.assertFalse(same_push_policy(
+            original,
+            push_policy(diagnostic_jobs=("scan", "other"), deferred_publication_jobs=("publish",)),
+        ))
+        self.assertFalse(same_push_policy(
+            original,
+            push_policy(diagnostic_jobs=("scan",), deferred_publication_jobs=()),
+        ))
+        self.assertTrue(same_push_policy(
+            push_policy(),
+            push_policy(diagnostic_jobs=(), deferred_publication_jobs=()),
+        ))
 
     def test_mutually_exclusive_with_external_decision(self):
         policy = push_policy()
@@ -181,6 +290,34 @@ class AcceptanceGapTests(unittest.TestCase):
         decision = evaluate_acceptance(policy, (), trusted_receipts={"review": review})
         self.assertEqual(decision.outcome, "blocked")
         self.assertTrue(any(g.code == "check_missing:build" for g in decision.gaps))
+
+    def test_reviewer_rejection_reports_before_missing_pipeline(self):
+        subject = delivery_subject()
+        candidate = Candidate(
+            session_id="session", generation=1, phase="source", subject=subject,
+        )
+        policy = AcceptancePolicy(
+            candidate=candidate, implementers=(implementer(),),
+            required_checks=("pipeline",),
+            required_deliverables=(),
+            delivery=DeliveryAcceptancePolicy(
+                grant_id="grant", project_id="1", target_branch="main",
+                default_branch_push=push_policy(),
+            ),
+        )
+        review = ReviewReceipt(
+            receipt_id="review", candidate=candidate, issuer="taskonaut:assigned-review",
+            evidence_reference="evidence", reviewer=reviewer(), outcome="changes_requested",
+        )
+        decision = evaluate_acceptance(policy, (), trusted_receipts={"review": review})
+        self.assertEqual(decision.outcome, "failed")
+        codes = [gap.code for gap in decision.gaps]
+        self.assertEqual(codes[0], "review_changes_requested")
+        self.assertIn("check_missing:pipeline", codes)
+        both = decision.with_gap("external_decision_changes_requested")
+        self.assertEqual([gap.code for gap in both.gaps[:2]], [
+            "review_changes_requested", "external_decision_changes_requested",
+        ])
 
 
 class SelectedPushChecksTests(unittest.TestCase):
@@ -363,6 +500,8 @@ class PushTransport(SyntheticGitLab):
         self.publish_mr_reads = 0
         self.incomplete = False
         self.extra_push_jobs = []
+        self.plays = []
+        self.lose_play_response = False
 
     def merge_request(self):
         return {**super().merge_request(), "head_pipeline": None,
@@ -395,6 +534,18 @@ class PushTransport(SyntheticGitLab):
             return b"config", ""
         if method == "GET" and path == f"/projects/1/repository/commits/{TARGET_BRANCH}":
             return {"id": MERGE}, ""
+        if path.startswith("/projects/1/jobs/"):
+            job_id = int(path.split("/")[4])
+            job = next(item for item in self.extra_push_jobs if item["id"] == job_id)
+            if method == "POST" and path == f"/projects/1/jobs/{job_id}/play":
+                self.plays.append(job_id)
+                job["status"] = "pending"
+                if self.lose_play_response:
+                    raise ConnectorError("Lost acknowledgement", dispatched=True)
+            elif method != "GET" or path != f"/projects/1/jobs/{job_id}":
+                raise AssertionError((method, path))
+            return {**job, "ref": TARGET_BRANCH, "commit": {"id": MERGE},
+                    "web_url": f"https://gitlab.example/group/project/-/jobs/{job_id}"}, ""
         if method == "GET" and path.startswith("/projects/1/pipelines"):
             pipeline = {"id": 23, "project_id": 1, "sha": self.push_sha, "ref": TARGET_BRANCH,
                         "source": "push", "status": self.push_status,
@@ -462,17 +613,132 @@ class PushDeliveryTests(ReviewedDelivery):
         self.assertTrue(await self.service.advance(submission_id))
         self.assertEqual(self.transport.put_calls, 1)
 
-    async def test_selected_diagnostic_and_unstarted_publication_accept_source(self):
-        push = self.policy.default_branch_push.model_copy(update={
-            "diagnostic_jobs": ("scan",), "deferred_publication_jobs": ("publish",),
-        })
+    async def configure_checks(self, **names):
+        push = self.policy.default_branch_push.model_copy(update=names)
         self.policy = self.policy.model_copy(update={"default_branch_push": push})
-        self.terms = self.terms.model_copy(update={"acceptance_policy": self.policy})
+        effects = self.terms.allowed_effects
+        if "manual_check_jobs" in names:
+            effects += ("deploy",)
+        self.terms = self.terms.model_copy(update={"acceptance_policy": self.policy, "allowed_effects": effects})
         self.snapshot = self.snapshot.model_copy(update={"terms": self.terms})
         self.scope.goal_contract = self.snapshot
         async with self.database.sessions.begin() as db:
             (await db.get(Goal, "session")).contract_terms = self.security.seal(self.terms.model_dump_json())
             (await db.get(GoalTurn, "turn")).contract_snapshot = self.security.seal(self.snapshot.model_dump_json())
+
+    async def prepare_manual_checks(self, *names):
+        await self.configure_checks(manual_check_jobs=names, deferred_publication_jobs=("publish",))
+        self.transport.push_status = "success"
+        self.transport.extra_push_jobs = [
+            {"id": index, "name": name, "stage": "test", "status": "manual", "allow_failure": True,
+             "started_at": None, "finished_at": None,
+             "pipeline": {"id": 23, "project_id": 1, "sha": MERGE, "ref": TARGET_BRANCH}}
+            for index, name in enumerate((*names, "publish"), start=5)
+        ]
+        return await self.prepare_reviewed_delivery()
+
+    async def test_manual_checks_require_fresh_success_and_never_play_publication(self):
+        submission = await self.prepare_manual_checks("unit", "browser")
+        first, second, publication = self.transport.extra_push_jobs
+        self.transport.push_status = "running"
+        self.assertFalse(await self.service.advance(submission))
+        self.assertEqual(self.transport.plays, [])
+        self.transport.push_status = "success"
+        for expected, job in (([5], first), ([5, 6], second)):
+            self.assertFalse(await self.service.advance(submission))
+            self.assertEqual(self.transport.plays, expected)
+            self.assertEqual(job["status"], "pending")
+            self.transport.push_job_status = "success"
+            self.transport.push_status = "manual"
+            self.assertFalse(await self.service.advance(submission))
+            job["status"] = "running"
+            self.assertFalse(await self.service.advance(submission))
+            self.transport.push_status = "success"
+            self.assertEqual(self.transport.plays, expected)
+            job.update(status="success", started_at=UPDATED, finished_at=UPDATED)
+        self.assertTrue(await self.service.advance(submission))
+        async with self.database.sessions() as db:
+            self.assertTrue((await self.service.final(db, submission)).accepted)
+        self.assertEqual(publication["status"], "manual")
+        self.assertEqual(self.transport.plays, [5, 6])
+        self.assertEqual(self.transport.put_calls, 1)
+
+    async def test_manual_check_replacement_after_dispatch_cannot_pass(self):
+        submission = await self.prepare_manual_checks("browser")
+        self.assertFalse(await self.service.advance(submission))
+        self.transport.extra_push_jobs[0].update(id=42, status="success")
+        self.assertTrue(await self.service.advance(submission))
+        async with self.database.sessions() as db:
+            self.assertFalse((await self.service.final(db, submission)).accepted)
+        self.assertEqual(self.transport.plays, [5])
+
+    async def test_running_check_on_manual_pipeline_waits_only_inside_push_window(self):
+        submission = await self.prepare_manual_checks("browser")
+        self.transport.push_job_status = "success"
+        self.transport.push_status = "manual"
+        self.transport.extra_push_jobs[0].update(status="running", started_at=UPDATED)
+        self.assertFalse(await self.service.advance(submission))
+        with patch("taskonaut.acceptance_service.DEFAULT_PUSH_OBSERVATION_WINDOW", timedelta(0)):
+            self.assertTrue(await self.service.advance(submission))
+        async with self.database.sessions() as db:
+            self.assertFalse((await self.service.final(db, submission)).accepted)
+        self.assertEqual(self.transport.plays, [])
+        self.assertEqual(self.transport.put_calls, 1)
+
+    async def test_manual_check_refuses_new_audience_before_merge(self):
+        submission = await self.prepare_manual_checks("browser")
+        async with self.database.sessions.begin() as db:
+            (await db.get(Session, "session")).visibility = "shared"
+        self.assertTrue(await self.service.advance(submission))
+        self.assertEqual(self.transport.put_calls, 0)
+        self.assertEqual(self.transport.plays, [])
+
+    async def test_manual_check_requires_writable_permitted_grant_and_host(self):
+        await self.configure_checks(manual_check_jobs=("browser",))
+        goals = self.database.goals
+        grant, = self.scope.grants
+        goals.bind_targets(self.terms, self.scope.session_id, [grant])
+        for forbidden in (
+            replace(grant, read_only=True),
+            replace(grant, policy={**grant.policy, "excluded_tools": ["gitlab_play_push_job"]}),
+        ):
+            with self.assertRaisesRegex(HTTPException, "push checks"):
+                goals.bind_targets(self.terms, self.scope.session_id, [forbidden])
+        with self.assertRaisesRegex(PermissionError, "host continuation"):
+            goals.authorize_tool(
+                self.scope, "gitlab_play_push_job", {"project_id": "1"}, [grant], grant_id=grant.id,
+            )
+
+    async def test_failed_required_job_prevents_manual_check(self):
+        submission = await self.prepare_manual_checks("browser")
+        self.transport.push_job_status = "failed"
+        self.assertTrue(await self.service.advance(submission))
+        self.assertEqual(self.transport.plays, [])
+        async with self.database.sessions() as db:
+            self.assertFalse((await self.service.final(db, submission)).accepted)
+
+    async def test_manual_check_failure_is_required_even_if_provider_allows_failure(self):
+        submission = await self.prepare_manual_checks("unit", "browser")
+        self.assertFalse(await self.service.advance(submission))
+        self.transport.extra_push_jobs[0].update(status="failed", started_at=UPDATED, finished_at=UPDATED)
+        self.assertTrue(await self.service.advance(submission))
+        self.assertEqual(self.transport.plays, [5])
+        async with self.database.sessions() as db:
+            self.assertFalse((await self.service.final(db, submission)).accepted)
+
+    async def test_unknown_manual_check_never_repeats_or_accepts(self):
+        submission = await self.prepare_manual_checks("browser")
+        self.transport.lose_play_response = True
+        self.assertTrue(await self.service.advance(submission))
+        self.transport.extra_push_jobs[0]["status"] = "manual"
+        self.assertTrue(await self.service.advance(submission))
+        async with self.database.sessions() as db:
+            self.assertFalse((await self.service.final(db, submission)).accepted)
+        self.assertEqual(self.transport.plays, [5])
+        self.assertEqual(self.transport.put_calls, 1)
+
+    async def test_selected_diagnostic_and_unstarted_publication_accept_source(self):
+        await self.configure_checks(diagnostic_jobs=("scan",), deferred_publication_jobs=("publish",))
         pipeline = {"id": 23, "project_id": 1, "sha": MERGE, "ref": TARGET_BRANCH}
         self.transport.extra_push_jobs = [
             {"id": 5, "name": "scan", "stage": "test", "status": "failed", "allow_failure": True,

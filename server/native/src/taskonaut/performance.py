@@ -4,16 +4,15 @@ The existing event store gives each turn four versioned, atomic first observatio
 No workflow commands or schema changes are needed. Missing evidence stays missing.
 """
 
-from __future__ import annotations
-
 import asyncio
 import json
 import logging
+import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from itertools import islice
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
@@ -22,14 +21,104 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from .models import Event, now
 
 if TYPE_CHECKING:
+    from pydantic_ai.tools import ToolDefinition
+
     from .contracts import RunScope
     from .database import Database
 
 logger = logging.getLogger(__name__)
 PREFIX = "performance.v1."
 KINDS = ("received", "worker", "dispatch", "computer")
+SPAN_KIND = f"{PREFIX}step_span"
+SPAN_CATEGORIES = frozenset({"sandbox", "connector", "mcp"})
 MAX_PENDING = 4096
 BATCH_SIZE = 32
+
+
+def _classify_tool_span(tool_name: str, tool_def: ToolDefinition) -> Literal["sandbox", "connector", "mcp"] | None:
+    """Classify a tool call into a content-free performance span category."""
+    connection = (tool_def.metadata or {}).get("taskonaut_connection")
+    if isinstance(connection, dict):
+        from app.mcp_tools import MCP_NAMES
+
+        return "mcp" if connection.get("operation") in MCP_NAMES else "connector"
+    from .computer_startup import COMPUTER_TOOLS
+
+    if tool_name in (COMPUTER_TOOLS - {"delegate_task"}) or tool_name.startswith(("sandbox_", "workspace_", "computer_")):
+        return "sandbox"
+    return None
+
+
+@contextmanager
+def tool_timing(database: Database, scope: RunScope, tool_def: ToolDefinition | None, call_id: str | None):
+    """Enqueue content-free host tool timing without awaiting telemetry."""
+    observation = None
+    try:
+        if tool_def is not None and isinstance(call_id, str) and call_id:
+            category = _classify_tool_span(tool_def.name, tool_def)
+            if category is not None:
+                observation = (category, call_id, now(), time.monotonic())
+    except Exception:  # noqa: BLE001 - telemetry must not affect execution
+        logger.warning("Native tool timing could not be started.")
+    try:
+        yield
+    finally:
+        if observation is not None:
+            try:
+                category, call_id, started, clock = observation
+                values = span_evidence(
+                    scope.session_id, scope.turn_id,
+                    visit=scope.graph.visit if scope.graph is not None else 0,
+                    call_id=call_id, category=category, started_at=started,
+                    finished_at=now(), duration_ms=(time.monotonic() - clock) * 1000.0,
+                )
+                record_dispatch(database, values)
+            except Exception:  # noqa: BLE001 - telemetry must not affect execution
+                logger.warning("Native tool timing could not be recorded.")
+
+
+def span_evidence(
+    session_id: str,
+    turn_id: str,
+    *,
+    visit: int,
+    call_id: str,
+    category: Literal["sandbox", "connector", "mcp"],
+    started_at: str,
+    finished_at: str,
+    duration_ms: float | None = None,
+) -> dict[str, Any]:
+    """Build a content-free step-span event payload."""
+    if category not in SPAN_CATEGORIES:
+        raise ValueError("Unknown step span category.")
+    if not isinstance(visit, int) or isinstance(visit, bool) or visit < 0:
+        raise ValueError("Invalid step span visit.")
+    if not isinstance(call_id, str) or not call_id:
+        raise ValueError("Invalid step span call identity.")
+    if duration_ms is None:
+        from datetime import datetime
+
+        start = datetime.fromisoformat(started_at)
+        end = datetime.fromisoformat(finished_at)
+        duration_ms = max(0.0, round((end - start).total_seconds() * 1000.0, 3))
+    else:
+        duration_ms = max(0.0, round(float(duration_ms), 3))
+    details = {
+        "category": category,
+        "visit": visit,
+        "call_id": call_id,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_ms": duration_ms,
+    }
+    return {
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "kind": SPAN_KIND,
+        "identity": f"{SPAN_KIND}:{turn_id}:{visit}:{call_id}",
+        "created_at": started_at,
+        "content": json.dumps(details, separators=(",", ":")),
+    }
 
 
 def evidence(session_id: str, turn_id: str, kind: str, stamp: str, **details: Any) -> dict[str, Any]:

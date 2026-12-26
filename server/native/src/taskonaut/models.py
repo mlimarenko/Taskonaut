@@ -1,7 +1,5 @@
 """Application records. SDK conversations/steps/plans remain native SDK data."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 from uuid import uuid4
 

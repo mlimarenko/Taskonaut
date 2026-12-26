@@ -1,14 +1,12 @@
 """GitHub workflows composed over native durable operations and task authority."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import logging
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import quote
 
-from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, JsonValue, ValidationError
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ToolFailed
 from sqlalchemy import select
@@ -16,6 +14,7 @@ from sqlalchemy import select
 from .contracts import RunScope
 from .github_request_policy import ADVANCE, DRAFT, REBASE
 from .github_workflow_types import (
+    JSON_OBJECT,
     SHA,
     AuthorityRef,
     Branch,
@@ -45,7 +44,6 @@ from .product_github_models import ProductGitOperation as Operation
 if TYPE_CHECKING:
     from .product_github_publication import Publications
 
-JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 logger = logging.getLogger(__name__)
 
 

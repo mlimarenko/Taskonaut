@@ -5,8 +5,6 @@ stored as immutable encrypted chunks before old handles can be terminated.
 Original artifact/S3 references continue to use their original reader.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
@@ -15,14 +13,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from pydantic import TypeAdapter
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.pool import NullPool
 from temporalio.client import WorkflowExecutionStatus
 from temporalio.service import RPCError, RPCStatusCode
 
-from .contracts import PreparedTurn, RunScope
+from .contracts import PREPARED_TURN, PreparedTurn, RunScope
 from .models import Session, Turn
 from .postgres import create_engine
 from .product_continuation_errors import preparation_blocked
@@ -399,5 +396,5 @@ class ProductWorkspaceRestorer:
             if session is None or turn is None or session.active_turn != turn.id or turn.status != "running":
                 raise PermissionError("The turn stopped before its workspace was ready.")
             session.workspace, session.workspace_scope = json.dumps(reference), scope.workspace_key
-            turn.preparation = self.runtime.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
+            turn.preparation = self.runtime.security.seal(PREPARED_TURN.dump_json(prepared))
         return prepared

@@ -1,7 +1,5 @@
 """OS-scoped role status and planned quiescence, without an HTTP admin route."""
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import fcntl
@@ -9,7 +7,6 @@ import json
 import os
 import socket
 import stat
-import sys
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -99,14 +96,10 @@ class RoleControl:
             self.inode = node.st_dev, node.st_ino
             os.chmod(path, 0o600)
             self._record_socket()
-            # Own pathname cleanup under our lock, including on Python 3.13+
-            # where asyncio otherwise removes the socket when closing.
-            if sys.version_info >= (3, 13):
-                self.server = await asyncio.start_unix_server(
-                    self.handle, sock=listener, limit=MAX_BYTES, cleanup_socket=False,
-                )
-            else:
-                self.server = await asyncio.start_unix_server(self.handle, sock=listener, limit=MAX_BYTES)
+            # Only the lock owner may unlink the socket.
+            self.server = await asyncio.start_unix_server(
+                self.handle, sock=listener, limit=MAX_BYTES, cleanup_socket=False,
+            )
         except BaseException:
             listener.close()
             try:

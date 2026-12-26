@@ -1,7 +1,5 @@
 """Trusted process resources. Workflows call only the registered native agent."""
 
-from __future__ import annotations
-
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
@@ -268,10 +266,19 @@ class Runtime:
             if self.product is not None and self.product_connections is not None:
                 from .context import ContextSource, SessionContext
                 from .context.github import GitHubRepositories, make_repository_names
+                from .context.repo_knowledge import (
+                    RepoKnowledgeSource,
+                    RepoKnowledgeStore,
+                    make_repo_access_resolver,
+                )
                 from .context.slack import SlackThread, make_slack_thread_reader
 
                 sources: list[ContextSource] = [
                     GitHubRepositories(make_repository_names(self.product_connections)),
+                    RepoKnowledgeSource(
+                        RepoKnowledgeStore(self.objects, database=self.database),
+                        make_repo_access_resolver(self.product_connections),
+                    ),
                 ]
                 if self.product_slack is not None:
                     sources.append(SlackThread(make_slack_thread_reader(self.product_slack)))

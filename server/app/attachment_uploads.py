@@ -4,7 +4,7 @@ The existing attachment row reserves the declared bytes against workspace
 storage. Parts remain private drafts until inspection and full-file verification
 finish. Retrying an acknowledged part can never replace its contents.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 import hashlib
 import tempfile
 
@@ -39,7 +39,7 @@ class AttachmentUploads:
         name = filename(name)
         if type(size) is not int or size <= 0:
             raise ValueError('Choose a nonempty file with a valid size.')
-        stamp = datetime.now(timezone.utc)
+        stamp = datetime.now(UTC)
         cutoff = (stamp-timedelta(days=1)).isoformat()
         with self.store.connect() as conn:
             conn.begin_write()
@@ -126,7 +126,7 @@ class AttachmentUploads:
         from .attachments import public_file
         media_type, preview, preview_text = inspected
         preview_ref = self.store.objects.put(preview) if preview and self.store.objects.enabled else ''
-        cutoff = (datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
+        cutoff = (datetime.now(UTC)-timedelta(days=1)).isoformat()
         with self.store.connect() as conn:
             conn.begin_write()
             row = self.owned(conn, original['id'], original['owner_id'])

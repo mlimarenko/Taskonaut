@@ -1,10 +1,10 @@
 """Use the Harness's stores, with application-authenticated conversation scopes."""
 
-from __future__ import annotations
-
 import asyncio
 import re
 from contextlib import suppress
+from contextvars import ContextVar
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -15,11 +15,37 @@ from pydantic_ai_harness.memory import PostgresPool as MemoryPool
 from pydantic_ai_harness.planning import PlanStore, PostgresPlanStore, SqlitePlanStore
 from pydantic_ai_harness.planning import PostgresPool as PlanPool
 from pydantic_ai_harness.step_persistence import PostgresPool as StepPool
-from pydantic_ai_harness.step_persistence import PostgresStepStore, SqliteStepStore
+from pydantic_ai_harness.step_persistence import PostgresStepStore, SqliteStepStore, StepEvent
 
 from .postgres import asyncpg_dsn
 from .settings import Settings
 from .snapshot_store import SnapshotStepStore
+
+recovery_append: ContextVar[list[int] | None] = ContextVar("step_recovery_append", default=None)
+
+
+class VerifiedRecoveryAppend:
+    async def append_event(self, event: StepEvent) -> None:
+        recovery = recovery_append.get()
+        if recovery is None:
+            return await super().append_event(event)
+        if recovery[0] != 0 or not event.idempotency_key:
+            raise ValueError("Recovery requires exactly one keyed event.")
+        recovery[0] = -1
+        await super().append_event(event)
+        matches = [row for row in await self.list_events(run_id=event.run_id)
+                   if row.idempotency_key == event.idempotency_key]
+        if len(matches) != 1 or replace(matches[0], timestamp=event.timestamp) != event:
+            raise ValueError("Recovered event receipt is missing or conflicts.")
+        recovery[0] = 1
+
+
+class VerifiedPostgresStepStore(VerifiedRecoveryAppend, SnapshotStepStore):
+    pass
+
+
+class VerifiedSqliteStepStore(VerifiedRecoveryAppend, SqliteStepStore):
+    pass
 
 if TYPE_CHECKING:
     from .product_role_authority import OwnedHarnessPool, ProductRoleAuthority
@@ -35,7 +61,9 @@ class NativeStores:
         self.plans: dict[str, PlanStore] = {}
         self.database: Path = settings.data_dir / "agent-state.db"
 
-    async def start(self, *, provision: bool = False) -> None:
+    async def start(self, *, provision: bool = False, upgrade: bool = False) -> None:
+        if upgrade and (provision or not self.settings.postgres_url or self.settings.native_schema_mode != "verify"):
+            raise ValueError("Harness upgrades require a provisioned PostgreSQL installation.")
         if self.settings.postgres_url:
             schema = self.settings.database_schema
             if schema and not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", schema):
@@ -50,11 +78,11 @@ class NativeStores:
             self.harness_pool = self.pool
             if self.settings.native_schema_mode == "verify" and not provision:
                 from .harness_schema import verify
-                await verify(self.pool)
+                await verify(self.pool, upgrade=upgrade)
             # Harness's structural pool protocols describe asyncpg at runtime;
             # asyncpg's stub leaves acquisition/transaction return types unspecified.
             self.memory = PostgresMemoryStore(cast(MemoryPool, self.pool))
-            self.steps = SnapshotStepStore(cast(StepPool, self.pool))
+            self.steps = VerifiedPostgresStepStore(cast(StepPool, self.pool))
             if provision:
                 # Public read operations initialize the SDK-owned schema without
                 # adding a run, conversation, memory file, plan item, or blob.
@@ -70,7 +98,7 @@ class NativeStores:
             self.database.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             self.memory = await asyncio.to_thread(SqliteMemoryStore, database=self.database)
             self.steps = await asyncio.to_thread(
-                SqliteStepStore, database=self.database, max_snapshots_per_run=None
+                VerifiedSqliteStepStore, database=self.database, max_snapshots_per_run=None
             )
             # SDK constructors are lazy. Establish WAL and the shared schema
             # before concurrent agent activities race their first connection.
@@ -95,7 +123,7 @@ class NativeStores:
         from .product_role_authority import OwnedHarnessPool
         self.harness_pool = OwnedHarnessPool(self.pool, authority)
         self.memory = PostgresMemoryStore(cast(MemoryPool, self.harness_pool))
-        self.steps = SnapshotStepStore(cast(StepPool, self.harness_pool), owned=True)
+        self.steps = VerifiedPostgresStepStore(cast(StepPool, self.harness_pool), owned=True)
         self.plans.clear()
 
     async def close(self) -> None:

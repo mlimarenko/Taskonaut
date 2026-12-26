@@ -1,10 +1,10 @@
 """Native Pydantic AI capability composition; the SDK owns execution."""
 
-from __future__ import annotations
-
 import hashlib
 import json
+import logging
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property
@@ -14,7 +14,7 @@ from typing import Annotated, Any
 import anyio
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from opentelemetry.trace import get_tracer
-from pydantic import Field, TypeAdapter
+from pydantic import Field
 from pydantic_ai import Agent, DeferredToolRequests, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -27,8 +27,10 @@ from pydantic_ai.durable_exec.temporal import TemporalDurability, TemporalRunCon
 from pydantic_ai.exceptions import (
     CallDeferred,
     ModelOverloadedError,
+    ModelQuotaExceededError,
     ModelRateLimitError,
     ModelRetry,
+    ModelUnavailableError,
     ToolFailed,
 )
 from pydantic_ai.messages import ToolCallPart
@@ -37,10 +39,9 @@ from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModel
 from pydantic_ai.models.openai_decisions import OpenAIDecisionsModel
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile
 from pydantic_ai.providers.litellm import LiteLLMProvider
-from pydantic_ai.providers.openai_decisions import OpenAIDecisionsProvider
+from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
-from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness import (
     AskUser,
     ConversationSearch,
@@ -62,11 +63,12 @@ from .artifacts import artifact_capability
 from .browser import browser_capability
 from .browser_login import BrowserLogin
 from .bundled_skills import bundled_skill_catalog
+from .code_intelligence_tools import CODE_INTELLIGENCE_TOOLS, code_intelligence_capability
 from .commentary import Commentary
 from .computer_startup import OnDemandDurability, on_demand_coder
 from .connection_catalog import ConnectionToolSearch, connection_search
 from .connections import canonical_connection_operation, connection_tools
-from .contracts import GuidanceChanged, NativeToolInvocation, RunScope
+from .contracts import TOOL_PAYLOAD, WORKSPACE_REF, GuidanceChanged, NativeToolInvocation, RunScope
 from .database import Database
 from .delegation import InteractiveDelegation
 from .effects import EffectReceipts
@@ -76,8 +78,9 @@ from .inference_usage import InferenceUsageTransport
 from .inference_wire import wire_user_id
 from .input_attachments import attachment_capability
 from .input_identity import DELEGATED_INPUT, input_identity
-from .live_events import StreamReplayDurability, root_event_stream
-from .model_catalog import is_deepseek_flash_responses
+from .live_events import root_event_stream
+from .models import Event
+from .performance import tool_timing
 from .request_limits import UnlimitedModelRequests
 from .settings import Settings
 from .settings_runtime import settings_capability
@@ -91,7 +94,10 @@ from .tools.tool_caller import ToolCaller
 PACKAGE_ROOT = Path(__file__).resolve().parent / "resources"
 if not PACKAGE_ROOT.is_dir():
     PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-READ_TOOLS = ["read_file", "list_files", "grep", "read_plan", "search_conversation_history"]
+READ_TOOLS = [
+    "read_file", "list_files", "grep", "read_plan", "search_conversation_history",
+    *CODE_INTELLIGENCE_TOOLS,
+]
 READ_TOOL_TEMPORAL = {
     "start_to_close_timeout": timedelta(seconds=60),
     "schedule_to_close_timeout": timedelta(minutes=3),
@@ -129,7 +135,7 @@ def builtin_definition_digest(owner: str, definition: ToolDefinition, execution_
         "execution_policy": execution_policy,
     }
     try:
-        value = TypeAdapter(Any).dump_python(value, mode="json")
+        value = TOOL_PAYLOAD.dump_python(value, mode="json")
         encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
                              allow_nan=False).encode()
     except (TypeError, ValueError, RecursionError) as error:
@@ -170,7 +176,7 @@ def builtin_definition_snapshot(
     definition = tool.tool_def
     if definition.name != name:
         raise PermissionError("The native tool definition changed its registered name.")
-    from pydantic_ai_harness.filesystem._toolset import FileSystemToolset
+    from pydantic_ai_harness.file_system import FileSystemToolset
 
     from .shell_recovery import ReadyShellToolset
 
@@ -180,9 +186,9 @@ def builtin_definition_snapshot(
                   "_max_output_chars", "_max_file_bytes", "_persist_cwd", "_allow_interactive",
                   "_denied_env_patterns", "_tools", "_env")
     elif isinstance(native, FileSystemToolset):
-        fields = ("_root_spelling", "_allowed_patterns", "_denied_patterns", "_read_only_patterns",
-                  "_max_read_lines", "_max_read_chars", "_max_list_results", "_max_search_results",
-                  "_max_find_results", "_content_hashes", "_tools")
+        fields = ("_root_spelling", "_patterns", "_max_read_lines", "_max_read_chars", "_max_line_chars",
+                  "_max_list_results", "_max_search_results", "_max_find_results", "_content_hashes",
+                  "_max_image_side", "_max_media_bytes", "_tools")
     elif type(native) is FunctionToolset:
         fields = ()
     else:
@@ -431,7 +437,7 @@ async def acquire_prepared_workspace(scope: RunScope, database: Database) -> tup
     if reference is None:
         raise PermissionError("Computer acquisition returned no durable workspace reference.")
     await database.authorize_scope(scope)
-    return TypeAdapter(WorkspaceRef).dump_python(reference, mode="json"), directory
+    return WORKSPACE_REF.dump_python(reference, mode="json"), directory
 
 
 class Authority(AbstractCapability[RunScope]):
@@ -497,9 +503,10 @@ class Authority(AbstractCapability[RunScope]):
         self, scope: RunScope, definition: ToolDefinition, args: dict[str, Any],
         run_id: str, call_id: str, input_id: str,
     ) -> NativeToolInvocation:
+        from sqlalchemy import select
+
         from app.capabilities import descriptor_for
         from app.mcp_tools import MCP_NAMES
-        from sqlalchemy import select
 
         from .agent_graph_models import AgentGraphReservation
         from .connections import explicit_connector_selection
@@ -531,12 +538,11 @@ class Authority(AbstractCapability[RunScope]):
             arguments_json=NativeToolInvocation.canonical_arguments(normalized), fingerprint=fingerprint, output_hold=1)
         async with self.database.sessions.begin() as db:
             await self.database.graphs.lock_run(db, scope.graph.run_id)
-            await self.database.authorize_scope(scope, input_id=input_id, db=db)
-            await self.database.graphs.authorize_authority(
-                db, scope, operation=operation, grant_id=grant_id, tool_definition=definition,
-            )
+            _, node, policy = await self.database._authorize_scope(scope, input_id=input_id, db=db)
+            if node is None or policy is None:
+                raise PermissionError("The connector call has no retained authority.")
+            await self.database.graphs.check_operation(db, scope, node, policy, operation, grant_id, definition)
             if grant_id is not None and operation in MCP_NAMES:
-                node = await self.database.graphs.authorize(db, scope)
                 explicit_connector_selection(node, grant_id, operation, normalized)
             identity = receipt.reservation_identity
             prior = await db.scalar(select(AgentGraphReservation).where(
@@ -546,9 +552,10 @@ class Authority(AbstractCapability[RunScope]):
             hold = prior.reserved_units if prior is not None else await self.database.graphs.output_allowance(db, scope)
             if hold is None:
                 raise PermissionError("The connector output reservation is unavailable.")
-            await self.database.graphs.reserve(db, scope, "tool", identity, fingerprint=fingerprint)
-            await self.database.graphs.reserve(db, scope, "output", identity + ":output",
-                                               fingerprint=fingerprint, units=hold)
+            await self.database.graphs.reserve_dispatch_locked(
+                db, scope, "tool", identity, identity + ":output",
+                fingerprint=fingerprint, hold=hold, input_id=input_id,
+            )
             return receipt.model_copy(update={"output_hold": hold})
 
     @durable_operation("settle_connector")
@@ -623,7 +630,6 @@ class Authority(AbstractCapability[RunScope]):
         """
         from sqlalchemy import select
 
-        from .models import Event
 
         if scope.graph is None or scope.authority_id is None:
             raise PermissionError("Computer preparation requires a bound authority.")
@@ -676,7 +682,7 @@ class Authority(AbstractCapability[RunScope]):
         await self.check(ctx.deps)
         if ctx.workspace.ref:
             await self.save_workspace(
-                ctx.deps, TypeAdapter(WorkspaceRef).dump_python(ctx.workspace.ref, mode="json")
+                ctx.deps, WORKSPACE_REF.dump_python(ctx.workspace.ref, mode="json")
             )
         return request_context
 
@@ -721,17 +727,26 @@ class Authority(AbstractCapability[RunScope]):
 
         # Native self-delegation runs workflow-side and inherits this task-local
         # admission identity. Already-running delegates retain their old identity.
-        token = DELEGATED_INPUT.set(input_identity(ctx)) if call.tool_name == "delegate_task" else None
+        delegation = DELEGATED_INPUT.set(input_identity(ctx)) if call.tool_name == "delegate_task" else nullcontext()
         try:
-            with tool_attempt(ctx.deps, call.tool_call_id, tool=call.tool_name, owned_tracer=self.database.tracer), set_current_run_context(ctx):
+            with (
+                delegation,
+                tool_attempt(ctx.deps, call.tool_call_id, tool=call.tool_name, owned_tracer=self.database.tracer),
+                set_current_run_context(ctx),
+            ):
+                # Durable calls are measured at the activity host, never during replay.
+                timing = nullcontext() if workflow.in_workflow() else tool_timing(
+                    self.database, ctx.deps, tool_def, call.tool_call_id,
+                )
                 try:
-                    once_only = (
-                        ctx.deps.authority_id is not None
-                        and ctx.deps.graph is not None
-                        and (tool_def.metadata or {}).get("taskonaut_connection") is not None
-                        and (not workflow.in_workflow() or workflow.patched("native-connector-read-once-v1"))
-                    )
-                    result = await self.tool_caller.call(call, tool_def, args, handler, once_only=once_only)
+                    with timing:
+                        once_only = (
+                            ctx.deps.authority_id is not None
+                            and ctx.deps.graph is not None
+                            and (tool_def.metadata or {}).get("taskonaut_connection") is not None
+                            and (not workflow.in_workflow() or workflow.patched("native-connector-read-once-v1"))
+                        )
+                        result = await self.tool_caller.call(call, tool_def, args, handler, once_only=once_only)
                 except ToolFailed:
                     receipt = self.native_tool_receipt(ctx, call)
                     if receipt is not None:
@@ -742,8 +757,6 @@ class Authority(AbstractCapability[RunScope]):
                                 ctx.deps, receipt, 0, hashlib.sha256(b"").hexdigest(),
                             )
                         except Exception as error:  # noqa: BLE001 - keep the original tool failure
-                            import logging
-
                             logging.getLogger(__name__).warning(
                                 "Failed tool hold was not released: error_class=%s", type(error).__name__,
                             )
@@ -754,14 +767,12 @@ class Authority(AbstractCapability[RunScope]):
                         raise PermissionError("The native tool invocation receipt is unavailable.")
                     if receipt.operation == "search_tools":
                         result = await self.filter_discovered_tools(ctx.deps, receipt.input_id, result)
-                    encoded = TypeAdapter(Any).dump_json(result)
+                    encoded = TOOL_PAYLOAD.dump_json(result)
                     if len(encoded) > receipt.output_hold:
                         raise PermissionError("The native tool output exceeds its reserved allowance.")
                     await self.settle_connector(ctx.deps, receipt, len(encoded), hashlib.sha256(encoded).hexdigest())
                 return result
         finally:
-            if token is not None:
-                DELEGATED_INPUT.reset(token)
             metadata = ctx.metadata
             if isinstance(metadata, dict):
                 receipts = metadata.get("taskonaut_tool_invocations")
@@ -836,12 +847,15 @@ def inference_models(settings: Settings) -> dict[str, Model]:
         profile = OpenAIModelProfile(
             json_schema_transformer=GatewayJsonSchemaTransformer,
         )
-        model_settings = None
-        if is_deepseek_flash_responses(route):
+        if route.thinking_enabled_by_default:
             profile["thinking_enabled_by_default"] = True
+        if not route.supports_forced_tool_choice_with_thinking:
             profile["supports_forced_tool_choice_with_thinking"] = False
-            # LiteLLM needs typed reasoning separate from assistant text to resume a tool call.
-            model_settings = OpenAIResponsesModelSettings(openai_send_reasoning_ids=True)
+        # LiteLLM needs typed reasoning separate from assistant text to resume a tool call.
+        model_settings = (
+            OpenAIResponsesModelSettings(openai_send_reasoning_ids=True)
+            if route.send_reasoning_ids else None
+        )
         models[name] = OpenAIResponsesModel(route.model, provider=provider, profile=profile, settings=model_settings)
     return models
 
@@ -850,12 +864,12 @@ def decision_model(settings: Settings, route: InferenceRoute) -> OpenAIDecisions
     """The Decisions model for one admitted route, using the same gateway client."""
     if route.transport != "litellm" or route.protocol != "decisions":
         raise ValueError("A Decisions model needs an admitted gateway Decisions route.")
-    provider = OpenAIDecisionsProvider(openai_client=gateway_client(settings, route))
+    provider = OpenAIProvider(openai_client=gateway_client(settings, route))
     return OpenAIDecisionsModel(route.model, provider=provider)
 
 
 def make_durability(settings: Settings, models: dict[str, Model], *, computer: bool) -> TemporalDurability[RunScope]:
-    durability_type: type[TemporalDurability[RunScope]] = OnDemandDurability if computer else StreamReplayDurability
+    durability_type = OnDemandDurability if computer else TemporalDurability[RunScope]
     return durability_type(
         models=models, run_context_type=HarnessActivityContext,
         activity_config={
@@ -873,7 +887,12 @@ def make_durability(settings: Settings, models: dict[str, Model], *, computer: b
         # A gateway rejection is a known rejected attempt, but the HTTP status
         # alone never authorizes repeating it. Stop Temporal's automatic retry
         # and let the turn report the neutral rate-limit or overload outcome.
-        non_retryable_model_errors=(ModelRateLimitError, ModelOverloadedError),
+        non_retryable_model_errors=(
+            ModelRateLimitError,
+            ModelOverloadedError,
+            ModelUnavailableError,
+            ModelQuotaExceededError,
+        ),
         event_stream_handler=root_event_stream,
     )
 
@@ -904,7 +923,7 @@ def _compaction(settings: Settings, authority: Authority) -> GraphCompaction:
         return budget.context_window(alias) if budget is not None else None
 
     return GraphCompaction(
-        max_fraction=0.75, keep_messages=20, receipts=True,
+        keep_messages=20, receipts=True,
         request_settings=authority.get_model_settings(),
         window_for_alias=window_for_alias,
     )
@@ -989,6 +1008,7 @@ def make_agent(
             attachment_capability(database, objects),
             browser_capability(database),
             desktop_capability(database),
+            code_intelligence_capability(database),
             BrowserLogin(database),
             on_demand_coder(authority.save_workspace, database, authority.prepare_computer),
             WorkflowPlanning(

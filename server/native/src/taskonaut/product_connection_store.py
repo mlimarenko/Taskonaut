@@ -1,4 +1,4 @@
-"""Finite read-only canonical Store seam on the caller's SQLAlchemy transaction."""
+"""Finite read-only connection queries on one authority transaction."""
 
 import re
 from typing import Any
@@ -30,10 +30,12 @@ QUERIES = {
 class ConnectionSnapshot:
     schema_updates = False
 
-    def __init__(self, session: Any, schema: str | None, *, reuse_connection_rows: bool = False):
+    def __init__(self, session: Any, schema: str | None, *, reuse_connection_rows: bool = False,
+                 store: Any = None):
         if schema is not None and not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", schema):
             raise ValueError("Invalid canonical schema.")
         self.session, self.schema = session, schema
+        self.store = store
         # A fresh snapshot per grant check observes revocations on the next call.
         self._reuse_connection_rows = reuse_connection_rows
         self._instances: dict[str, dict[str, dict[str, Any]]] = {}
@@ -65,6 +67,8 @@ class ConnectionSnapshot:
         return self._select(table, query, parameters)
 
     def _select(self, table, query, parameters):
+        if self.store is not None:
+            return self.store.rows(query, parameters, connection=self.session)
         qualified = f'"{self.schema}"."{table}"' if self.schema else f'"{table}"'
         query = query.replace("FROM " + table, "FROM " + qualified, 1)
         pieces = query.split("?")

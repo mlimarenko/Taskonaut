@@ -73,6 +73,19 @@ class PromQLTests(unittest.IsolatedAsyncioTestCase):
             result = await adapter.call("prometheus_query", {"query": "duration"}, instance_id="metrics")
             self.assertEqual(result["result"], [row])
 
+    async def test_provider_controlled_names_and_samples_cannot_echo_credentials(self):
+        adapter = Prometheus(self.connectors)
+        for row in (
+            {"metric": {self.secret: "label"}, "value": [10, "1"]},
+            {"metric": {}, "value": [10, self.secret]},
+            {"metric": {}, "histogram": [10, {"count": self.secret, "sum": "1"}]},
+        ):
+            self.response = httpx.Response(200, json={
+                "status": "success", "data": {"resultType": "vector", "result": [row]},
+            })
+            with self.assertRaises(ConnectorError):
+                await adapter.verify(self.config)
+
     async def test_range_query_and_basic_auth(self):
         self.config["token"] = f"reader:{self.secret}"
         values = [{"metric": {"job": "web"}, "values": [[10, "2"], [20, "3"]]}]

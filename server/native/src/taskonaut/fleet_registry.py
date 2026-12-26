@@ -5,8 +5,6 @@ Runtime startup only reads admission and registers its exact owner lifetime.
 No schema is created, adopted or repaired implicitly by an application process.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re
@@ -33,6 +31,7 @@ class FleetRegistry:
         if not re.fullmatch(r"taskonaut_fleet_admission(?:_[a-z0-9_]{1,32})?", schema):
             raise FleetAdmissionError("fleet_admission_schema_invalid")
         self.connection, self.schema = connection, schema
+        self._relations: dict[str, bool] = {}
 
     def query(self, statement: LiteralString):
         return sql.SQL(statement).format(schema=sql.Identifier(self.schema))
@@ -42,11 +41,29 @@ class FleetRegistry:
         scope = ("taskonaut-fleet-startup-v1", self.schema, fleet, generation, role)
         return int.from_bytes(hashlib.sha256(json.dumps(scope).encode()).digest()[:8], "big", signed=True)
 
-    def installed(self) -> bool:
+    def probe_installed(self) -> None:
+        """Resolve both optional admission tables in one round trip.
+
+        Only the repeated observation transaction batches its existence
+        probes. Every other caller keeps probing each table where it reads,
+        so a table appearing mid-operation is still seen at that read.
+        """
         row = self.connection.execute(
-            "SELECT to_regclass(%s)", (self.schema + ".schema_version",),
+            "SELECT to_regclass(%s), to_regclass(%s)",
+            (self.schema + ".schema_version", self.schema + ".worker_adoption"),
         ).fetchone()
-        if row[0] is None:
+        self._relations["schema_version"] = row[0] is not None
+        self._relations["worker_adoption"] = row[1] is not None
+
+    def relation_exists(self, table: str) -> bool:
+        if table not in self._relations:
+            self._relations[table] = self.connection.execute(
+                "SELECT to_regclass(%s)", (self.schema + "." + table,),
+            ).fetchone()[0] is not None
+        return self._relations[table]
+
+    def installed(self) -> bool:
+        if not self.relation_exists("schema_version"):
             return False
         version = self.connection.execute(self.query(
             "SELECT protocol FROM {schema}.schema_version WHERE id=1",

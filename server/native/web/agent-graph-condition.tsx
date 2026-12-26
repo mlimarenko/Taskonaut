@@ -102,6 +102,10 @@ function CheckDialog({ rule, index, sources, onApply, onClose, opener }: {
   </Dialog>
 }
 
+export function conditionNodeLabel(definition: AgentGraphDefinitionOutput, nodeId: string, fallback: string): string {
+  return definition.nodes.find(item => item.id === nodeId)?.label?.trim() || fallback
+}
+
 export function ConditionFields({ node, definition, rule, pending, onChange, onOpenTransition, children }: Props) {
   const { t } = useI18n()
   const id = useId()
@@ -115,9 +119,10 @@ export function ConditionFields({ node, definition, rule, pending, onChange, onO
   const sources = conditionSources(node, definition).map(source => {
     const { binding, value } = source
     const parameter = binding.kind === "input" && definition.parameters.find(item => item.key === binding.key)
+    const unknown = t("graphRun.unknownStep")
     const label = binding.kind === "literal" ? t("graphFields.literal")
-      : binding.kind === "reference" ? `${definition.nodes.find(item => item.id === binding.node_id)?.label ?? binding.node_id} · ${binding.field}`
-      : binding.kind === "exclusive_reference" ? `${t("graphFields.exclusiveReference")} · ${binding.sources.map(ref => `${definition.nodes.find(item => item.id === ref.node_id)?.label ?? ref.node_id} · ${ref.field}`).join(", ")}`
+      : binding.kind === "reference" ? `${conditionNodeLabel(definition, binding.node_id, unknown)} · ${binding.field}`
+      : binding.kind === "exclusive_reference" ? `${t("graphFields.exclusiveReference")} · ${binding.sources.map(ref => `${conditionNodeLabel(definition, ref.node_id, unknown)} · ${ref.field}`).join(", ")}`
       : parameter ? t("graphs.stepInputParameter", { label: parameter.label })
       : binding.key === "prompt" ? t("graphs.stepRunPrompt") : `${t("graphFields.context")} · ${binding.key}`
     return { ...source, label: `${value} · ${label}` }

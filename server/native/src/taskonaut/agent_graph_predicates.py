@@ -1,7 +1,5 @@
 """Bounded, side-effect-free predicates over native JSON values."""
 
-from __future__ import annotations
-
 import ast
 import json
 import math
@@ -20,10 +18,12 @@ class PredicateMissing(PredicateError):
 
 def validate_json_value(
     value: Any, *, max_items: int = 10000, max_size: int = 1024 * 1024, max_depth: int = 32,
+    max_string: int | None = None,
 ) -> None:
     """Reject non-JSON values and bound traversal before using any operators."""
     remaining = max_items
     size = 0
+    string_limit = max_size if max_string is None else max_string
     stack = [(value, 0)]
     while stack:
         item, depth = stack.pop()
@@ -33,7 +33,7 @@ def validate_json_value(
         kind = type(item)
         size += 6  # conservatively covers separators, booleans and null
         if kind is str:
-            if len(item) > 65536:
+            if len(item) > string_limit:
                 raise PredicateError("JSON string exceeds bounds.")
             size += len(json.dumps(item, ensure_ascii=True))
         elif kind is int:
@@ -54,7 +54,7 @@ def validate_json_value(
             if len(item) > 10000:
                 raise PredicateError("JSON object exceeds bounds.")
             for key, v in item.items():
-                if type(key) is not str or len(key) > 65536:
+                if type(key) is not str or len(key) > string_limit:
                     raise PredicateError("JSON object keys must be bounded strings.")
                 size += len(json.dumps(key, ensure_ascii=True)) + 1
                 stack.append((v, depth + 1))

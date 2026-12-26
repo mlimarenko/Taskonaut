@@ -4,8 +4,6 @@ Pydantic owns the tool call and Temporal owns the wait. The application only
 admits a child, reads its saved outcome, and preserves the parent handoff.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
@@ -15,7 +13,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from fastapi import HTTPException
-from pydantic import Field, TypeAdapter
+from pydantic import Field
 from pydantic_ai import Conversation, ConversationTypeAdapter, RunContext
 from pydantic_ai.capabilities import AbstractCapability, durable_operation, on_event
 from pydantic_ai.capabilities.abstract import WrapToolExecuteHandler
@@ -40,7 +38,7 @@ from temporalio import workflow
 from .acceptance_review import ACCEPTANCE_REVIEW_SELECTION_KIND, selection_event_identity
 from .agent_messages import AgentMessages, receipts, watch
 from .contracts import NewMessage, RunScope
-from .delegation_authority import DelegatedAuthority
+from .delegation_authority import DELEGATED_AUTHORITY, DelegatedAuthority
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .input_identity import input_identity
 from .model_catalog import ModelSelection
@@ -249,7 +247,7 @@ class DelegationService:
                 initial_turn_id=turn.id, actor_id=actor.id, tool_call_id="acceptance:" + submission_id,
                 fingerprint=hashlib.sha256(prompt.encode()).hexdigest(), depth=1,
                 name="Acceptance review", avatar=0,
-                grants=database.security.seal(TypeAdapter(DelegatedAuthority).dump_json(authority)),
+                grants=database.security.seal(DELEGATED_AUTHORITY.dump_json(authority)),
             ))
             await db.flush()
             db.add(DelegatedTurn(turn_id=turn.id, session_id=child.id))
@@ -468,7 +466,7 @@ class DelegationService:
                 session_id=child.id, parent_session_id=parent.id, parent_turn_id=scope.turn_id,
                 initial_turn_id=turn.id, actor_id=actor.id, tool_call_id=call_id,
                 fingerprint=fingerprint, depth=depth, name=name, avatar=seed % 4,
-                grants=database.security.seal(TypeAdapter(DelegatedAuthority).dump_json(authority)),
+                grants=database.security.seal(DELEGATED_AUTHORITY.dump_json(authority)),
             ))
             await db.flush()
             db.add(DelegatedTurn(turn_id=turn.id, session_id=child.id))
@@ -733,37 +731,36 @@ class InteractiveDelegation(AbstractCapability[RunScope]):
         self, ctx: RunContext[RunScope], *, output_context: OutputContext, output: Any,
     ) -> Any:
         if (
-            ctx.partial_output or not isinstance(output, str)
-            or ctx.run_id != ctx.deps.root_run_id or not background_enabled(ctx.deps)
+            not ctx.partial_output and isinstance(output, str)
+            and ctx.run_id == ctx.deps.root_run_id and background_enabled(ctx.deps)
         ):
-            return output
-        # At finalization there is no independent parent work left. Keep the
-        # durable run alive until a report or human steering can be consumed.
-        # The SDK's pending-message drain owns the continuation, without spending
-        # the output retry budget or introducing another model-dispatch loop.
-        clock = workflow.time if workflow.in_workflow() else time.monotonic
-        deadline = clock() + 60
-        while ctx.deps.background_agents and not ctx.pending_messages:
-            if messages_enabled(ctx.deps) and workflow.in_workflow():
-                try:
-                    await workflow.wait_condition(lambda: bool(ctx.pending_messages), timeout=60)
-                except TimeoutError:
-                    ctx.enqueue("Your subagents are still working. Continue useful work or wait_agent for their updates.")
-                break
-            reports = await self.completed_reports(ctx)
-            if reports:
-                ctx.enqueue(self.report_message(reports))
-                self.acknowledge(ctx.deps, reports)
-                break
-            if clock() >= deadline:
-                # Return to a settled SDK graph boundary periodically so long
-                # children cannot prevent Temporal history/maintenance handoff.
-                ctx.enqueue(
-                    "Your spawned subagents are still working. Continue useful independent work, "
-                    "or use wait_agent to collect their reports before finishing."
-                )
-                break
-            await delegation_pause()
+            # At finalization there is no independent parent work left. Keep the
+            # durable run alive until a report or human steering can be consumed.
+            # The SDK's pending-message drain owns the continuation, without spending
+            # the output retry budget or introducing another model-dispatch loop.
+            clock = workflow.time if workflow.in_workflow() else time.monotonic
+            deadline = clock() + 60
+            while ctx.deps.background_agents and not ctx.pending_messages:
+                if messages_enabled(ctx.deps) and workflow.in_workflow():
+                    try:
+                        await workflow.wait_condition(lambda: bool(ctx.pending_messages), timeout=60)
+                    except TimeoutError:
+                        ctx.enqueue("Your subagents are still working. Continue useful work or wait_agent for their updates.")
+                    break
+                reports = await self.completed_reports(ctx)
+                if reports:
+                    ctx.enqueue(self.report_message(reports))
+                    self.acknowledge(ctx.deps, reports)
+                    break
+                if clock() >= deadline:
+                    # Return to a settled SDK graph boundary periodically so long
+                    # children cannot prevent Temporal history/maintenance handoff.
+                    ctx.enqueue(
+                        "Your spawned subagents are still working. Continue useful independent work, "
+                        "or use wait_agent to collect their reports before finishing."
+                    )
+                    break
+                await delegation_pause()
         return output
 
     @durable_operation("start")

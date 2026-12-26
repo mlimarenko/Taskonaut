@@ -16,7 +16,6 @@ from taskonaut.acceptance import (
     ResearchReceipt,
     ReviewerIdentity,
     ReviewReceipt,
-    acceptance_gap,
     evaluate_acceptance,
 )
 from taskonaut.acceptance_contracts import (

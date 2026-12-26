@@ -14,8 +14,6 @@ is bound to the installation's protected scope and revision; the serving role
 already refuses a state revision that differs from its build.
 """
 
-from __future__ import annotations
-
 import json
 from collections.abc import Iterable
 from pathlib import Path

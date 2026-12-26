@@ -3,15 +3,14 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from app.automation_sources import EventTrigger
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
 from taskonaut.agent_graph_contracts import (
     AgentEdge,
     AgentGraphDefinition,
@@ -25,10 +24,18 @@ from taskonaut.model_catalog import ModelSelection
 from taskonaut.models import Base, User
 from taskonaut.product_automation_context_models import ProductAutomationExecutionContext as ExecutionContext
 from taskonaut.product_automation_definition import Definition
-from taskonaut.product_automation_events import CONTEXT_FORMAT, ProductAutomationEvents
+from taskonaut.product_automation_events import (
+    CONTEXT_FORMAT,
+    ProductAutomationEvents,
+    ProductAutomationWebhookInfo,
+    WebhookSetup,
+)
 from taskonaut.product_automation_models import ProductAutomationBinding as Binding
 from taskonaut.product_automations import ProductAutomationService, Save, definition_digest
 from taskonaut.product_config import CORE_IDENTITY
+
+from app.automation_providers import PROVIDERS
+from app.automation_sources import EventTrigger
 
 A = "11111111-1111-4111-8111-111111111111"
 B = "22222222-2222-4222-8222-222222222222"
@@ -547,6 +554,48 @@ class AutomationConnectionSelectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await events.receive_verified(payload, authority="unknown"), {"status": "ignored"})
             self.assertEqual(await events.receive_verified(payload), {"status": "ignored"})
             self.assertEqual(calls, [])
+
+    async def test_receiver_setup_and_samples_follow_the_registered_adapter(self):
+        service = self.service_for()
+        service.settings.public_url = "https://automation.example"
+        service.identity.require_current = AsyncMock(return_value=SimpleNamespace(id=OWNER))
+        events = ProductAutomationEvents(service)
+        value = definition(triggers=[
+            {"id": "poll", "event": {"provider": "youtrack", "event": "issue.created", "project": "0-1"}},
+            {"id": "incident", "event": {"provider": "pagerduty", "event": "incident.triggered"}},
+            {"id": "custom", "event": {"provider": "webhook", "event": "alert"}},
+        ])
+        row = {"id": "a" * 32, "owner_id": OWNER, "definition": value.model_dump_json()}
+        service._row = AsyncMock(return_value=row)
+        events._webhooks = AsyncMock(return_value={})
+        events._youtrack_authority = AsyncMock(return_value={})
+        async with self.sessions.begin() as db:
+            await db.execute(text(
+                "CREATE TABLE automation_events (automation_id TEXT, status TEXT, detail TEXT, received_at TEXT, occurrence TEXT)"
+            ))
+        info = ProductAutomationWebhookInfo.model_validate(await events.info(OWNER, row["id"]))
+        poll, incident, custom = info.providers
+        self.assertTrue(poll.ready)
+        self.assertEqual(poll.url, "")
+        self.assertTrue(incident.secret_required)
+        self.assertFalse(custom.secret_required)
+        self.assertEqual(custom.url, f"https://automation.example/hooks/automations/{row['id']}/webhook")
+        self.assertEqual(custom.examples[0].trigger_id, "custom")
+        adapter = replace(
+            PROVIDERS["webhook"], secret_required=True, example=lambda trigger, _: {"name": trigger.event},
+            event_header=lambda _: "alert.created",
+        )
+        with patch.dict(PROVIDERS, webhook=adapter):
+            info = ProductAutomationWebhookInfo.model_validate(await events.info(OWNER, row["id"]))
+            custom = info.providers[-1]
+            self.assertTrue(custom.secret_required)
+            self.assertEqual(custom.examples[0].payload, {"name": "alert"})
+            self.assertEqual(custom.examples[0].event_header, "alert.created")
+            with self.assertRaises(HTTPException) as denied:
+                await events.configure(OWNER, row["id"], WebhookSetup(
+                    provider="webhook", request_key="setup-custom", revision=1,
+                ))
+            self.assertEqual(denied.exception.status_code, 422)
 
     async def test_generic_webhook_automation_needs_no_connection(self):
         service = self.service_for(connections=None)

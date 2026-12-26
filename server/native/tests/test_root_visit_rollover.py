@@ -16,6 +16,7 @@ from pydantic_ai import (
     ModelResponse,
     TextPart,
 )
+from pydantic_ai._agent_graph import GraphAgentState
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.usage import RunUsage
 from rollover_parent import RootTurnParent
@@ -24,7 +25,6 @@ from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.contrib.workflow_streams import WorkflowStreamState
 from temporalio.exceptions import ApplicationError
-from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 from test_root_dag_visits import MODEL, prepared_for
 
@@ -49,23 +49,24 @@ def error_messages(error):
     return messages
 
 
+class RunDependencies(SimpleNamespace):
+    """The SDK keeps a weak reference to the run's dependencies."""
+
+
 def fake_context(scope):
     """The agent graph context the workflow's checkpoint/resume path reads."""
     tool_manager = SimpleNamespace(ctx=None, succeeded_tools=set(), failed_tools=set())
-    deps = SimpleNamespace(
+    deps = RunDependencies(
         user_deps=scope, agent=None, model=None, model_id=None, usage_limits=None,
         deadline=None, prompt=None, tracer=None, instrumentation_settings=None,
         tool_manager=tool_manager, root_capability=None, capabilities={},
         loaded_capability_ids=set(), discovered_tool_names=set(), cancellation=None,
         durable_operations=None, run_capabilities_by_id=None,
         pending_immediate_dispatches={}, event_stream_replacements={}, workspace=None,
-        validation_context=None,
+        validation_context=None, activated_capabilities={}, run_state={}, in_flight=None,
+        capability_resolutions={}, enclosing_runs=(),
     )
-    state = SimpleNamespace(
-        usage=RunUsage(), run_step=1, output_retries_used=0, run_id=scope.root_run_id,
-        conversation_id=scope.conversation_id, metadata=None, message_history=[],
-        pending_messages=[], event_stream_buffer=None, mcp_tool_defs_cache={},
-    )
+    state = GraphAgentState(run_step=1, run_id=scope.root_run_id, conversation_id=scope.conversation_id)
     return SimpleNamespace(state=state, deps=deps)
 
 
@@ -114,7 +115,7 @@ class RolloverAgent:
 
 class RootVisitRolloverTests(unittest.IsolatedAsyncioTestCase):
     async def test_saved_three_argument_handoff_loads_the_checkpoint(self):
-        from test_connector_sandbox import _test_server_download_dir
+        from test_connector_sandbox import _start_time_skipping
 
         turn_id = str(uuid.uuid4())
         stream = WorkflowStreamState(base_offset=19)
@@ -141,8 +142,8 @@ class RootVisitRolloverTests(unittest.IsolatedAsyncioTestCase):
         converter = encrypted_converter(
             security, SimpleNamespace(settings=SimpleNamespace(compress_temporal_payloads=False)),
         )
-        async with await WorkflowEnvironment.start_time_skipping(
-            data_converter=converter, download_dest_dir=_test_server_download_dir(),
+        async with await _start_time_skipping(
+            data_converter=converter,
         ) as env:
             queue = f"serial-rollover-{uuid.uuid4()}"
             async with Worker(
@@ -160,7 +161,7 @@ class RootVisitRolloverTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("Checkpoint reached." in text for text in error_messages(failure.exception)))
 
     async def test_history_rollover_keeps_root_visit_and_settles_once(self):
-        from test_connector_sandbox import _test_server_download_dir
+        from test_connector_sandbox import _start_time_skipping
 
         from taskonaut import runtime as runtime_module
 
@@ -249,9 +250,8 @@ class RootVisitRolloverTests(unittest.IsolatedAsyncioTestCase):
         ModelMessagesTypeAdapter.rebuild()
 
         with patch.object(runtime_module, "_runtime", runtime):
-            async with await WorkflowEnvironment.start_time_skipping(
+            async with await _start_time_skipping(
                 data_converter=pydantic_data_converter,
-                download_dest_dir=_test_server_download_dir(),
             ) as env:
                 queue = f"root-rollover-{uuid.uuid4()}"
                 async with Worker(
@@ -282,7 +282,7 @@ class RootVisitRolloverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("paid answer", checkpoint.conversation)
 
     async def test_foreign_ordinal_is_refused_before_any_effect(self):
-        from test_connector_sandbox import _test_server_download_dir
+        from test_connector_sandbox import _start_time_skipping
 
         from taskonaut import runtime as runtime_module
 
@@ -336,9 +336,8 @@ class RootVisitRolloverTests(unittest.IsolatedAsyncioTestCase):
         ModelMessagesTypeAdapter.rebuild()
 
         with patch.object(runtime_module, "_runtime", runtime):
-            async with await WorkflowEnvironment.start_time_skipping(
+            async with await _start_time_skipping(
                 data_converter=pydantic_data_converter,
-                download_dest_dir=_test_server_download_dir(),
             ) as env:
                 queue = f"root-ordinal-{uuid.uuid4()}"
                 async with Worker(
@@ -358,7 +357,7 @@ class RootVisitRolloverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.saved, [])
 
     async def test_top_level_root_visit_is_refused_before_work(self):
-        from test_connector_sandbox import _test_server_download_dir
+        from test_connector_sandbox import _start_time_skipping
 
         from taskonaut import runtime as runtime_module
 
@@ -383,9 +382,8 @@ class RootVisitRolloverTests(unittest.IsolatedAsyncioTestCase):
         ConversationTypeAdapter.rebuild()
         ModelMessagesTypeAdapter.rebuild()
         with patch.object(runtime_module, "_runtime", runtime):
-            async with await WorkflowEnvironment.start_time_skipping(
+            async with await _start_time_skipping(
                 data_converter=pydantic_data_converter,
-                download_dest_dir=_test_server_download_dir(),
             ) as env:
                 queue = f"root-top-level-{uuid.uuid4()}"
                 async with Worker(
@@ -405,7 +403,7 @@ class RootVisitRolloverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.complete, [])
 
     async def test_foreign_parent_is_refused_before_work(self):
-        from test_connector_sandbox import _test_server_download_dir
+        from test_connector_sandbox import _start_time_skipping
 
         from taskonaut import runtime as runtime_module
 
@@ -430,9 +428,8 @@ class RootVisitRolloverTests(unittest.IsolatedAsyncioTestCase):
         ConversationTypeAdapter.rebuild()
         ModelMessagesTypeAdapter.rebuild()
         with patch.object(runtime_module, "_runtime", runtime):
-            async with await WorkflowEnvironment.start_time_skipping(
+            async with await _start_time_skipping(
                 data_converter=pydantic_data_converter,
-                download_dest_dir=_test_server_download_dir(),
             ) as env:
                 queue = f"root-foreign-parent-{uuid.uuid4()}"
                 async with Worker(

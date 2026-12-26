@@ -108,10 +108,9 @@ In **Processes**, filter by **All**, **Published** or **Drafts**. Choose **Creat
 process**, **Import** or **Copy process**. Open a published process by name to
 inspect its revision. To make changes, choose **Edit draft**.
 
-Each block shows its type in color with an icon, the name the author gave
-the step and its action. For example, the condition “Is delivery needed?”
-has the action “Choose a route”. **Emphasize action** changes the display
-without changing the process. **Legend** explains the icons and arrows.
+Each block shows its type in color with an icon, the step name and a short
+hint (the model for agents and decisions, the operation for connector steps).
+**Legend** explains the icons and arrows.
 
 Select a **Subprocess** to see its inputs and where the parent continues.
 **Open subprocess** shows the pinned revision in read-only mode. Select a
@@ -119,24 +118,17 @@ terminal step to follow its mapped exit to the parent. Press **Esc** or
 use the arrow next to the parent name to return to the calling block.
 The editor keeps your unsaved changes.
 
-Select **+ Block** (**Add block**) to choose a step:
+Select **+ Block** (**Add block**) to choose a step.
 
-| Block | Purpose |
-| --- | --- |
-| **Agent** | Model step with instructions, tools and limits |
-| **Condition** | Transition from a checked rule, without a model |
-| **Wait** | Timer, read predicate, question, approval or external event |
-| **Connector action** | One connector operation without a model |
-| **Workspace command** | Allowed command in the prepared workspace |
+The stage toolbar holds **Block**, the **Diagram/List** and **Transitions/Data**
+switches, undo/redo history and **Legend**.
 
-**Decision**, **Evidence gate** and **Subworkflow** exist in the graph contract but
-are not ordinary palette blocks. A **Decision** model reads the request text and
-selects one of the listed choices. A gate waits for declared producers and decides
-only current artifact versions.
+Open **Task** on an agent to see its model, instructions, **Inputs**, **Result**
+and outcomes. The eye button next to the title opens **What the model sees**.
+Use **Transitions** for destinations and **Settings** for the name, fallback
+model, tools and limits.
 
-Select a node to edit its name, model, instructions and tools. Tools are grouped by
-connection; the connection policy and node selection both apply. Use the
-**Settings**, **Step data** and **Outgoing transitions** tabs.
+[Block types, passing a file and adding a decision choice](FLOWS.md#blocks).
 
 To branch on data, select **Condition → Settings → Add check**. Choose what to
 check, a comparison and a value. For example, check that a numeric launch parameter

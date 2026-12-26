@@ -4,7 +4,8 @@ import unittest
 from datetime import UTC, datetime, timedelta
 
 from app.context_budget import SourceContextBudget, SourceContextBudgetExceeded
-from app.context_contracts import ContextCollection, ContextLimits, ContextRequirements, ContextUsage
+from app.context_contracts import ContextCollection, ContextRequirements, ContextUsage
+from app.context_policy import ContextLimits
 from pydantic import ValidationError
 
 
@@ -53,7 +54,7 @@ class ContextCollectionContractTests(unittest.TestCase):
                                               "usage": usage})
 
     def test_gitlab_plan_declares_ref_bracketing_before_io(self):
-        from app.gitlab import GitLab
+        from app.integrations.gitlab import GitLab
 
         facet = {**self.policy, "operation": "gitlab_repository_file",
                  "arguments": {"project_id": "12", "file_path": "a.txt", "ref": "main"}}

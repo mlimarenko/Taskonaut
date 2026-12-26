@@ -1030,6 +1030,150 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
             turn = await db.get(Turn, first.json()["id"])
             self.assertEqual(json.loads(turn.connections), ["dialog-read"])
 
+    async def test_reviewed_goal_uses_only_exact_private_folder_terms(self):
+        from datetime import UTC, datetime, timedelta
+
+        from taskonaut.agent_graph_contracts import ConnectorToolRef, GraphParameter, InputBinding
+        from taskonaut.goal_contracts import FolderDelivery
+        from taskonaut.models import Connection, SessionFolder, SessionPreference
+
+        graph = same_node_graph()
+        process = graph.model_copy(update={
+            "parameters": (GraphParameter(key="reviewed_delivery", label="Review", type="boolean"),
+                           GraphParameter(key="creation_fields", label="Fields", type="string", default="")),
+            "nodes": (graph.nodes[0].model_copy(update={"tools": (
+                ConnectorToolRef(operation="gitlab_project", grant_id="repo", required=True),
+            )}), graph.nodes[1].model_copy(update={"inputs": {"fields": InputBinding(key="creation_fields")},
+                                                  "outcomes": ("blocked",)})),
+            "edges": (graph.edges[0], graph.edges[1].model_copy(update={"on_outcome": "blocked"})),
+        })
+        ref = (await self.publish(process)).graph
+        database = self.runtime.database
+        async with database.sessions.begin() as db:
+            db.add(SessionFolder(id="folder", user_id="actor", name="Project"))
+            db.add(Connection(
+                id="repo", owner_id="actor", kind="gitlab", name="Project", read_only=False,
+                credential=self.runtime.security.seal("fixture"),
+                policy=json.dumps({"product": {"provider": "gitlab", "account_scope": "full"}}),
+            ))
+        profile = FolderDelivery.model_validate({
+            "folder_id": "folder", "graph_id": ref.id, "revision": ref.revision,
+            "terms": {
+                "version": 1, "allowed_targets": ["grant:repo"], "allowed_effects": ["read", "write", "publish"],
+                "deadline": datetime.now(UTC) + timedelta(hours=1), "acceptance_phase": "source",
+                "acceptance_policy": {"kind": "delivery", "grant_id": "repo", "project_id": "123",
+                                      "target_branch": "main"},
+            },
+        })
+        async with database.sessions.begin() as db:
+            actor = await db.get(User, "actor")
+            actor.preferences = json.dumps({"general": {"folder_deliveries": [profile.model_dump(mode="json")]}})
+        url = "/api/sessions/session/messages"
+        request = {"prompt": "Fix the report", "request_key": "folder-resume:example", "expected_visibility": "private",
+                   "delivery_intent": {"project_id": "123", "target_branch": "main", "terms_digest": "0" * 64},
+                   "graph": ref.model_dump(mode="json"), "parameters": {"reviewed_delivery": True}}
+        denied = await self.client.post(url, json=request)
+        self.assertEqual(denied.status_code, 409, denied.text)
+        async with database.sessions.begin() as db:
+            self.assertIsNone(await db.get(Goal, "session"))
+            db.add(SessionPreference(user_id="actor", session_id="session", folder="Project"))
+        preview = await self.client.get(f"/api/agent-graphs/{ref.id}/revisions/{ref.revision}/connections",
+                                        params={"session_id": "session"})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        stale = await self.client.post(url, json=request)
+        self.assertEqual(stale.status_code, 409, stale.text)
+        request["delivery_intent"] = preview.json()["reviewed_target"]
+        receipt = "/api/sessions/session/delivery-receipt"
+        self.assertIs((await self.client.post(receipt, json=request)).json(), False)
+        start = await self.client.post(url, json=request)
+        self.assertEqual(start.status_code, 202, start.text)
+        self.assertIs((await self.client.post(receipt, json=request)).json(), True)
+        for change in ({"request_key": "different"}, {"prompt": "Different"},
+                       {"delivery_intent": {**request["delivery_intent"], "project_id": "456"}}):
+            self.assertIs((await self.client.post(receipt, json=request | change)).json(), False)
+        replay = await self.client.post(url, json=request)
+        self.assertEqual(replay.json()["id"], start.json()["id"])
+        async with database.sessions() as db:
+            goal = await db.get(Goal, "session")
+            self.assertEqual(database.security.unseal(goal.objective).decode(), request["prompt"])
+            self.assertEqual(database.goals.contract(goal).terms, profile.terms)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 1)
+        from taskonaut.agent_graph_contracts import NodeResult, persisted_content_digest
+        from taskonaut.agent_graph_instance import admitted_parameters
+        from taskonaut.agent_graph_models import AgentGraphDraft
+        from taskonaut.goal_models import GoalTurn
+
+        root = start.json()["id"]
+        fields = '{"Area":"Tools"}'
+        async with database.sessions.begin() as db:
+            actor = await db.get(User, "actor")
+            draft = await db.get(AgentGraphDraft, ref.id)
+            changed = process.model_copy(update={"parameters": (
+                process.parameters[0], process.parameters[1].model_copy(update={"folder_defaults": {"Project": fields}}),
+            )})
+            saved = await database.graphs.save(changed, draft.version, actor, transaction=db)
+            await database.graphs.publish(ref.id, saved.version, actor, transaction=db)
+            session = await db.get(Session, "session")
+            session.active_turn, session.status = None, "idle"
+            original = await db.get(Turn, root)
+            original.status, original.result_accepted = "completed", True
+            goal = await db.get(Goal, "session")
+            goal.status, goal.turns = "blocked", 1
+            (await db.get(GoalTurn, root)).settled = True
+            run = await db.get(AgentGraphRun, root)
+            run.state, run.node_id, run.visit = "completed", "second", 2
+            for ordinal, name, outcome in [(1, "first", "done"), (2, "second", "blocked")]:
+                visit = await db.get(AgentGraphVisit, (root, ordinal))
+                if not visit:
+                    visit = AgentGraphVisit(turn_id=root, ordinal=ordinal, node_id=name)
+                    db.add(visit)
+                raw = NodeResult(outcome=outcome, summary="Missing field").model_dump_json()
+                visit.output = database.security.seal(raw)
+                visit.output_digest = persisted_content_digest(raw)
+                visit.conversation_ref = "conversation"
+        resume = {"prompt": "/goal resume", "request_key": "resume", "goal_generation": 1, "goal_status": "blocked"}
+        async with database.sessions.begin() as db:
+            self.assertIsNone(await database.goals.folder_origin(db, await db.get(Turn, root)))
+            db.add(SessionFolder(id="different", user_id="actor", name="Other"))
+            (await db.get(SessionPreference, ("actor", "session"))).folder = "Other"
+        async with database.sessions.begin() as db:
+            actor = await db.get(User, "actor")
+            actor.preferences = json.dumps({"general": {"folder_deliveries": [
+                profile.model_dump(mode="json"),
+                profile.model_copy(update={"folder_id": "different"}).model_dump(mode="json"),
+            ]}})
+        refused = await self.client.post(url, json=resume)
+        self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertIn("original folder", refused.text)
+        async with database.sessions.begin() as db:
+            (await db.get(SessionPreference, ("actor", "session"))).folder = "Project"
+        response = await self.client.post(url, json=resume)
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual((await self.client.post(url, json=resume)).json(), response.json())
+        async with database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 2)
+            goal = await db.get(Goal, "session")
+            self.assertEqual((goal.generation, goal.status), (1, "active"))
+            successor = await db.get(Turn, goal.source_turn_id)
+            self.assertEqual(await database.goals.folder_origin(db, successor), root)
+            self.assertEqual((await admitted_parameters(database, db, root))["creation_fields"], "")
+            self.assertEqual((await admitted_parameters(database, db, successor.id))["creation_fields"], fields)
+
+    async def test_saved_review_parameter_does_not_start_a_goal(self):
+        from taskonaut.agent_graph_contracts import GraphParameter
+
+        process = same_node_graph().model_copy(update={"parameters": (
+            GraphParameter(key="reviewed_delivery", label="Review", type="boolean"),
+        )})
+        ref = (await self.publish(process)).graph
+        response = await self.client.post("/api/sessions/session/messages", json={
+            "prompt": "Explain the report", "request_key": "ordinary", "expected_visibility": "private",
+            "graph": ref.model_dump(mode="json"), "parameters": {"reviewed_delivery": True},
+        })
+        self.assertEqual(response.status_code, 202, response.text)
+        async with self.runtime.database.sessions() as db:
+            self.assertIsNone(await db.get(Goal, "session"))
+
     async def test_goal_launch_uses_the_instance_and_controls_do_not_replace_it(self):
         from taskonaut.agent_graph_contracts import GraphParameter
 

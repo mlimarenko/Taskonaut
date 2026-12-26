@@ -1,0 +1,59 @@
+.quick-actions { min-width: 0; }
+.home-content > .quick-actions { margin-block-start: 10px; }
+.quick-actions-row > button > span { min-width: 0; overflow-wrap: anywhere; }
+.quick-actions-menu-trigger { min-width: var(--composer-target); min-height: var(--composer-target); }
+.quick-actions-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+.quick-actions-row > button { justify-content: flex-start; min-height: 36px; height: auto; padding: 6px 12px; gap: 8px; text-align: start; white-space: normal; font-size: 14px; }
+.quick-actions-row > button > svg { width: 14px; height: 14px; color: var(--ui-muted); }
+.quick-actions-row .quick-actions-manage { color: var(--ui-muted); }
+.quick-actions-row .quick-actions-manage:hover:not(:disabled) { color: var(--ui-foreground); }
+.quick-actions-menu { min-width: 13rem; max-width: min(22rem, calc(100vw - 16px)); }
+.quick-actions-menu [data-slot="dropdown-menu-item"] { align-items: flex-start; overflow-wrap: anywhere; }
+.quick-actions-menu [data-slot="dropdown-menu-item"] > span { min-width: 0; }
+.quick-actions-dialog { max-width: min(560px, calc(100vw - 24px)); }
+.quick-actions-error { margin: 0; color: var(--ui-danger); font-size: 13px; line-height: 1.45; }
+.quick-actions-form { display: grid; gap: 12px; min-width: 0; }
+.quick-actions-form-title { margin: 0; font-size: 14px; font-weight: 600; }
+.quick-actions-list { display: grid; gap: 8px; max-height: min(48dvh, 360px); margin: 0; padding: 0; overflow: auto; list-style: none; }
+.quick-actions-item { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; padding: 10px 12px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-row); background: var(--ui-background); }
+.quick-actions-item-text { display: grid; flex: 1 1 200px; gap: 2px; min-width: 0; }
+.quick-actions-item-text strong { font-size: 13px; overflow-wrap: anywhere; }
+.quick-actions-item-text p { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.quick-actions-item-actions { flex: none; gap: 2px; }
+.quick-actions-danger { color: var(--ui-danger); }
+.quick-actions-danger:hover:not(:disabled) { color: var(--ui-danger); background: var(--ui-danger-bg); }
+.quick-actions-confirm { display: grid; gap: 8px; width: 100%; }
+.quick-actions-confirm p { margin: 0; font-size: 13px; line-height: 1.45; }
+.quick-actions-empty { margin: 0; color: var(--ui-muted); font-size: 13px; }
+.quick-actions-search-dialog { grid-template-columns: minmax(0, 1fr); }
+.quick-actions-search-dialog input { width: 100%; min-width: 0; }
+.quick-actions-search-results { display: grid; gap: 4px; min-width: 0; max-height: min(40dvh, 320px); margin: 0; padding: 0; overflow: auto; list-style: none; }
+.quick-actions-search-results > li { min-width: 0; }
+.quick-actions-search-result { display: grid; gap: 4px; width: 100%; min-height: 44px; padding: 8px 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-row); background: var(--ui-background); color: inherit; font-size: 14px; line-height: 1.45; text-align: start; overflow-wrap: anywhere; }
+.quick-actions-search-result > span { color: var(--ui-muted); white-space: pre-wrap; }
+.quick-actions-search-result:hover:not(:disabled),
+.quick-actions-search-result:focus-visible { background: var(--ui-selection); }
+.quick-actions-search-result:focus-visible { outline: 2px solid var(--ui-focus-color, var(--ui-focus-border)); outline-offset: -2px; }
+.quick-actions-search-result:disabled { opacity: 0.55; }
+@media (max-width: 600px) {
+  .quick-actions-row { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .quick-actions-row > button,
+  .quick-actions-item-actions > button,
+  .quick-actions-form button,
+  .quick-actions-confirm button { min-height: 44px; }
+}
+@media (pointer: coarse) {
+  .quick-actions-row > button,
+  .quick-actions-item-actions > button,
+  .quick-actions-form button,
+  .quick-actions-confirm button { min-height: 44px; }
+}
+@media (max-width: 600px), (pointer: coarse) {
+  .quick-actions-menu-trigger,
+  .quick-actions-search-menu-item,
+  .quick-actions-search-dialog input,
+  .quick-actions-search-dialog .quick-actions-search-close { min-height: 44px; }
+  .quick-actions-menu-trigger,
+  .quick-actions-search-dialog .quick-actions-search-close { min-width: 44px; }
+  .quick-actions-search-dialog input { font-size: 16px; }
+}

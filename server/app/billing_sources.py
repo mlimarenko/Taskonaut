@@ -1,7 +1,7 @@
 """Read-only provider billing adapters. Never forward credentials to report downloads."""
 import csv
 import io
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote, urlsplit
 
@@ -24,7 +24,7 @@ def amount(value):
 
 
 def midnight(day):
-    return datetime.combine(day, datetime.min.time(), timezone.utc)
+    return datetime.combine(day, datetime.min.time(), UTC)
 
 
 def next_month(day):
@@ -42,7 +42,7 @@ async def modal_costs(settings, start, end, *, clients):
     for row in rows:
         if row.object_id not in objects:
             continue
-        day = row.interval_start.astimezone(timezone.utc).date()
+        day = row.interval_start.astimezone(UTC).date()
         if start <= day <= end:
             days[day.isoformat()] = days.get(day.isoformat(), Decimal(0)) + amount(row.cost)
     return days
@@ -61,8 +61,8 @@ def temporal_csv(content, namespace, start, end):
         if row['BillingCurrency'] not in {'USD', 'USD (cents)'}:
             raise BillingUnavailable('Only USD billing reports are supported.')
         try:
-            lower = datetime.fromisoformat(row['ChargePeriodStart'].replace('Z', '+00:00'))
-            upper = datetime.fromisoformat(row['ChargePeriodEnd'].replace('Z', '+00:00'))
+            lower = datetime.fromisoformat(row['ChargePeriodStart'])
+            upper = datetime.fromisoformat(row['ChargePeriodEnd'])
         except (ValueError, TypeError):
             raise BillingUnavailable('Temporal returned an invalid charge period.') from None
         if lower.tzinfo is None or upper.tzinfo is None or lower != midnight(lower.date()) or upper - lower != timedelta(days=1):

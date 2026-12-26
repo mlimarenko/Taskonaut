@@ -10,7 +10,7 @@ import httpx
 from app.config import Settings as AppSettings
 from app.connection_authority import save_if_unchanged
 from app.connectors import Connectors
-from app.coordinator_handoff import initialize_schema
+from app.schema_initializers import initialize_coordinator_handoff
 from app.db import Store
 from app.security import Security as AppSecurity
 from fastapi import FastAPI, Header, HTTPException
@@ -98,7 +98,7 @@ class InputChannelEndpointTests(unittest.IsolatedAsyncioTestCase):
         )
         store = Store(directory)
         self.addCleanup(store.close)
-        initialize_schema(store)
+        initialize_coordinator_handoff(store)
         security = AppSecurity(settings)
         connectors = Connectors(store, security, settings)
         instance = connectors.create_instance("slack", "Slack")["instance_id"]

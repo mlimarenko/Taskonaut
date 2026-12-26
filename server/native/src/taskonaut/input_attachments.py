@@ -1,7 +1,5 @@
 """Scoped access to retained originals from web and product-channel inputs."""
 
-from __future__ import annotations
-
 import hashlib
 from pathlib import PurePosixPath
 

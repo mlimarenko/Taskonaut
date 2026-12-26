@@ -6,13 +6,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import GitLab
-from app.project_connections import gitlab_connection
+from app.integrations.gitlab import GitLab
+from app.integrations.accounts import gitlab_connection
 from pydantic_ai.exceptions import ToolFailed
 from test_review_job_admission import SHA, fixture
 
 from taskonaut.product_connector_execution import CanonicalConnectorExecution, _Invocation
-from taskonaut.review_job_admission import REVIEW_JOB_OPERATION, validate_saved_review_job
+from taskonaut.integrations.review_job_admission import REVIEW_JOB_OPERATION, validate_saved_review_job
 
 
 class Lifecycle:
@@ -79,7 +79,7 @@ class ReviewJobTransportTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(path)
 
         original = httpx.AsyncClient
-        patcher = patch("app.gitlab.httpx.AsyncClient",
+        patcher = patch("app.integrations.gitlab.httpx.AsyncClient",
                         side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
         patcher.start()
         self.addCleanup(patcher.stop)

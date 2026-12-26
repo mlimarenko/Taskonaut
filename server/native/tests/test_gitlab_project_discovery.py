@@ -4,8 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from app.gitlab import ConnectorError, GitLab
-from app.project_connections import GitLabConnection
+from app.integrations.gitlab import ConnectorError, GitLab
+from app.integrations.accounts import GitLabConnection
 
 INSTANCE = "77777777-7777-4777-8777-777777777777"
 

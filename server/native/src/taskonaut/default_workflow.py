@@ -9,8 +9,6 @@ installation-configured model aliases; actual authority still comes from the
 current actor, grants and goal contract at admission time.
 """
 
-from __future__ import annotations
-
 from .agent_graph_contracts import (
     AgentEdge,
     AgentGraphDefinition,
@@ -146,6 +144,12 @@ response. Keep each response under roughly 2,000 characters and let tools carry
 the data. Make the smallest change that satisfies the request, inspect
 neighbouring code first, and preserve unrelated work. Run the repository's
 native checks for the changed behavior; do not invent a second test framework.
+For Rust work, read `rust-toolchain.toml` and the workspace `Cargo.toml`
+`rust-version` and stay within the pinned toolchain; use current stable Rust
+features and std/Cargo idioms instead of older workarounds, and do not use
+nightly-only APIs without explicit authorization. When changing a Rust pin,
+update the toolchain file, CI `toolchain` input and builder images together,
+then verify the resolved `rustc` and `cargo` versions.
 If the workspace is a git repository, commit on the admitted branch and report
 the exact commit SHA. Do not push, open a merge request or merge unless the
 request and current grants include that delivery step; when they do, use the

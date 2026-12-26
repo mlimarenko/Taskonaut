@@ -3,8 +3,6 @@
 Temporal owns retries. These records never authorize a tool replay or replace a
 conversation, approval, effect receipt, or canonical execution context.
 """
-from __future__ import annotations
-
 import hashlib
 import json
 import time

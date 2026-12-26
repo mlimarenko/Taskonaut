@@ -1,7 +1,5 @@
 """Use Taskonaut's existing verified Access enrollment and browser-session policy."""
 
-from __future__ import annotations
-
 import asyncio
 from typing import TYPE_CHECKING
 

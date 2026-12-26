@@ -1,7 +1,5 @@
 """Connector provenance in the existing Effect row; one permanent dispatch claim."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
@@ -11,6 +9,7 @@ from typing import Any, Literal
 
 from app.connector_errors import ConnectorError
 from app.connector_outcomes import Basis, ConnectorObservation, Outcome
+from app.integrations.effects import OPERATION_EFFECTS
 from app.mcp_tools import MCP_NAMES, MCP_OPERATIONS
 from app.piping_mcp import MCP_OPERATION
 from app.planfix import COMMENT_OPERATION
@@ -27,52 +26,21 @@ from .models import Effect, Turn, User, now
 
 OPAQUE_MCP_OPERATIONS = MCP_NAMES - {MCP_OPERATIONS["toolbox"]}
 
-OPERATIONS = frozenset({"gitlab_create_commit", "gitlab_remediation_commit",
-                        "gitlab_play_review_job",
-                        "gitlab_create_merge_request", "gitlab_remediation_merge_request",
-                        "gitlab_update_merge_request",
-                        "gitlab_comment_merge_request", "gitlab_merge_merge_request",
-                        "gitlab_create_release", "gitlab_api_write", "youtrack_article_create",
-                        "youtrack_article_update",
-                         "youtrack_issue_create", "youtrack_issue_update", "youtrack_issue_comment",
-                         "youtrack_issue_find_or_create", "youtrack_issue_claim", "youtrack_issue_stop",
-                         "youtrack_issue_settle", "youtrack_issue_close_duplicate",
-                         COMMENT_OPERATION,
-                        "sonarqube_quality_gate_select", "sonarqube_project_exclusions_set",
-                         "ssh_file_write", "ssh_service_restart", "kubernetes_patch", "api_write",
-                          *OPAQUE_MCP_OPERATIONS})
 # Reconcile reauthorizes a read of the same admitted grant, never the original write.
 RECONCILIATION_READS: dict[str, str] = {
-    "gitlab_play_review_job": "gitlab_job",
-    "gitlab_create_commit": "gitlab_repository_branch",
-    "gitlab_remediation_commit": "gitlab_repository_branch",
-    "gitlab_create_merge_request": "gitlab_merge_request",
-    "gitlab_remediation_merge_request": "gitlab_merge_request",
-    "gitlab_update_merge_request": "gitlab_merge_request",
-    "gitlab_comment_merge_request": "gitlab_merge_request",
-    "gitlab_merge_merge_request": "gitlab_merge_request",
-    "gitlab_create_release": "gitlab_release",
-    "gitlab_api_write": "gitlab_api_read",
-    "youtrack_article_create": "youtrack_article_read",
-    "youtrack_article_update": "youtrack_article_read",
-    "youtrack_issue_create": "youtrack_issue_read",
-    "youtrack_issue_update": "youtrack_issue_read",
-    "youtrack_issue_comment": "youtrack_issue_read",
-    "youtrack_issue_find_or_create": "youtrack_issue_read",
-    "youtrack_issue_stop": "youtrack_issue_read",
+    **{name: rule.reconciliation_read for name, rule in OPERATION_EFFECTS.items()
+       if rule.reconciliation_read is not None},
     COMMENT_OPERATION: "planfix_task_comments",
-    "sonarqube_quality_gate_select": "sonarqube_project_status",
-    "sonarqube_project_exclusions_set": "sonarqube_project_status",
     "ssh_file_write": "ssh_identity",
     "ssh_service_restart": "ssh_service_status",
     "kubernetes_patch": "kubernetes_get",
     "api_write": "api_read",
 }
-MANUAL_RECONCILIATION_OPERATIONS = frozenset({
-    *OPAQUE_MCP_OPERATIONS, "youtrack_issue_claim", "youtrack_issue_settle",
-    "youtrack_issue_close_duplicate",
-})
+MANUAL_RECONCILIATION_OPERATIONS = frozenset(
+    name for name, rule in OPERATION_EFFECTS.items() if rule.reconciliation_read is None
+) | OPAQUE_MCP_OPERATIONS
 """The requester checks the remote service before repeating an opaque call."""
+OPERATIONS = frozenset(RECONCILIATION_READS) | MANUAL_RECONCILIATION_OPERATIONS
 
 RETIRED_PIPING_LAUNCH = "piping_playbook_launch"
 """The historical Piping playbook launch operation: retained receipts only, never dispatched."""
@@ -139,6 +107,16 @@ class ConnectorEvidence(BaseModel):
     manual: list[dict[str, str]] = []
     progress: list[ConnectorStep] = Field(default_factory=list)
     host_result: dict[str, Any] | None = None
+
+    def proves_refusal(self, basis: str) -> bool:
+        return (
+            self.phase == "reserved" and self.dispatch is None
+            and self.acknowledgement is None and self.host_result is None
+            and self.readbacks == [None] and not self.progress and not self.manual
+            and len(self.observations) == 1
+            and self.observations[0].outcome == "not_dispatched"
+            and self.observations[0].basis == basis
+        )
 
 
 def load_evidence(database: Database, row: Effect) -> ConnectorEvidence:
@@ -213,6 +191,7 @@ class ConnectorEffect:
         # effect and inputs digest of this dispatch for an in-transaction recheck.
         self.claim_fence: tuple[str, str, str] | None = None
         self.once_fence: tuple[str, str, str, str] | None = None
+        self.release_guard: Callable[[AsyncSession], Awaitable[None]] | None = None
         self.delivery_constraint: dict[str, Any] | None = None
         self.publication_source_sha: str | None = None
         self.acceptance_submission: Any | None = None
@@ -281,13 +260,17 @@ class ConnectorEffect:
                      step: Literal["transition", "stamp", "comment"] | None = None) -> None:
         if method not in {"POST", "PUT", "PATCH", "DELETE"}:
             raise ToolFailed("Invalid connector dispatch method.")
-        from .review_job_admission import REVIEW_JOB_OPERATION
+        from app.integrations.gitlab import PUSH_JOB_OPERATION, REFRESH_OPERATION, REVIEW_JOB_OPERATION
 
+        if self.binding.operation == PUSH_JOB_OPERATION and self.once_fence is None:
+            raise ToolFailed("A push job dispatch requires its permanent physical-job fence.")
         if self.binding.operation == REVIEW_JOB_OPERATION and self.once_fence is None:
             raise ToolFailed("A review job dispatch requires its permanent physical-job fence.")
         if self.binding.operation == COMMENT_OPERATION and self.once_fence is None:
             raise ToolFailed("A Planfix comment requires its permanent publication fence.")
         await self.authorize()
+        if self.binding.operation == REFRESH_OPERATION and (self.once_fence is None or self.claim_fence is None):
+            raise ToolFailed("A source refresh requires both the branch claim and a permanent source-head fence.")
         claim_targets = []
         if self.claim_fence is not None:
             target, effect, digest = self.claim_fence
@@ -296,7 +279,7 @@ class ConnectorEffect:
             )
             claim_targets.append(target)
             if self.binding.operation == "gitlab_create_commit" and "start_sha" in payload:
-                from .target_claims import connector_claim_target
+                from .integrations.targets import connector_claim_target
 
                 # The adapter names the branch after admission. Fence that name
                 # before POST as well as the original intent, even if the reply is lost.
@@ -325,6 +308,8 @@ class ConnectorEffect:
             value = self.validate(row)
             if row.state != "pending" or value.phase != "reserved" or self.desired is None:
                 raise ToolFailed("This connector call was already claimed or settled. It will never be resent.")
+            if self.release_guard is not None:
+                await self.release_guard(db)
             if self.once_fence is not None:
                 target, effect, intent, digest = self.once_fence
                 reservation = await self.database.target_claims.reserve_once(
@@ -370,9 +355,34 @@ class ConnectorEffect:
 
     async def observe(self, outcome: Outcome, basis: Basis, value: dict[str, Any] | None,
                       *, host_result: dict[str, Any] | None = None) -> None:
+        observed_at = now()
         await self.native(self._record(observation=ConnectorObservation(
-            outcome=outcome, basis=basis, observed_at=now(),
+            outcome=outcome, basis=basis, observed_at=observed_at,
         ), readback=value, host_result=host_result))
+        if outcome == "confirmed" and value is not None and "_publication" in value:
+            await self.native(self._project_publication(value, observed_at))
+
+    async def _project_publication(self, value: dict[str, Any], observed_at: str) -> None:
+        from .pr_publications import GITLAB_PUBLICATION_OPERATIONS, persist_gitlab_publication
+
+        operation = self.binding.operation
+        if operation not in GITLAB_PUBLICATION_OPERATIONS:
+            return
+        scope = self.binding.scope
+        grant = next((grant for grant in scope.grants if grant.id == self.binding.grant_id), None)
+        if grant is None or grant.kind != "gitlab" or grant.read_only:
+            return
+        try:
+            async with self.database.sessions() as db:
+                model = await db.scalar(select(Turn.model).where(Turn.id == scope.turn_id))
+            await persist_gitlab_publication(self.database, scope, grant, operation, value, observed_at,
+                                             model=model or scope.model)
+        except Exception:  # Accounting must not turn an observed write into a failed delivery.
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Confirmed GitLab publication accounting is incomplete.", exc_info=True,
+            )
 
     async def retain_host_result(self, result: Any) -> None:
         await self._record(host_result={"value": result})

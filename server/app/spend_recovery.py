@@ -2,7 +2,7 @@
 import asyncio
 import base64
 from collections.abc import Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from decimal import Decimal
 import hashlib
 import json
@@ -33,7 +33,7 @@ class ReceiptError(ValueError):
     """A fixed, safe reason; upstream exception bodies may contain secrets."""
 
 
-def receipt_recovery_configured(settings: 'Settings') -> bool:
+def receipt_recovery_configured(settings: Settings) -> bool:
     return bool(settings.litellm_spend_recovery_enabled and settings.litellm_spend_recovery_base)
 
 
@@ -57,8 +57,8 @@ async def lookup_receipt(
     if created.tzinfo is None:
         raise ReceiptError("invalid_receipt")
     # v2 requires a UTC date window even for an exact request ID.
-    start = (created.astimezone(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
-    end = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
+    start = (created.astimezone(UTC) - timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
+    end = (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
     async with asyncio.timeout(REQUEST_TIMEOUT):
         async with client.stream(
             "GET", base + "/spend/logs/v2",
@@ -126,11 +126,27 @@ def receipt_identity(item: object, row: Mapping[str, object]) -> dict:
     # never consulted by this runtime reconciler.
     request_ids = (metadata.get('taskonaut_request_id'), nested.get('taskonaut_request_id'))
     allowed = {row['id'], row['gateway_id']}
+    if not row['gateway_id'] and row['id'] in request_ids and item.get('status') == 'failure':
+        allowed.add(identifier)
     if (any(value is not None and (not isinstance(value, str) or not value or value not in allowed) for value in calls)
             or any(value is not None and value != row['id'] for value in request_ids)
             or row['id'] not in (identifier, *calls, *request_ids)):
         raise ReceiptError('conflicting_identifiers')
     return {**item, 'metadata': metadata}
+
+
+def _verified_zero_failure(item: Mapping[str, object]) -> bool:
+    if item.get('status') != 'failure':
+        return False
+    for field in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+        value = item.get(field)
+        if value is not None and (type(value) is not int or value != 0):
+            return False
+    metadata = item.get('metadata')
+    if not isinstance(metadata, dict):
+        return False
+    error = metadata.get('error_information')
+    return isinstance(error, dict) and bool(error.get('error_class') or error.get('error_code'))
 
 
 def receipt(value: object, row: Mapping[str, object]) -> tuple[str, str]:
@@ -140,14 +156,17 @@ def receipt(value: object, row: Mapping[str, object]) -> tuple[str, str]:
     if cost is None or item.get('status') not in {'success', 'failure'}:
         raise ReceiptError('invalid_receipt')
     # LiteLLM's spend column defaults to zero when pricing was unavailable.
-    # Actual zero costs returned in normal response headers/usage remain valid.
+    # Only a gateway-confirmed failure with zero tokens and error metadata
+    # proves no charge occurred; other zero amounts stay unverified.
     if Decimal(cost) == 0:
+        if _verified_zero_failure(item):
+            return identifier, '0'
         raise ReceiptError('unverified_zero')
     return identifier, cost
 
 
 class SpendRecovery:
-    def __init__(self, spend: 'Spend') -> None:
+    def __init__(self, spend: Spend) -> None:
         self.spend = spend
         self.task: asyncio.Task[None] | None = None
 
@@ -159,7 +178,7 @@ class SpendRecovery:
 
     def defer(self, row: Mapping[str, object], reason: str) -> None:
         attempts = int(row['cost_recovery_attempts']) + 1
-        retry_at = (datetime.now(timezone.utc) + timedelta(seconds=min(3600, 60 * 2 ** min(attempts - 1, 6)))).isoformat()
+        retry_at = (datetime.now(UTC) + timedelta(seconds=min(3600, 60 * 2 ** min(attempts - 1, 6)))).isoformat()
         self.spend.store.execute('''UPDATE model_requests SET cost_next_attempt_at=?,
             cost_recovery_attempts=cost_recovery_attempts+1,cost_recovery_error=?
             WHERE id=? AND cost IS NULL AND key_hash=? AND gateway_scope=?''',

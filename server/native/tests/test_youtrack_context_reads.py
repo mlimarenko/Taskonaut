@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from app.connector_errors import ConnectorError
 from app.context_contracts import ContextRequirements
-from app.youtrack_tools import YouTrack, source_capture
+from app.integrations.youtrack import YouTrack, source_capture
 
 from taskonaut.agent_graph_predicates import validate_json_value
 
@@ -72,7 +72,7 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError('Unexpected synthetic YouTrack path')
 
         transport = httpx.MockTransport(respond)
-        patcher = patch('app.youtrack_tools.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw))
+        patcher = patch('app.integrations.youtrack.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw))
         patcher.start()
         self.addCleanup(patcher.stop)
 

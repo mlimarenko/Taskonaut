@@ -21,8 +21,9 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from app.automation_sources import EventTrigger, example, normalize
+from app.integrations.events import youtrack_extract
 from app.connector_errors import ConnectorError
-from app.youtrack_tools import ISSUE_FIELDS, YouTrack
+from app.integrations.youtrack import ISSUE_FIELDS, YouTrack
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import text
@@ -308,6 +309,37 @@ class YouTrackSourceContractTests(unittest.TestCase):
         missed = example(trigger) | {"issue": {**example(trigger)["issue"], "summary": "Other", "description": "Other"}}
         self.assertIsNone(normalize(trigger, missed))
 
+    def test_comment_created_extract_and_mention_filters(self):
+        trigger = EventTrigger.model_validate({
+            "provider": "youtrack", "event": "comment.created",
+            "project": "0-1", "mention": "@support-bot",
+            "filters": {"labels_any": ["urgent"], "states": ["Open"]},
+        })
+        payload = example(trigger)
+        payload["issue"]["summary"] = "Support request"
+        payload["issue"]["description"] = "Issue details"
+        payload["issue"]["tags"] = [{"name": "Urgent"}]
+        payload["issue"]["customFields"] = [{"name": "State", "value": {"name": "Open"}}]
+        payload["comment"]["text"] = "Please @support-bot check this"
+        event = youtrack_extract(trigger, payload)
+        self.assertIsNotNone(event)
+        self.assertEqual(event.event_type, "comment.created")
+        self.assertEqual(event.resource_type, "comment")
+        self.assertEqual(event.labels, ("Urgent",))
+        self.assertEqual(event.state, "Open")
+        context = normalize(trigger, payload)
+        self.assertIsNotNone(context)
+        self.assertEqual(context["mention"], "@support-bot")
+        # Self-mention excluded
+        self_payload = {**payload, "comment": {**payload["comment"], "author": {"login": "support-bot", "id": "1-9"}}}
+        self.assertIsNone(normalize(trigger, self_payload))
+        # Code block mention excluded
+        code_payload = {**payload, "comment": {**payload["comment"], "text": "`@support-bot`"}}
+        self.assertIsNone(normalize(trigger, code_payload))
+        # Non-matching state excluded
+        closed_payload = {**payload, "issue": {**payload["issue"], "customFields": [{"name": "State", "value": {"name": "Closed"}}]}}
+        self.assertIsNone(normalize(trigger, closed_payload))
+
 
 class YouTrackPollingTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -339,7 +371,7 @@ class YouTrackPollingTests(unittest.IsolatedAsyncioTestCase):
         self.graphs = AgentGraphs(SimpleNamespace(sessions=self.sessions, settings=self.settings))
         self.actor = SimpleNamespace(id=OWNER, role="member", enabled=True)
         self.provider = ControlledYouTrack()
-        patcher = patch("app.youtrack_tools.httpx.AsyncClient", provider_client(self.provider))
+        patcher = patch("app.integrations.youtrack.httpx.AsyncClient", provider_client(self.provider))
         patcher.start()
         self.addCleanup(patcher.stop)
         await publish_graph(self.graphs, self.actor, self.sessions, support_graph())
@@ -635,7 +667,7 @@ class YouTrackEventPageTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.provider = ControlledYouTrack()
-        patcher = patch("app.youtrack_tools.httpx.AsyncClient", provider_client(self.provider))
+        patcher = patch("app.integrations.youtrack.httpx.AsyncClient", provider_client(self.provider))
         patcher.start()
         self.addCleanup(patcher.stop)
         self.adapter = YouTrack(None)

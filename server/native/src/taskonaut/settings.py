@@ -1,7 +1,5 @@
 """Application configuration. Credentials stay on the trusted API/worker hosts."""
 
-from __future__ import annotations
-
 import base64
 import hashlib
 import os
@@ -62,11 +60,17 @@ def validate_runner_configuration(bindings: list[RunnerBinding], capacity: list[
     capacity = capacity or []
     all_ids = ids + [slot.runner_id for slot in capacity]
     storage = [item for slot in capacity for item in (slot.storage_id, *slot.component_ids())]
-    endpoints = [endpoint_key(url) for slot in capacity for mode in slot.supported_modes()
-                 if (url := slot.endpoint_for(mode)) is not None]
+    endpoints = [
+        endpoint_key(url) for slot in capacity
+        for url in dict.fromkeys(
+            filter(None, (slot.endpoint_for(mode) for mode in slot.supported_modes()))
+        )
+    ]
     historical_storage = {binding.storage_id for binding in bindings}
-    historical_endpoints = {endpoint_key(url) for binding in bindings
-                            for url in (binding.shell_url, binding.desktop_url) if url}
+    historical_endpoints = {
+        endpoint_key(url) for binding in bindings
+        for url in (binding.shell_url, binding.desktop_url) if url
+    }
     if (any(len(values) != len(set(values)) for values in (all_ids, storage, endpoints))
             or historical_storage.intersection(storage) or historical_endpoints.intersection(endpoints)):
         raise ValueError("Runner capacity identities, storage and endpoints must be unique")
@@ -253,10 +257,32 @@ class Settings(BaseSettings):
     inference_acceptance: InferenceAcceptance | None = Field(default=None, validation_alias="TASKONAUT_INFERENCE_ACCEPTANCE")
     inference_budget: InferenceBudget | None = Field(default=None, validation_alias="TASKONAUT_INFERENCE_BUDGET")
     model_timeout_seconds: int = Field(default=300, ge=10, le=900, validation_alias="TASKONAUT_MODEL_TIMEOUT")
+    session_auto_archive_interval_seconds: int = Field(
+        default=600, ge=30, le=86400, validation_alias="TASKONAUT_SESSION_AUTO_ARCHIVE_INTERVAL_SECONDS",
+    )
+    session_auto_archive_automation_failed_hours: int = Field(
+        default=24, ge=0, le=8760, validation_alias="TASKONAUT_SESSION_AUTO_ARCHIVE_AUTOMATION_FAILED_HOURS",
+    )
+    session_auto_archive_automation_idle_hours: int = Field(
+        default=72, ge=0, le=8760, validation_alias="TASKONAUT_SESSION_AUTO_ARCHIVE_AUTOMATION_IDLE_HOURS",
+    )
+    session_auto_archive_slack_failed_hours: int = Field(
+        default=48, ge=0, le=8760, validation_alias="TASKONAUT_SESSION_AUTO_ARCHIVE_SLACK_FAILED_HOURS",
+    )
+    session_auto_archive_slack_idle_hours: int = Field(
+        default=168, ge=0, le=8760, validation_alias="TASKONAUT_SESSION_AUTO_ARCHIVE_SLACK_IDLE_HOURS",
+    )
+    session_auto_archive_web_failed_hours: int = Field(
+        default=48, ge=0, le=8760, validation_alias="TASKONAUT_SESSION_AUTO_ARCHIVE_WEB_FAILED_HOURS",
+    )
+    session_auto_archive_web_idle_hours: int = Field(
+        default=168, ge=0, le=8760, validation_alias="TASKONAUT_SESSION_AUTO_ARCHIVE_WEB_IDLE_HOURS",
+    )
     optional_question_timeout_seconds: int = Field(
         default=90, ge=5, le=900, validation_alias="TASKONAUT_OPTIONAL_QUESTION_TIMEOUT",
     )
     secure_cookies: bool = Field(default=False, validation_alias="TASKONAUT_SECURE_COOKIES")
+    telemetry_enabled: bool = Field(default=True, validation_alias="TASKONAUT_TELEMETRY_ENABLED")
     branding: Annotated[Branding | None, NoDecode] = Field(default=None, validation_alias="TASKONAUT_BRANDING")
 
     @field_validator("branding", mode="before")

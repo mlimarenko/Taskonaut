@@ -2,10 +2,6 @@
 import asyncio
 import time
 from collections.abc import Coroutine
-from typing import TypeVar
-
-
-Result = TypeVar('Result')
 
 
 class ModelSlots:
@@ -91,7 +87,7 @@ class ModelSlots:
     async def __aexit__(self, *exc: object) -> None:
         await self.release_async()
 
-    def run_maintenance(self, coroutine: Coroutine[object, object, Result]) -> asyncio.Task[Result]:
+    def run_maintenance[Result](self, coroutine: Coroutine[object, object, Result]) -> asyncio.Task[Result]:
         """Schedule and return an awaitable task; never retry a cancelled call."""
         entered = False
 
@@ -213,8 +209,8 @@ class PostgresModelSlots(ModelSlots):
     def _claim(self, current):
         from uuid import uuid4
 
-        with self.database.connect() as conn:
-            conn.check_owner()
+        # A slow owner probe must not block release or shutdown.
+        self.database.check_owner()
         with self._guard:
             self.check()
             if not self.capacity:

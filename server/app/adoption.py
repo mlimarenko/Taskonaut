@@ -1,11 +1,11 @@
 """Human adoption derived from persisted submissions, not model/tool call volume."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 
 from .spend import period
 
 
 def report(store, start=None, end=None, *, today=None):
-    today = today or datetime.now(timezone.utc).date()
+    today = today or datetime.now(UTC).date()
     end = end or today
     start = start or end - timedelta(days=29)
     start, end, _, _ = period(start, end)

@@ -5,8 +5,6 @@ whether usage is recorded. Validate the JSON stream while skipping unrelated
 values; only the small allowlisted projection is materialized.
 """
 
-from __future__ import annotations
-
 import codecs
 import json
 import re

@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
-import { CalendarClock, ChevronLeft, History, Plus, Trash2 } from "lucide-react"
-import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow, Textarea } from "@/components/ui"
+import React, { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react"
+import { CalendarClock, ChevronLeft, Pause, Pencil, Play, Plus, Trash2 } from "lucide-react"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow, Tabs, TabsContent, TabsList, TabsTrigger, Textarea } from "@/components/ui"
 import { Card } from "@/components/ui/card"
 import { Choice, keepSessionSearchOpen, SessionChoice, useSessionChoices } from "./settings-choice"
-import { automationDefaultSchedule, automationEventFields, automationFieldLabel, automationFieldPlaceholder, automationSetupNote, automationSourceLabel, automationTriggers } from "./automation-helpers.js"
+import { automationDefaultSchedule, automationEventFields, automationSetupNote, automationSourceLabel, automationTriggers } from "./automation-helpers.js"
 import { automationHistoryMerge, automationRunStatus, automationTiming } from "./automation-helpers.js"
 import { ApiError, csrfToken } from "./api"
 import { definitiveReadDenial } from "./conversation-read-state"
@@ -12,7 +12,7 @@ import { AgentGraphSelectionControl, AgentGraphSelectionNotice, useAgentGraphSel
 import { sameGraph, type GraphChoice } from "./agent-graph-selection-state"
 import { LaunchParameterFields } from "./process-launch"
 import { parseLaunchParameters } from "./process-launch-state"
-import { ProductList, ProductListCount, ProductListEmpty, ProductListPages, ProductListRow, ProductListSearch, ProductRunHistory, RefreshButton, automationRunTone, useRemoteListSearch, type ListActionRef } from "./product-list"
+import { ProductList, ProductListCount, ProductListEmpty, ProductListPages, ProductListRow, ProductListSearch, ProductRunHistory, ProductStatus, RefreshButton, automationRunTone, useRemoteListSearch, type ListActionRef } from "./product-list"
 import { WorkflowErrors } from "./workflow-errors"
 import type { RebaseChoice } from "./draft-rebase"
 import { DraftRebaseReview } from "./draft-rebase-review"
@@ -23,15 +23,16 @@ import {
   testProductAutomationEvent, updateProductAutomation, type AutomationLaunchFields, type AutomationLaunchFieldsQuery, type ListProductAutomationsData,
 } from "./generated/api"
 import {
-  AutomationRequestKeys, automationActions, automationBlocker, automationEditRevision, automationGraphSeed, automationLaunchParameters, automationLaunchSeed, automationLaunchTriggers, automationReadFailureData, automationMetadata, automationNativeError, automationRebase, automationRebaseFieldLabel, automationSamplePayload, automationSharingNotice, automationStatus, beginAutomationLaunchGraph, calendarFrequencies, changeAutomationEvent, changeAutomationEventField, changeAutomationRepository, eventFieldVisible, historySessionHash, initialAutomationLaunchDraft, initialWebhookMapping, isAutomationProvider, setAutomationLaunchValue,
-  automationRevisionConflict, onceUtcInput, onceUtcInstant, validateAutomation,
+  AutomationRequestKeys, automationActions, automationBlocker, automationEditRevision, automationEnvironmentLabel, automationGraphSeed, automationLaunchParameters, automationLaunchSeed, automationLaunchTriggers, automationReadFailureData, automationMetadata, automationNativeError, automationOutcomeDetail, automationOverlapLabel, automationRebase, automationRebaseFieldLabel, automationSamplePayload, automationStatus, beginAutomationLaunchGraph, changeAutomationRepository, connectorEventSummary, historySessionHash, initialAutomationLaunchDraft, isAutomationProvider, setAutomationLaunchValue,
+  automationRevisionConflict, receiverName, validateAutomation,
   type AutomationDefinition, type AutomationHistoryPage, type AutomationInventory, type AutomationPreview,
   type AutomationRebase,
-  type AutomationSchedule, type AutomationTiming, type AutomationTrigger, type AutomationEvent, type ProductAutomation, type AutomationRunResult,
+  type AutomationSchedule, type AutomationTrigger, type ProductAutomation, type AutomationRunResult,
   type AutomationWebhookResult, type AutomationEnvironment, type AutomationConnection,
 } from "./product-automation-data"
 import { listConnections, listProductEnvironments } from "./generated/api"
-import { connectionProviderLabel } from "./connection-instances"
+import { connectionCaption } from "./connection-instances"
+import { CheckField, EventFields, TimingFields } from "./automation-trigger-fields"
 import "./product-automations.css"
 
 const base = "/product/automations"
@@ -48,7 +49,7 @@ const errorLabel = (reason: unknown) => reason instanceof ApiError && reason.sta
 /** `path` identifies the resource; `load` fetches it with a generated SDK call. */
 function useRead<T>(path: string | null, load: (signal: AbortSignal) => Promise<T>, retainOnFailure = false, refreshKey = 0) {
   useI18n()
-  const loader = useRef(load); loader.current = load
+  const loadNow = useEffectEvent(load)
   const [version, setVersion] = useState(0)
   const [state, setState] = useState<{ path: string | null; data?: T; loading: boolean; error: unknown }>({ path: null, loading: false, error: null })
   useEffect(() => {
@@ -56,7 +57,7 @@ function useRead<T>(path: string | null, load: (signal: AbortSignal) => Promise<
     const controller = new AbortController()
     const requestAuth = csrfToken()
     setState(previous => ({ path, data: previous.path === path ? previous.data : undefined, loading: true, error: "" }))
-    void loader.current(controller.signal).then(data => {
+    void loadNow(controller.signal).then(data => {
       if (!controller.signal.aborted && csrfToken() === requestAuth) setState({ path, data, loading: false, error: "" })
     }, error => { if (!controller.signal.aborted && csrfToken() === requestAuth) setState(previous => ({ path, data: automationReadFailureData(path, previous, error, retainOnFailure), loading: false, error })) })
     return () => controller.abort()
@@ -69,7 +70,7 @@ function useRead<T>(path: string | null, load: (signal: AbortSignal) => Promise<
 }
 function TriggerSummary({ trigger }: { trigger: AutomationTrigger }) {
   const { t } = useI18n()
-  if (trigger.event) return <span>{automationSourceLabel(trigger.event.provider)} · {trigger.event.event}</span>
+  if (trigger.event) return <span>{triggerSummaryText(trigger)}</span>
   if (!trigger.schedule) return <span>{t("automation.scheduleUnavailable")}</span>
   return <span>{automationTiming(trigger.schedule)}{trigger.schedule.frequency === "once" ? ` · ${Intl.DateTimeFormat().resolvedOptions().timeZone || t("automation.localTime")}` : ""}</span>
 }
@@ -77,9 +78,10 @@ export function ProductAutomationList({ rows, onReview, actionRef }: { rows: Pro
   const { t } = useI18n()
   return <ProductList label={t("settings.navAutomations")}>{rows.map(row => <ProductListRow key={row.id} icon={CalendarClock} title={row.name}
     status={automationStatus(row)}
-    actions={<Button ref={actionRef(row.id)} variant="ghost" size="sm" onClick={() => onReview(row.id)}>{t("automation.review")}<span className="visually-hidden"> {row.name}</span></Button>}>
-    <ul className="pa-triggers">{row.triggers.map(trigger => <li key={trigger.id}><TriggerSummary trigger={trigger} /></li>)}</ul>
-    {!row.native && <p>{t("automation.reviewMigration")}</p>}
+    meta={row.triggers.length === 1 ? <TriggerSummary trigger={row.triggers[0]} /> : undefined}
+    actions={<Button ref={actionRef(row.id)} variant="ghost" size="sm" onClick={() => onReview(row.id)}>{t("automation.open")}<span className="visually-hidden"> {row.name}</span></Button>}>
+    {row.triggers.length > 1 && <ul className="pa-triggers">{row.triggers.map(trigger => <li key={trigger.id}><TriggerSummary trigger={trigger} /></li>)}</ul>}
+    {!row.native && <p className="ns-muted">{t("automation.reviewMigration")}</p>}
     {row.owned === false && <p className="ns-muted">{t("automation.ownerManaged")}</p>}
     {row.native?.last_error && <p className="pa-warning" role="status">{automationNativeError(row.native.last_error)}</p>}
   </ProductListRow>)}</ProductList>
@@ -203,7 +205,6 @@ export function ProductAutomationsPage({ userId }: { userId: string }) {
   const filtered = Boolean(debouncedSearch) || filter !== "all"
   const emptyRetired = !debouncedSearch && filter === "retired"
   return <section className="product-automations" aria-label={t("automation.savedLabel")}>
-    <p className="ns-help">{t("automation.sharedHelp")}</p>
     <div className="ns-toolbar">
       <ProductListSearch label={t("automation.search")} placeholder={t("automation.searchTrigger")} search={search} />
       <Choice label={t("automation.state")} value={filter} onChange={value => { if (isAutomationFilter(value)) setFilter(value) }}
@@ -220,7 +221,7 @@ export function ProductAutomationsPage({ userId }: { userId: string }) {
         {actionRef => <ProductAutomationList rows={rows} actionRef={actionRef} onReview={id => open("review", id)} />}
       </ProductListPages> : !loading && <ProductListEmpty kind={filtered ? "filter" : "records"}
         title={emptyRetired ? t("automation.noRetired") : filtered ? t("automation.noMatches") : t("automation.noSaved")}
-        description={emptyRetired ? undefined : filtered ? t("automation.tryAnotherSearch") : activeData.capabilities?.create === true ? t("automation.createHelp") : t("automation.createUnavailableHelp")}
+        description={emptyRetired ? undefined : filtered ? t("automation.tryAnotherSearch") : activeData.capabilities?.create === true ? t("automation.eventCreateHelp") : t("automation.createUnavailableHelp")}
          action={filtered ? <Button variant="ghost" onClick={() => {
            search.clear(); setFilter("all")
          }}>{t("automation.clearFilters")}</Button> : undefined} />}
@@ -235,17 +236,6 @@ function isAutomationFilter(value: string): value is AutomationFilter {
   return Object.hasOwn(filterLabels, value)
 }
 
-export function AutomationReadiness({ preview }: { preview: AutomationPreview }) {
-  const { t } = useI18n()
-  return <div className="pa-readiness">
-    <div className="ns-record-title"><h3>{t("automation.migrationReadiness")}</h3><span className="ns-badge">{preview.supported && !preview.blockers.length ? t("automation.supportedDefinition") : t("automation.blocked")}</span></div>
-    <p>{automationSharingNotice()}</p>
-    {preview.blockers.length > 0 && <ul className="pa-blockers">{preview.blockers.map(code => <li key={code}>{automationBlocker(code)}</li>)}</ul>}
-    {preview.native?.last_error && <p className="pa-warning" role="status">{automationNativeError(preview.native.last_error)}</p>}
-    {preview.native && <p>{automationStatus(preview).label}{preview.native.sync_state !== "ready" ? ` · ${t("automation.refreshScheduler")}` : ""}</p>}
-    <p>{t("automation.readinessHelp")}</p>
-  </div>
-}
 const wallClock = (local: string) => {
   const [day, clock = "00:00:00"] = local.split("T")
   return formatDate(`${day}T${clock.slice(0, 8)}Z`, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" })
@@ -255,80 +245,248 @@ const offsetText = (seconds: number) => {
   const total = Math.abs(Math.round(seconds / 60)), sign = seconds < 0 ? "-" : "+"
   return `UTC${sign}${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`
 }
-/** Next fires, DST handling, admission fences and the last actual receipt. */
-function AutomationSchedulePanel({ preview, onClose }: { preview: AutomationPreview; onClose: () => void }) {
+
+function triggerSummaryText(trigger: AutomationTrigger): string {
+  if (trigger.event) return connectorEventSummary(trigger.event) ?? `${automationSourceLabel(trigger.event.provider)} · ${trigger.event.event}`
+  if (!trigger.schedule) return t("automation.scheduleUnavailable")
+  return automationTiming(trigger.schedule)
+}
+
+function reviewSubtitle(preview: AutomationPreview): string {
+  const triggers = automationTriggers(preview.definition)
+  const firstTrigger = triggers[0] ? triggerSummaryText(triggers[0]) : ""
+  const extraTriggers = triggers.length > 1 ? ` (+${formatNumber(triggers.length - 1)})` : ""
+  const triggerPart = firstTrigger ? `${firstTrigger}${extraTriggers}` : ""
+  const graphPart = preview.definition.graph
+    ? t("automation.graphRevision", { id: preview.definition.graph.id, revision: formatNumber(preview.definition.graph.revision) })
+    : ""
+  return [triggerPart, graphPart].filter(Boolean).join(" · ")
+}
+
+function scheduleSyncLabels(): Record<AutomationSchedule["sync"], string> {
+  return {
+    ready: t("automation.schedulerReady"),
+    pending: t("automation.schedulerPending"),
+    blocked: t("automation.schedulerBlocked"),
+    not_migrated: t("automation.desiredNotMigrated"),
+  }
+}
+
+function scheduleAdmissionLabels(): Record<AutomationSchedule["admission"], string> {
+  return {
+    accept: t("automation.admissionAccept"),
+    fenced_disabled: t("automation.admissionDisabled"),
+    fenced_retired: t("automation.admissionRetired"),
+    fenced_stale: t("automation.admissionStale"),
+    fenced_blocked: t("automation.admissionBlocked"),
+    not_migrated: t("automation.admissionNotMigrated"),
+  }
+}
+
+function scheduleMissedReason(reason: string | null | undefined): string {
+  if (!reason) return ""
+  return ({
+    catchup_window: t("automation.missedCatchupWindow"),
+    disabled: t("automation.missedDisabled"),
+    authority_revoked: t("automation.missedAuthorityRevoked"),
+    rate_limited: t("automation.missedRateLimited"),
+    legacy_active: t("automation.missedLegacyActive"),
+    context_requires_owner: t("automation.missedContext"),
+  } as Record<string, string>)[reason] ?? ""
+}
+
+function AutomationIssuesCallout({ preview }: { preview: AutomationPreview }) {
+  const { t } = useI18n()
+  const schedule = preview.schedule
+  const hasBlockers = preview.blockers.length > 0
+  const hasSyncError = Boolean(preview.native?.last_error)
+  const hasAdmissionBlock = Boolean(schedule && schedule.admission !== "accept")
+  const hasRevokedAuthority = schedule?.authority === "revoked"
+  const unmigrated = !preview.native
+  if (!unmigrated && !hasBlockers && !hasSyncError && !hasAdmissionBlock && !hasRevokedAuthority) return null
+  const admission = scheduleAdmissionLabels()
+  const danger = hasBlockers || preview.native?.sync_state === "blocked" || hasRevokedAuthority
+  const title = unmigrated
+    ? t("automation.notMigrated")
+    : danger
+      ? t("automation.blocked")
+      : t("automation.needsReview")
+  return <div className="ns-callout" data-tone={danger ? "danger" : undefined} role="status">
+    <p className="ns-callout-title">{title}</p>
+    {unmigrated && <p>{t("automation.reviewMigration")}</p>}
+    {preview.native?.last_error && <p>{automationNativeError(preview.native.last_error)}</p>}
+    {schedule && schedule.admission !== "accept" && <p>{admission[schedule.admission]}</p>}
+    {hasRevokedAuthority && <p>{t("automation.authorityRevoked")}</p>}
+    {hasBlockers && <ul>{preview.blockers.map(code => <li key={code}>{automationBlocker(code, preview.definition.triggers)}</li>)}</ul>}
+  </div>
+}
+
+function AutomationSummaryGrid({ preview, onClose }: { preview: AutomationPreview; onClose: () => void }) {
+  const { t } = useI18n()
+  const { schedule, definition } = preview
+  const next = schedule?.next_fire ? schedule.occurrences.find(item => item.utc === schedule.next_fire) : undefined
+  const last = schedule?.last_outcome
+  const missed = schedule ? scheduleMissedReason(schedule.missed_reason) : ""
+  const hasSkippedMetrics = Boolean(schedule && (schedule.missed_catchup > 0 || schedule.skipped_overlap > 0 || missed))
+  const processLabel = definition.graph
+    ? t("automation.graphRevision", { id: definition.graph.id, revision: formatNumber(definition.graph.revision) })
+    : t("automation.graphRequiredBeforeActivation")
+  const contextParts = [
+    definition.session_id ? t("automation.fromSelectedChat") : automationEnvironmentLabel(definition.environment_id),
+    !definition.session_id && definition.connection_ids.length
+      ? t("automation.connectionsSelected", { count: definition.connection_ids.length })
+      : "",
+    !definition.session_id && (definition.repo_url || definition.github_repository_id)
+      ? definition.repo_url || t("automation.repositoryId", { id: String(definition.github_repository_id) })
+      : "",
+  ].filter(Boolean)
+  const overlapText = automationOverlapLabel(schedule?.overlap ?? definition.overlap, definition.session_id, definition.queue_events)
+  return <dl className="ns-summary-grid">
+    {schedule && <div className="ns-summary-item">
+      <dt>{t("automation.nextRun")}</dt>
+      <dd>
+        {schedule.next_fire
+          ? <>
+            <span>{next ? wallClock(next.local) : utcClock(schedule.next_fire)}</span>
+            {next && <small>{offsetText(next.offset_seconds)}</small>}
+          </>
+          : <span>{t("automation.nextFireNone")}</span>}
+      </dd>
+    </div>}
+    {schedule && <div className="ns-summary-item">
+      <dt>{t("automation.lastRun")}</dt>
+      <dd>
+        {last ? <>
+          <ProductStatus value={{ tone: automationRunTone(last.status || last.outcome), label: automationRunStatus({ status: last.status, outcome: last.outcome }) }} />
+          <small>{timeLabel(last.recorded_at)}{last.detail ? ` · ${automationOutcomeDetail(last.detail)}` : ""}</small>
+          {last.session_id && <a className="ns-link" href={`#${encodeURIComponent(last.session_id)}`} onClick={onClose}>{t("automation.openSession")}</a>}
+        </> : <span>{t("automation.lastOutcomeNone")}</span>}
+      </dd>
+    </div>}
+    <div className="ns-summary-item">
+      <dt>{t("automation.processAndEnv")}</dt>
+      <dd>
+        <span>{processLabel}</span>
+        {contextParts.length > 0 && <small>{contextParts.join(" · ")}</small>}
+      </dd>
+    </div>
+    <div className="ns-summary-item">
+      <dt>{t("automation.runPolicy")}</dt>
+      <dd>
+        <span>{definition.max_runs_per_hour === null ? t("automation.noCap") : t("automation.runsPerHour", { count: definition.max_runs_per_hour })}</span>
+        <small>{overlapText}</small>
+        {hasSkippedMetrics && schedule && <small>
+          {t("automation.missedOverlap", {
+            catchup: formatNumber(schedule.missed_catchup),
+            overlap: formatNumber(schedule.skipped_overlap),
+          })}{missed ? ` · ${missed}` : ""}
+        </small>}
+      </dd>
+    </div>
+  </dl>
+}
+
+/** Next fires, DST handling, and schedule policy details. */
+function AutomationScheduleDetails({ preview }: { preview: AutomationPreview }) {
   const { t } = useI18n()
   const schedule = preview.schedule
   if (!schedule) return null
-  const desired: Record<AutomationSchedule["desired"], string> = {
-    enabled: t("automation.desiredEnabled"), disabled: t("automation.desiredDisabled"),
-    retired: t("automation.desiredRetired"), not_migrated: t("automation.desiredNotMigrated"),
-  }
-  const sync: Record<AutomationSchedule["sync"], string> = {
-    ready: t("automation.schedulerReady"), pending: t("automation.schedulerPending"), blocked: t("automation.schedulerBlocked"),
-    not_migrated: t("automation.desiredNotMigrated"),
-  }
-  const admission: Record<AutomationSchedule["admission"], string> = {
-    accept: t("automation.admissionAccept"), fenced_disabled: t("automation.admissionDisabled"),
-    fenced_retired: t("automation.admissionRetired"), fenced_stale: t("automation.admissionStale"),
-    fenced_blocked: t("automation.admissionBlocked"), not_migrated: t("automation.admissionNotMigrated"),
-  }
   const dst: Record<AutomationSchedule["occurrences"][number]["dst"], string> = {
     normal: t("automation.dstNormal"), fold_first: t("automation.dstFoldFirst"), fold_second: t("automation.dstFoldSecond"),
   }
-  const missed = schedule.missed_reason ? ({
-    catchup_window: t("automation.missedCatchupWindow"), disabled: t("automation.missedDisabled"),
-    authority_revoked: t("automation.missedAuthorityRevoked"), rate_limited: t("automation.missedRateLimited"),
-    legacy_active: t("automation.missedLegacyActive"), context_requires_owner: t("automation.missedContext"),
-  } as Record<string, string>)[schedule.missed_reason] : ""
-  const next = schedule.next_fire ? schedule.occurrences.find(item => item.utc === schedule.next_fire) : undefined
-  const last = schedule.last_outcome
+  const hasDstFold = schedule.occurrences.some(item => item.dst !== "normal")
   const triggerNumber = new Map(preview.definition.triggers.map((trigger, index) => [trigger.id, index + 1]))
   const manyTriggers = preview.definition.triggers.filter(trigger => trigger.schedule).length > 1
-  return <section className="pa-schedule" aria-label={t("automation.scheduleTitle")}>
-    <div className="ns-record-title"><h3>{t("automation.scheduleTitle")}</h3><span className="ns-badge">{desired[schedule.desired]}</span>
-      {(schedule.desired !== "retired" || schedule.sync !== "ready") && <span className="ns-badge">{sync[schedule.sync]}</span>}</div>
-    <p>{t("automation.scheduleLifecycle")}</p>
-    {schedule.admission !== "accept" && <p className="pa-warning" role="status">{admission[schedule.admission]}</p>}
-    {schedule.authority === "revoked" && <p className="pa-warning" role="status">{t("automation.authorityRevoked")}</p>}
-    <dl>
-      <dt>{t("automation.nextFire")}</dt>
-      <dd>{schedule.next_fire ? <>{utcClock(schedule.next_fire)}{next ? <> · {wallClock(next.local)} {offsetText(next.offset_seconds)}</> : null}</> : t("automation.nextFireNone")}
-        {schedule.next_fire && <small>{schedule.next_fire_source === "temporal" ? t("automation.nextFireTemporal") : t("automation.nextFireComputed")}</small>}</dd>
-      <dt>{t("automation.ownerScope")}</dt>
-      <dd>{schedule.owned ? t("automation.ownerYou") : t("automation.ownerOther", { owner: schedule.owner_id })}</dd>
-      <dt>{t("automation.schedulePolicy")}</dt>
-      <dd>{t("automation.schedulePolicyValue", {
-        minutes: formatNumber(schedule.catchup_seconds / 60),
-        jitter: schedule.jitter_seconds === 0 ? t("automation.jitterNone") : t("automation.jitterSeconds", { count: schedule.jitter_seconds }),
-        overlap: t("automation.overlapAll"),
-      })}</dd>
-    </dl>
-    <h4>{t("automation.occurrencesTitle")}</h4>
+  return <div className="pa-section">
+    {preview.definition.triggers.length > 1 && <>
+      <h3>{t("automation.triggersTitle")}</h3>
+      <ul className="pa-triggers">{automationTriggers(preview.definition).map(trigger => <li key={trigger.id}><TriggerSummary trigger={trigger} /></li>)}</ul>
+    </>}
+    <h3>{t("automation.occurrencesTitle")}</h3>
     {schedule.occurrences.length ? <TableRegion className="ns-table" aria-label={t("automation.occurrencesTitle")}>
-      <Table><TableHeader><TableRow>{manyTriggers && <TableHead>{t("automation.triggerColumn")}</TableHead>}<TableHead>{t("automation.localTime")}</TableHead><TableHead>{t("automation.utcTime")}</TableHead><TableHead>{t("automation.dstColumn")}</TableHead></TableRow></TableHeader>
+      <Table><TableHeader><TableRow>
+        {manyTriggers && <TableHead>{t("automation.triggerColumn")}</TableHead>}
+        <TableHead>{t("automation.localTime")}</TableHead>
+        <TableHead>{t("automation.utcTime")}</TableHead>
+        {hasDstFold && <TableHead>{t("automation.dstColumn")}</TableHead>}
+      </TableRow></TableHeader>
         <TableBody>{schedule.occurrences.map((item, index) => <TableRow key={`${item.trigger_id}:${item.utc}:${index}`}>
           {manyTriggers && <TableCell>{t("automation.triggerNumber", { number: formatNumber(triggerNumber.get(item.trigger_id) ?? 0) })}</TableCell>}
           <TableCell>{wallClock(item.local)}<small>{offsetText(item.offset_seconds)}</small></TableCell>
           <TableCell>{utcClock(item.utc)}</TableCell>
-          <TableCell>{dst[item.dst]}</TableCell>
+          {hasDstFold && <TableCell>{dst[item.dst]}</TableCell>}
         </TableRow>)}</TableBody></Table>
     </TableRegion> : <p className="ns-muted">{t("automation.noOccurrences")}</p>}
     {schedule.gaps.length > 0 && <ul className="pa-gaps">{schedule.gaps.map((gap, index) => <li key={`${gap.trigger_id}:${gap.local}:${index}`}>{t("automation.dstGap", { time: wallClock(gap.local) })}</li>)}</ul>}
-    <h4>{t("automation.lastOutcome")}</h4>
-    {last ? <dl>
-      <dt>{t("settings.status")}</dt><dd>{automationRunStatus({ status: last.status, outcome: last.outcome })}</dd>
-      <dt>{t("automation.scheduledAt")}</dt><dd>{last.scheduled_at ? utcClock(last.scheduled_at) : "—"}</dd>
-      <dt>{t("automation.admittedAt")}</dt><dd>{last.admitted_at ? utcClock(last.admitted_at) : "—"}</dd>
-      <dt>{t("automation.recordedAt")}</dt><dd>{utcClock(last.recorded_at)}</dd>
-      <dt>{t("automation.detail")}</dt><dd>{last.detail || "—"}</dd>
-    </dl> : <p className="ns-muted">{t("automation.lastOutcomeNone")}</p>}
-    {last?.session_id && <a className="ns-link" href={`#${encodeURIComponent(last.session_id)}`} onClick={onClose}>{t("automation.openSession")}</a>}
-    <p className="ns-field-hint">{t("automation.missedOverlap", {
-      catchup: formatNumber(schedule.missed_catchup), overlap: formatNumber(schedule.skipped_overlap),
-    })}{missed ? ` · ${missed}` : ""}</p>
-  </section>
+    <dl className="ns-settings-summary">
+      <div>
+        <dt>{t("automation.ownerScope")}</dt>
+        <dd>{schedule.owned ? t("automation.ownerSelf") : schedule.owner_id}</dd>
+      </div>
+      <div>
+        <dt>{t("automation.schedulePolicy")}</dt>
+        <dd>{t("automation.schedulePolicyValue", {
+          minutes: formatNumber(schedule.catchup_seconds / 60),
+          jitter: schedule.jitter_seconds === 0 ? t("automation.jitterNone") : t("automation.jitterSeconds", { count: schedule.jitter_seconds }),
+          overlap: automationOverlapLabel(schedule.overlap, preview.definition.session_id, preview.definition.queue_events),
+        })}</dd>
+      </div>
+    </dl>
+  </div>
 }
+
+function AutomationSettingsPanel({ preview, busy, historyVersion, onSetup, onClose }: {
+  preview: AutomationPreview
+  busy: boolean
+  historyVersion: number
+  onSetup: (provider: string, secret: string, done: (result: AutomationWebhookResult) => void) => Promise<void>
+  onClose: () => void
+}) {
+  const { t } = useI18n()
+  const { definition, schedule, capabilities: caps } = preview
+  const entries: ([string, React.ReactNode] | null)[] = [
+    [t("automation.runIn"), definition.session_id
+      ? <a className="ns-link" href={`#${encodeURIComponent(definition.session_id)}`} onClick={onClose}>{t("automation.continueExistingChat")}</a>
+      : t("automation.newChatEachRun")],
+    [t("automation.agentGraph"), definition.graph
+      ? t("automation.graphRevision", { id: definition.graph.id, revision: formatNumber(definition.graph.revision) })
+      : t("automation.graphRequiredBeforeActivation")],
+    !definition.session_id && definition.connection_ids.length
+      ? [t("settings.connections"), t("automation.connectionsSelected", { count: definition.connection_ids.length })]
+      : null,
+    !definition.session_id && (definition.repo_url || definition.github_repository_id)
+      ? [t("automation.repository"), definition.repo_url || t("automation.repositoryId", { id: String(definition.github_repository_id) })]
+      : null,
+    !definition.session_id
+      ? [t("automation.environment"), automationEnvironmentLabel(definition.environment_id)]
+      : null,
+    [t("automation.hourlyLimit"), definition.max_runs_per_hour === null ? t("automation.noCap") : t("automation.runsCount", { count: definition.max_runs_per_hour })],
+    [t("automation.eventHandling"), automationOverlapLabel(schedule?.overlap ?? definition.overlap, definition.session_id, definition.queue_events)],
+    definition.mode !== "modal" ? [t("automation.executionMode"), definition.mode] : null,
+    definition.self_management.instructions || definition.self_management.schedule
+      ? [t("automation.selfManagement"), t("automation.selfManagementEnabled")]
+      : null,
+    Object.keys(definition.metadata).length
+      ? [t("automation.metadata"), Object.entries(definition.metadata).map(([key, value]) => `${key}: ${value}`).join("\n")]
+      : null,
+  ]
+  const visibleEntries = entries.filter((entry): entry is [string, React.ReactNode] => Boolean(entry))
+
+  return <>
+    <section className="pa-section">
+      <h3>{t("automation.workflowInstructions")}</h3>
+      <pre>{definition.prompt}</pre>
+    </section>
+    {visibleEntries.length > 0 && <section className="pa-section">
+      <h3>{t("automation.savedExecutionSettings")}</h3>
+      <dl className="ns-settings-summary">{visibleEntries.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl>
+    </section>}
+    {definition.triggers.some(trigger => trigger.event) && (caps?.webhook || caps?.test_event) && (
+      <EventTools preview={preview} busy={busy} version={historyVersion} onSetup={onSetup} />
+    )}
+  </>
+}
+
 function HistoryRows({ id }: { id: string }) {
   const { t } = useI18n()
   const heading = useRef<HTMLHeadingElement>(null)
@@ -342,7 +500,7 @@ function HistoryRows({ id }: { id: string }) {
     id: row.occurrence,
     at: <>{timeLabel(row.created_at)}{row.engine === "legacy" && <small>{t("automation.savedLegacyRun")}</small>}</>,
     status: { tone: automationRunTone(row.status || row.outcome), label: automationRunStatus(row) },
-    detail: row.detail || undefined,
+    detail: automationOutcomeDetail(row.detail) || undefined,
     href: historySessionHash(row),
   }))
   const loadMore = () => {
@@ -350,7 +508,7 @@ function HistoryRows({ id }: { id: string }) {
     else if (denied && cursor) setCursor(null)
     else refresh()
   }
-  return <section className="pa-history"><h3 ref={heading} tabIndex={-1}><History size={16} />{t("automation.runHistory")}</h3>
+  return <section className="pa-history" aria-label={t("automation.runHistory")}><h3 ref={heading} tabIndex={-1} className="visually-hidden">{t("automation.runHistory")}</h3>
     <ProductListPages rows={rows} hasMore={Boolean(data?.next_cursor || error)} loadingMore={loading} onMore={loadMore}
       emptyFocus={heading} error={rows.length ? error : undefined} loadingLabel={t("automation.loadingHistory")}
       label={error ? t("automation.retryHistory") : t("automation.loadEarlierRuns")}>
@@ -361,7 +519,7 @@ function HistoryRows({ id }: { id: string }) {
   </section>
 }
 
-function EventTools({ preview, busy, version, onSetup }: {
+export function EventTools({ preview, busy, version, onSetup }: {
   preview: AutomationPreview; busy: boolean; version: number
   onSetup: (provider: string, secret: string, done: (result: AutomationWebhookResult) => void) => Promise<void>
 }) {
@@ -371,7 +529,7 @@ function EventTools({ preview, busy, version, onSetup }: {
   const [provider, setProvider] = useState(""), [secret, setSecret] = useState(""), [generated, setGenerated] = useState("")
   const [setupNotice, setSetupNotice] = useState<"" | "saved" | "unconfirmed">(""), [sampleIndex, setSampleIndex] = useState("0")
   const [payload, setPayload] = useState<string | null>(null), [eventHeader, setEventHeader] = useState<string | null>(null)
-  const [testResult, setTestResult] = useState<{ matches: boolean; count?: number } | null>(null), [testError, setTestError] = useState<unknown>(null), [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState<{ matches: boolean; ids: string[]; provider: string } | null>(null), [testError, setTestError] = useState<unknown>(null), [testing, setTesting] = useState(false)
   const request = useRef<AbortController | null>(null)
   const id = useId()
   useEffect(() => () => request.current?.abort(), [])
@@ -380,16 +538,28 @@ function EventTools({ preview, busy, version, onSetup }: {
     window.addEventListener("taskonaut:access-changed", clear)
     return () => window.removeEventListener("taskonaut:access-changed", clear)
   }, [resource.refresh])
-  const receivers = resource.data?.providers.filter(row => !["session", "slack"].includes(row.provider)) ?? []
+  const receivers = resource.data?.providers.filter(row => row.url.trim()) ?? []
   const selected = receivers.find(row => row.provider === provider) ?? receivers[0]
-  const samples = resource.data?.providers.flatMap(row => row.examples.map(sample => ({ ...sample, provider: row.provider }))) ?? []
+  const providerTriggers = (name: string) => preview.definition.triggers.filter(trigger => trigger.event?.provider === name)
+  const providerLabel = (name: string) => receiverName(preview.definition.triggers, name)
+  const triggerLabel = (trigger: AutomationTrigger) => {
+    const label = triggerSummaryText(trigger)
+    const duplicate = preview.definition.triggers.some(other =>
+      other.id !== trigger.id && other.event && triggerSummaryText(other) === label)
+    return duplicate ? `${label} · ${trigger.id}` : label
+  }
+  const samples = resource.data?.providers.flatMap(row => row.examples.map(sample => {
+    const trigger = providerTriggers(row.provider).find(item => item.id === sample.trigger_id)
+    const label = trigger ? triggerLabel(trigger) : `${providerLabel(row.provider)} · ${sample.trigger_id}`
+    return { ...sample, provider: row.provider, label }
+  })) ?? []
   const sample = samples[Number(sampleIndex)] ?? samples[0]
   const currentPayload = payload ?? (sample ? JSON.stringify(sample.payload, null, 2) : "")
-  const requiredSecret = selected && ["linear", "pagerduty"].includes(selected.provider)
+  const requiredSecret = selected?.secret_required ?? false
   return <section className="pa-event-tools"><h3>{t("automation.eventSources")}</h3>
     {resource.loading && <p className="ns-muted" role="status">{t("automation.loadingReceiver")}</p>}
     {resource.error && <p className="ns-error" role="alert">{resource.error}<Button variant="outline" onClick={resource.refresh}>{t("automation.retryEventSources")}</Button></p>}
-    {resource.data && <ul className="pa-triggers">{resource.data.providers.map(row => <li key={row.provider}>{automationSourceLabel(row.provider)} · {row.ready ? t("automation.receiverReady") : t("automation.receiverSetupRequired")}</li>)}</ul>}
+    {receivers.length > 0 && <ul className="pa-triggers">{receivers.map(row => <li key={row.provider}>{providerLabel(row.provider)} · {row.ready ? t("automation.receiverReady") : t("automation.receiverSetupRequired")}</li>)}</ul>}
     {preview.capabilities?.webhook && selected && <details><summary>{t("automation.configureReceiver")}</summary>
       <form className="ns-fields pa-tool-form" onSubmit={event => {
         event.preventDefault(); setGenerated(""); setSetupNotice("")
@@ -399,7 +569,7 @@ function EventTools({ preview, busy, version, onSetup }: {
           resource.refresh()
         })
       }}>
-        <div className="ns-field"><label htmlFor={`${id}-provider`}>{t("automation.provider")}</label><Choice id={`${id}-provider`} label={t("automation.webhookProvider")} value={selected.provider} disabled={busy} options={receivers.map(row => ({ value: row.provider, label: automationSourceLabel(row.provider) }))} onChange={value => { setProvider(value); setSecret(""); setGenerated(""); setSetupNotice("") }} /></div>
+        <div className="ns-field"><label htmlFor={`${id}-provider`}>{t("automation.provider")}</label><Choice id={`${id}-provider`} label={t("automation.webhookProvider")} value={selected.provider} disabled={busy} options={receivers.map(row => ({ value: row.provider, label: providerLabel(row.provider) }))} onChange={value => { setProvider(value); setSecret(""); setGenerated(""); setSetupNotice("") }} /></div>
         <div className="ns-field"><label htmlFor={`${id}-url`}>{t("automation.webhookUrl")}</label><Input id={`${id}-url`} readOnly value={selected.url} onFocus={event => event.currentTarget.select()} /></div>
         <p className="ns-field-hint">{automationSetupNote(selected.provider)}</p>
         <div className="ns-field"><label htmlFor={`${id}-secret`}>{requiredSecret ? t("automation.signingSecret") : t("automation.signingSecretOptional")}</label><Input id={`${id}-secret`} type="password" autoComplete="new-password" required={requiredSecret} minLength={16} maxLength={512} disabled={busy} value={secret} onChange={event => setSecret(event.target.value)} /></div>
@@ -422,7 +592,7 @@ function EventTools({ preview, busy, version, onSetup }: {
           }, signal: controller.signal })
           if (controller.signal.aborted || csrfToken() !== requestAuth) return
           if (result.started !== false) throw new InterfaceError("automation.filterOnlyUnconfirmed")
-          setTestResult({ matches: result.matches, count: result.context?.matched_trigger_ids?.length })
+          setTestResult({ matches: result.matches, ids: result.context?.matched_trigger_ids ?? [], provider: sample.provider })
         } catch (reason) {
           if (!controller.signal.aborted && csrfToken() === requestAuth) {
             setTestError(reason)
@@ -430,16 +600,26 @@ function EventTools({ preview, busy, version, onSetup }: {
         } finally { if (request.current === controller && csrfToken() === requestAuth) setTesting(false) }
       }}>
         <p className="ns-field-hint">{t("automation.testFiltersHelp")}</p>
-        <div className="ns-field"><label htmlFor={`${id}-sample`}>{t("automation.sample")}</label><Choice id={`${id}-sample`} label={t("automation.sampleEvent")} value={String(samples.indexOf(sample))} disabled={busy || testing} options={samples.map((value, index) => ({ value: String(index), label: `${automationSourceLabel(value.provider)} · ${t("automation.triggerNumber", { number: formatNumber(preview.definition.triggers.findIndex(trigger => trigger.id === value.trigger_id) + 1) })}` }))} onChange={value => { setSampleIndex(value); setPayload(null); setEventHeader(null); setTestResult(null); setTestError(null) }} /></div>
-        {sample.provider === "github" && <div className="ns-field"><label htmlFor={`${id}-header`}>{t("automation.githubEventHeader")}</label><Input id={`${id}-header`} value={eventHeader ?? sample.event_header} maxLength={80} disabled={busy || testing} onChange={event => { setEventHeader(event.target.value); setTestResult(null) }} /></div>}
+        <div className="ns-field">
+          <label htmlFor={`${id}-sample`}>{t("automation.sample")}</label>
+          <Choice id={`${id}-sample`} label={t("automation.sampleEvent")} value={String(samples.indexOf(sample))}
+            disabled={busy || testing} options={samples.map(({ label }, index) => ({ value: String(index), label }))}
+            onChange={value => { setSampleIndex(value); setPayload(null); setEventHeader(null); setTestResult(null); setTestError(null) }} />
+        </div>
+        {sample.event_header && <div className="ns-field"><label htmlFor={`${id}-header`}>{t("automation.eventHeader")}</label><Input id={`${id}-header`} value={eventHeader ?? sample.event_header} maxLength={80} disabled={busy || testing} onChange={event => { setEventHeader(event.target.value); setTestResult(null) }} /></div>}
         <div className="ns-field"><label htmlFor={`${id}-payload`}>{t("automation.sampleJson")}</label><Textarea id={`${id}-payload`} rows={9} required disabled={busy || testing} value={currentPayload} onChange={event => { setPayload(event.target.value); setTestResult(null) }} /></div>
         <Button type="submit" variant="outline" disabled={busy || testing}>{testing ? t("automation.testing") : t("automation.testFilters")}</Button>
-        {testResult && <p className="ns-notice" role="status">{testResult.matches ? testResult.count !== undefined ? t("automation.testMatchedCount", { count: testResult.count }) : t("automation.testMatched") : t("automation.testNoMatch")}</p>}
-        <WorkflowErrors error={testError} />
+        {testResult && <div className="ns-notice" role="status">
+          <p>{testResult.matches ? t("automation.testMatched") : t("automation.testNoMatch")}</p>
+          {testResult.matches && <ul>{providerTriggers(testResult.provider)
+            .filter(trigger => testResult.ids.includes(trigger.id))
+            .map(trigger => <li key={trigger.id}>{triggerLabel(trigger)}</li>)}</ul>}
+        </div>}
+        {Boolean(testError) && <p className="ns-error" role="alert">{t("automation.testFailed")}</p>}
       </form>
     </details>}
     {Boolean(resource.data?.deliveries.length) && <details><summary>{t("automation.recentDeliveries")}</summary><TableRegion className="ns-table" aria-label={t("automation.recentDeliveries")}><Table><TableHeader><TableRow><TableHead>{t("automation.received")}</TableHead><TableHead>{t("settings.status")}</TableHead><TableHead>{t("automation.detail")}</TableHead></TableRow></TableHeader><TableBody>
-      {resource.data!.deliveries.map((row, index) => <TableRow key={`${row.received_at}:${index}`}><TableCell>{timeLabel(row.received_at)}</TableCell><TableCell>{automationRunStatus({ status: row.status, outcome: row.status })}</TableCell><TableCell>{row.detail || "—"}</TableCell></TableRow>)}
+      {resource.data!.deliveries.map((row, index) => <TableRow key={`${row.received_at}:${index}`}><TableCell>{timeLabel(row.received_at)}</TableCell><TableCell>{automationRunStatus({ status: row.status, outcome: row.status })}</TableCell><TableCell>{automationOutcomeDetail(row.detail) || "—"}</TableCell></TableRow>)}
     </TableBody></Table></TableRegion></details>}
   </section>
 }
@@ -666,52 +846,83 @@ function AutomationDialog({ id, mode, canCreate, eventChoices, onMode, onSaved, 
   const ready = preview.data, actions = ready ? automationActions(ready) : null
   const caps = ready?.capabilities
   const retired = ready?.native?.state === "deleted"
+  const syncLabel = scheduleSyncLabels()
+  const primaryAction = caps?.migrate ? "migrate" : (ready?.native?.state === "paused" && caps?.enable) ? "enable" : "run"
   return <Dialog open onOpenChange={open => { if (!open && !pending.current) onClose() }}><DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="native-settings-dialog pa-dialog"
+    onOpenAutoFocus={event => {
+      if (mode === "review" && title.current) {
+        event.preventDefault()
+        title.current.focus()
+      }
+    }}
     onEscapeKeyDown={event => {
       if (pending.current || confirm) { event.preventDefault(); if (!pending.current) cancelConfirmation() }
       else keepSessionSearchOpen(event)
     }}
     onCloseAutoFocus={event => { event.preventDefault(); restoreFocus() }}>
-    <DialogHeader><DialogTitle ref={title} tabIndex={-1}>{mode === "new" ? t("automation.create") : mode === "edit" ? t("automation.editAutomation") : ready?.definition.name || t("automation.reviewAutomation")}</DialogTitle>
-      <DialogDescription>{mode === "review" ? t("automation.reviewDescription") : t("automation.savePausedDescription")}</DialogDescription></DialogHeader>
+    <DialogHeader>
+      <div className="ns-dialog-title-row">
+        <DialogTitle ref={title} tabIndex={-1}>{mode === "new" ? t("automation.create") : mode === "edit" ? t("automation.editAutomation") : ready?.definition.name || t("automation.reviewAutomation")}</DialogTitle>
+        {mode === "review" && ready && <ProductStatus value={automationStatus(ready)} />}
+        {mode === "review" && ready?.schedule && ready.schedule.sync !== "ready" && ready.schedule.desired !== "retired" && (
+          <span className="ns-badge">{syncLabel[ready.schedule.sync]}</span>
+        )}
+      </div>
+      <DialogDescription className="ns-dialog-subtitle">
+        {mode === "review" ? (ready ? reviewSubtitle(ready) : t("automation.reviewDescription")) : t("automation.savePausedDescription")}
+      </DialogDescription>
+    </DialogHeader>
     {((preview.error && !editConflict) || models.error) && <p className="ns-error" role="alert">{models.error || preview.error}<Button variant="outline" onClick={() => { if (preview.error) preview.refresh(); if (models.error) models.refresh() }}>{t("automation.retry")}</Button></p>}
-    {id && !ready && preview.loading && <p role="status">{t("automation.loadingDefinition")}</p>}
+    {id && !ready && preview.loading && <p className="ns-muted" role="status">{t("automation.loadingDefinition")}</p>}
     {Boolean(error) && <><WorkflowErrors error={error} /><p className="ns-error">{automationRevisionConflict(error) ? t("automation.revisionConflictHelp") : t("automation.retryIdentityHelp")}</p></>}
     {mode === "review" && ready && <>
-      <AutomationReadiness preview={ready} />
-      <ul className="pa-triggers">{automationTriggers(ready.definition).map(trigger => <li key={trigger.id}><TriggerSummary trigger={trigger} /></li>)}</ul>
-      <AutomationSchedulePanel preview={ready} onClose={onClose} />
-      <details><summary>{t("automation.workflowInstructions")}</summary><pre>{ready.definition.prompt}</pre></details>
-      <p>{ready.definition.session_id ? <><a className="ns-link" href={`#${encodeURIComponent(ready.definition.session_id)}`} onClick={onClose}>{t("automation.continueExistingChat")}</a> · {t("automation.existingChatSummary")}</> : t("automation.newChatSummary")}</p>
-      <UnsupportedSettings definition={ready.definition} />
-      <div className="ns-row-actions pa-actions">
-        {actions?.edit && <Button variant="outline" disabled={busy || preview.loading} onClick={() => { setError(null); editRevision.current = ready.revision; onMode("edit") }}>{t("automation.editDefinition")}</Button>}
-        <RefreshButton disabled={busy} loading={preview.loading} onClick={() => { setConfirm(null); setError(null); preview.refresh(); setHistoryVersion(value => value + 1) }}>{t("automation.refreshReadiness")}</RefreshButton>
+      <div className="ns-dialog-toolbar" role="group" aria-label={t("settings.actions")}>
         {caps?.migrate && <Button disabled={busy || preview.loading || !actions?.migrate} onClick={event => beginConfirmation("migrate", event.currentTarget)}>{retired ? t("automation.restorePaused") : ready.native ? t("automation.retryMigrationPaused") : t("automation.migratePaused")}</Button>}
-        {ready.native?.state === "paused" && caps?.enable && <Button disabled={busy || preview.loading || !actions?.enable} onClick={event => beginConfirmation("enable", event.currentTarget)}>{t("automation.resumeAutomation")}</Button>}
-        {actions?.pause && <Button variant="outline" disabled={busy || preview.loading} onClick={event => beginConfirmation("pause", event.currentTarget)}>{t("automation.pause")}</Button>}
-        {caps?.run && <Button variant="outline" disabled={busy || preview.loading || !actions?.run} onClick={event => beginConfirmation("run", event.currentTarget)}>{t("automation.runNow")}</Button>}
-        {actions?.retire && <Button variant="outline" disabled={busy || preview.loading} onClick={event => beginConfirmation("retire", event.currentTarget)}>{t("automation.retireAutomation")}</Button>}
+        {ready.native?.state === "paused" && caps?.enable && <Button disabled={busy || preview.loading || !actions?.enable} onClick={event => beginConfirmation("enable", event.currentTarget)}><Play size={16} aria-hidden="true" />{t("automation.resume")}</Button>}
+        {caps?.run && <Button variant={primaryAction === "run" ? "default" : "outline"} disabled={busy || preview.loading || !actions?.run} onClick={event => beginConfirmation("run", event.currentTarget)}><Play size={16} aria-hidden="true" />{t("automation.runNow")}</Button>}
+        {actions?.pause && <Button variant="outline" disabled={busy || preview.loading} onClick={event => beginConfirmation("pause", event.currentTarget)}><Pause size={16} aria-hidden="true" />{t("automation.pause")}</Button>}
+        {actions?.edit && <Button variant="outline" disabled={busy || preview.loading} onClick={() => { setError(null); editRevision.current = ready.revision; onMode("edit") }}><Pencil size={16} aria-hidden="true" />{t("automation.edit")}</Button>}
+        <RefreshButton disabled={busy} loading={preview.loading} onClick={() => { setConfirm(null); setError(null); preview.refresh(); setHistoryVersion(value => value + 1) }}>{t("automation.refresh")}</RefreshButton>
+        {actions?.retire && <Button variant="ghost" className="ns-danger-action" disabled={busy || preview.loading} onClick={event => beginConfirmation("retire", event.currentTarget)}><Trash2 size={16} aria-hidden="true" />{t("automation.retire")}</Button>}
       </div>
-      {confirm && <div className="pa-confirm" role="group" aria-label={t("automation.confirmChange")}>
+      {confirm && <div className="ns-inline-confirm" data-tone={confirm === "retire" ? "danger" : undefined} role="group" aria-label={t("automation.confirmChange")}>
         <h3>{{ migrate: t(retired ? "automation.confirmRestore" : "automation.confirmMigrate"), enable: t("automation.confirmEnable"), pause: t("automation.confirmPause"), run: t("automation.confirmRun"), retire: t("automation.confirmRetire") }[confirm]}</h3>
         <p>{confirm === "migrate" ? t(retired ? "automation.confirmRestoreHelp" : "automation.confirmMigrateHelp")
           : confirm === "enable" ? t("automation.confirmEnableHelp")
             : confirm === "run" ? t("automation.confirmRunHelp")
               : confirm === "retire" ? t("automation.confirmRetireHelp")
                 : t("automation.confirmPauseHelp")}</p>
-        <div className="ns-dialog-actions"><Button autoFocus variant="outline" disabled={busy} onClick={cancelConfirmation}>{t("settings.cancel")}</Button><Button disabled={busy || preview.loading || !actions?.[confirm]} onClick={() => {
-          if (!actions?.[confirm]) return
-          const path = { identity: id! }, intent = `${base}/${encodeURIComponent(id!)}/${confirm}`
-          if (confirm === "run") void write(intent, { revision: ready.revision }, body => runProductAutomation({ path, body }), false, setRunResult)
-          else if (confirm === "migrate") void write(intent, { revision: ready.revision, activate: false }, body => migrateProductAutomation({ path, body }), false)
-          else void write(intent, { revision: ready.revision }, body => setProductAutomationState({ path: { ...path, action: confirm }, body }), false)
-        }}>{busy ? t("settings.saving") : { migrate: t(retired ? "automation.restorePaused" : "automation.migrateKeepPaused"), enable: t("automation.enableAutomation"), pause: t("automation.pauseAutomation"), run: t("automation.runOnce"), retire: t("automation.retireAutomation") }[confirm]}</Button></div>
+        <div className="ns-dialog-actions">
+          <Button autoFocus variant="outline" disabled={busy} onClick={cancelConfirmation}>{t("settings.cancel")}</Button>
+          <Button variant={confirm === "retire" ? "destructive" : "default"} disabled={busy || preview.loading || !actions?.[confirm]} onClick={() => {
+            if (!actions?.[confirm]) return
+            const path = { identity: id! }, intent = `${base}/${encodeURIComponent(id!)}/${confirm}`
+            if (confirm === "run") void write(intent, { revision: ready.revision }, body => runProductAutomation({ path, body }), false, setRunResult)
+            else if (confirm === "migrate") void write(intent, { revision: ready.revision, activate: false }, body => migrateProductAutomation({ path, body }), false)
+            else void write(intent, { revision: ready.revision }, body => setProductAutomationState({ path: { ...path, action: confirm }, body }), false)
+          }}>{busy ? t("settings.saving") : { migrate: t(retired ? "automation.restorePaused" : "automation.migrateKeepPaused"), enable: t("automation.enableAutomation"), pause: t("automation.pauseAutomation"), run: t("automation.runOnce"), retire: t("automation.retire") }[confirm]}</Button>
+        </div>
       </div>}
       {runResult && <p className="ns-notice" role="status">{t("automation.runStatus", { status: automationRunStatus({ status: runResult.status, outcome: runResult.status }) })} {runResult.session_id && <a className="ns-link" href={`#${encodeURIComponent(runResult.session_id)}`} onClick={onClose}>{t("automation.openSession")}</a>}</p>}
-      {ready.definition.triggers.some(trigger => trigger.event) && (caps?.webhook || caps?.test_event) && <EventTools preview={ready} busy={busy || preview.loading} version={historyVersion}
-        onSetup={(provider, secret, done) => write(`${base}/${encodeURIComponent(id!)}/webhook`, { revision: ready.revision, provider, secret }, body => configureProductAutomationWebhook({ path: { identity: id! }, body }), false, done)} />}
-      <HistoryRows key={historyVersion} id={id!} />
+      <AutomationIssuesCallout preview={ready} />
+      <AutomationSummaryGrid preview={ready} onClose={onClose} />
+      <Tabs className="ns-tabs" defaultValue="history">
+        <TabsList aria-label={t("automation.detailsTabs")}>
+          <TabsTrigger value="history">{t("automation.tabHistory")}</TabsTrigger>
+          {ready.schedule && <TabsTrigger value="schedule">{t("automation.tabSchedule")}</TabsTrigger>}
+          <TabsTrigger value="settings">{t("automation.tabSettings")}</TabsTrigger>
+        </TabsList>
+        <TabsContent value="history">
+          <HistoryRows key={historyVersion} id={id!} />
+        </TabsContent>
+        {ready.schedule && <TabsContent value="schedule">
+          <AutomationScheduleDetails preview={ready} />
+        </TabsContent>}
+        <TabsContent value="settings">
+          <AutomationSettingsPanel preview={ready} busy={busy || preview.loading} historyVersion={historyVersion} onClose={onClose}
+            onSetup={(provider, secret, done) => write(`${base}/${encodeURIComponent(id!)}/webhook`, { revision: ready.revision, provider, secret }, body => configureProductAutomationWebhook({ path: { identity: id! }, body }), false, done)} />
+        </TabsContent>
+      </Tabs>
     </>}
     {mode !== "review" && models.data && (mode === "new" ? canCreate : ready && caps?.update) && <DefinitionEditor
       key={mode === "new" ? "new" : ready!.id} existing={mode === "new" ? undefined : ready!.definition} identity={mode === "new" ? null : id ?? null} pinnedGraph={mode === "new" ? null : ready!.pinned_graph} authScope={`${models.data.user.id}:${models.data.user.role}:${csrfToken()}`} admin={models.data.user.role === "admin"} eventChoices={eventChoices}
@@ -728,150 +939,6 @@ function AutomationDialog({ id, mode, canCreate, eventChoices, onMode, onSaved, 
       }} />}
     {mode !== "review" && !models.data && models.loading && <p role="status">{t("automation.loadingAccountAccess")}</p>}
   </DialogContent></Dialog>
-}
-
-export function UnsupportedSettings({ definition }: { definition: AutomationDefinition }) {
-  const { t } = useI18n()
-  const entries = [
-    [t("automation.agentGraph"), definition.graph ? t("automation.graphRevision", { id: definition.graph.id, revision: formatNumber(definition.graph.revision) }) : t("automation.graphRequiredBeforeActivation")],
-    !definition.session_id && definition.connection_ids.length ? [t("settings.connections"), t("automation.connectionsSelected", { count: definition.connection_ids.length })] : null,
-    !definition.session_id && (definition.repo_url || definition.github_repository_id) ? [t("automation.repository"), definition.repo_url || t("automation.repositoryId", { id: String(definition.github_repository_id) })] : null,
-    definition.session_id ? [t("automation.projectConnections"), t("automation.fromSelectedChat")] : [t("automation.environment"), definition.environment_id],
-    definition.mode !== "modal" ? [t("automation.executionMode"), definition.mode] : null,
-    definition.self_management.instructions || definition.self_management.schedule ? [t("automation.selfManagement"), t("automation.selfManagementEnabled")] : null,
-    Object.keys(definition.metadata).length ? [t("automation.metadata"), Object.entries(definition.metadata).map(([key, value]) => `${key}: ${value}`).join("\n")] : null,
-    [t("automation.hourlyLimit"), definition.max_runs_per_hour === null ? t("automation.noCap") : t("automation.runsCount", { count: definition.max_runs_per_hour })],
-    [t("automation.eventHandling"), definition.session_id ? t("automation.waitForChat") : definition.queue_events ? t("automation.queueWhileActive") : t("automation.allowOverlapping")],
-  ].filter((entry): entry is string[] => Boolean(entry))
-  return entries.length > 0 && <div className="pa-preserved"><h3>{t("automation.savedExecutionSettings")}</h3><p>{t("automation.savedExecutionSettingsHelp")}</p><dl>{entries.map(([name, value]) => <React.Fragment key={name}><dt>{name}</dt><dd>{value}</dd></React.Fragment>)}</dl></div>
-}
-
-export function TimingFields({ timing, onChange, disabled, label }: { timing: AutomationTiming; onChange: (value: AutomationTiming) => void; disabled: boolean; label: string }) {
-  const { t, locale } = useI18n()
-  const id = useId(), change = (patch: Partial<AutomationTiming>) => onChange({ ...timing, ...patch })
-  return <div className="pa-timing">
-    <div className="ns-field"><label htmlFor={`${id}-frequency`}>{t("automation.repeat")}</label><Choice id={`${id}-frequency`} label={t("automation.repeatFor", { name: label })} value={timing.frequency} options={calendarFrequencies.map(item => ({ ...item, label: item.value === "hourly" ? t("automation.frequencyHourly") : item.value === "daily" ? t("automation.frequencyDaily") : item.value === "weekdays" ? t("automation.frequencyWeekdays") : item.value === "weekly" ? t("automation.frequencyWeekly") : item.value === "cron" ? t("automation.frequencyCron") : t("automation.frequencyOnce") }))} disabled={disabled} onChange={value => change({ frequency: value as AutomationTiming["frequency"] })} /></div>
-    {timing.frequency === "once" ? <div className="ns-field"><label htmlFor={`${id}-once`}>{t("automation.dateTimeUtc")}</label><Input id={`${id}-once`} type="datetime-local" step={1} required disabled={disabled} value={onceUtcInput(timing.run_at)} onChange={event => { try { change({ run_at: event.target.value ? onceUtcInstant(event.target.value) : null }) } catch { /* Native date inputs can be incomplete during entry. */ } }} /><p className="ns-field-hint">{t("automation.onceUtcHelp")}</p></div> : <>
-      {timing.frequency === "weekly" && <div className="ns-field"><label htmlFor={`${id}-weekday`}>{t("automation.day")}</label><Choice id={`${id}-weekday`} label={t("automation.weekdayFor", { name: label })} value={String(timing.weekday)} options={Array.from({ length: 7 }, (_, value) => ({ value: String(value), label: new Intl.DateTimeFormat(locale, { weekday: "long", timeZone: "UTC" }).format(new Date(Date.UTC(2024, 0, 7 + value))) }))} disabled={disabled} onChange={value => change({ weekday: Number(value) })} /></div>}
-      <div className="ns-field"><label htmlFor={`${id}-time`}>{timing.frequency === "cron" ? t("automation.cronExpression") : timing.frequency === "hourly" ? t("automation.hourlyMinute") : t("automation.time")}</label>
-        {timing.frequency === "cron" ? <Input id={`${id}-time`} required maxLength={200} disabled={disabled} value={timing.cron} placeholder="0 9 * * 1-5" onChange={event => change({ cron: event.target.value })} />
-          : timing.frequency === "hourly" ? <Input id={`${id}-time`} type="number" min={0} max={59} required disabled={disabled} value={Number(timing.time.slice(3))} onChange={event => change({ time: `00:${event.target.value.padStart(2, "0")}` })} />
-            : <Input id={`${id}-time`} type="time" required disabled={disabled} value={timing.time} onChange={event => change({ time: event.target.value })} />}
-      </div>
-      <div className="ns-field"><label htmlFor={`${id}-zone`}>{t("automation.timezone")}</label><Input id={`${id}-zone`} required disabled={disabled} maxLength={100} value={timing.timezone} placeholder="America/Los_Angeles" onChange={event => change({ timezone: event.target.value })} /><p className="ns-field-hint">{t("automation.timezoneHelp")}</p></div>
-      {timing.frequency === "cron" && <p className="ns-field-hint">{t("automation.cronHelp")}</p>}
-    </>}
-  </div>
-}
-
-function CheckField({ label, checked, disabled, onChange }: { label: string; checked: boolean; disabled: boolean; onChange: (value: boolean) => void }) {
-  return <label className="check-label"><Checkbox checked={checked} disabled={disabled} onChange={event => onChange(event.target.checked)} />{label}</label>
-}
-
-const eventFieldLimits: Record<string, number> = {
-  session_id: 36, repository: 200, team_id: 36, assignee_id: 128, label_id: 36, label: 100, channel_id: 32,
-  text_contains: 200, text_starts_with: 200, mention: 255, reaction: 100, action: 80, status: 100, conclusion: 60,
-  branch: 200, project: 100, epic: 100, service_id: 100, urgency: 30, payload_pattern: 500, account: 2048,
-}
-type WebhookMapping = NonNullable<AutomationEvent["webhook_mapping"]>
-const webhookTypes = ["string", "integer", "boolean"] as const
-
-function WebhookMappingFields({ mapping, disabled, onChange }: {
-  mapping: WebhookMapping; disabled: boolean; onChange: (mapping: WebhookMapping) => void
-}) {
-  const { t } = useI18n()
-  const id = useId()
-  const showPath = (path: readonly string[]) => path.map(part => part.replaceAll("~", "~0").replaceAll("/", "~1")).join("/")
-  const readPath = (value: string) => value.split("/").map(part => part.replaceAll("~1", "/").replaceAll("~0", "~"))
-  const typeChoices = webhookTypes.map(value => ({
-    value,
-    label: t(value === "string" ? "automation.webhookString" : value === "integer" ? "automation.webhookInteger" : "automation.webhookBoolean"),
-  }))
-  const changeInput = (index: number, patch: Partial<WebhookMapping["inputs"][number]>) =>
-    onChange({ ...mapping, inputs: mapping.inputs.map((input, i) => i === index ? { ...input, ...patch } : input) })
-  return <div className="pa-event-fields">
-    <p id={`${id}-help`} className="ns-field-hint">{t("automation.webhookPathHelp")}</p>
-    <div className="pa-timing">{([
-      ["event_path", "automation.webhookEventPath"], ["resource_path", "automation.webhookResourcePath"],
-      ["version_path", "automation.webhookVersionPath"],
-    ] as const).map(([field, label]) => <div className="ns-field" key={field}>
-      <label htmlFor={`${id}-${field}`}>{t(label)}</label>
-      <Input id={`${id}-${field}`} required disabled={disabled} aria-describedby={`${id}-help`}
-        value={showPath(mapping[field] ?? [])} onChange={event => onChange({ ...mapping, [field]: readPath(event.target.value) })} />
-    </div>)}
-      <div className="ns-field">
-        <label htmlFor={`${id}-response`}>{t("automation.webhookResponseCode")}</label>
-        <Choice id={`${id}-response`} label={t("automation.webhookResponseCode")} value={String(mapping.success_status ?? 202)}
-          disabled={disabled} options={[{ value: "202", label: "202" }, { value: "200", label: "200" }]}
-          onChange={value => onChange({ ...mapping, success_status: value === "200" ? 200 : 202 })} />
-      </div>
-    </div>
-    {mapping.inputs.map((item, index) => <fieldset className="pa-timing" key={index} disabled={disabled}>
-      <legend>{t("automation.webhookInput", { number: index + 1 })}</legend>
-      <div className="ns-field">
-        <label htmlFor={`${id}-${index}-name`}>{t("automation.webhookInputName")}</label>
-        <Input id={`${id}-${index}-name`} required pattern="[A-Za-z][A-Za-z0-9_]{0,63}" maxLength={64}
-          value={item.name} onChange={event => changeInput(index, { name: event.target.value })} />
-      </div>
-      <div className="ns-field">
-        <label htmlFor={`${id}-${index}-path`}>{t("automation.webhookInputPath")}</label>
-        <Input id={`${id}-${index}-path`} required value={showPath(item.path)}
-          onChange={event => changeInput(index, { path: readPath(event.target.value) })} />
-      </div>
-      <div className="ns-field">
-        <label htmlFor={`${id}-${index}-type`}>{t("automation.webhookInputType")}</label>
-        <Choice id={`${id}-${index}-type`} label={t("automation.webhookInputType")} value={item.type}
-          disabled={disabled} options={typeChoices} onChange={value => {
-            const type = webhookTypes.find(type => type === value)
-            if (type) changeInput(index, { type })
-          }} />
-      </div>
-      <Button type="button" variant="ghost" size="sm" disabled={disabled || mapping.inputs.length === 1}
-        onClick={() => onChange({ ...mapping, inputs: mapping.inputs.filter((_, i) => i !== index) })}>
-        {t("automation.webhookRemoveInput", { number: index + 1 })}
-      </Button>
-    </fieldset>)}
-    <div><Button type="button" variant="outline" size="sm" disabled={disabled || mapping.inputs.length >= 32}
-      onClick={() => onChange({ ...mapping, inputs: [...mapping.inputs, { name: "", path: [], type: "string" }] })}>
-      {t("automation.webhookAddInput")}
-    </Button></div>
-  </div>
-}
-
-export function EventFields({ event, choices, disabled, requireWebhookMapping = false, onChange }: {
-  event: AutomationEvent; choices: [string, string][]; disabled: boolean; onChange: (event: AutomationEvent) => void
-  requireWebhookMapping?: boolean
-}) {
-  const { t } = useI18n()
-  const id = useId()
-  const options = choices.map(([value, label]) => ({ value, label }))
-  if (event.event && !options.some(option => option.value === event.event)) options.unshift({ value: event.event, label: t("automation.savedEvent", { event: event.event }) })
-  return <div className="pa-event-fields">
-    <div className="ns-field"><label htmlFor={`${id}-event`}>{t("automation.event")}</label>{event.provider === "webhook"
-      ? <Input id={`${id}-event`} required maxLength={80} value={event.event} disabled={disabled} placeholder={t("automation.anyEventPlaceholder")} onChange={input => onChange(changeAutomationEvent(event, input.target.value))} />
-      : <Choice id={`${id}-event`} label={t("automation.eventType")} value={event.event} options={options} disabled={disabled} onChange={value => onChange(changeAutomationEvent(event, value))} />}</div>
-    {event.provider === "webhook" && !requireWebhookMapping && <CheckField label={t("automation.webhookMapInputs")} checked={Boolean(event.webhook_mapping)}
-      disabled={disabled} onChange={checked => onChange({
-        ...event, event: checked && event.event === "*" ? "" : event.event,
-        payload_pattern: "", webhook_mapping: checked ? initialWebhookMapping() : null,
-      })} />}
-    {event.webhook_mapping && event.provider === "webhook" && <WebhookMappingFields mapping={event.webhook_mapping} disabled={disabled}
-      onChange={webhook_mapping => onChange({ ...event, webhook_mapping })} />}
-    <div className="pa-timing">{(Object.hasOwn(automationEventFields, event.provider) ? automationEventFields[event.provider] : []).filter(([field]) => (event.provider === "planfix" || !event.webhook_mapping) && eventFieldVisible(event, field)).map(([field, label, placeholder, required]) => {
-      const numeric = field === "priority" || field === "repository_id"
-      return <div className="ns-field" key={field}>
-      <label htmlFor={`${id}-${field}`}>{automationFieldLabel(label)}</label><Input id={`${id}-${field}`} type={numeric ? "number" : "text"} min={field === "priority" ? 0 : numeric ? 1 : undefined} max={field === "priority" ? 4 : numeric ? Number.MAX_SAFE_INTEGER : undefined} step={numeric ? 1 : undefined}
-        required={field === "reaction" ? event.event === "reaction.added" : field === "repository" && event.provider === "github" && typeof event.repository_id === "number" ? false : required}
-        maxLength={eventFieldLimits[field]} placeholder={automationFieldPlaceholder(placeholder)} disabled={disabled} value={typeof event[field] === "string" || typeof event[field] === "number" ? String(event[field]) : ""}
-        onChange={input => onChange(changeAutomationEventField(event, field, numeric ? Number.isSafeInteger(input.target.valueAsNumber) ? input.target.valueAsNumber : null : input.target.value))} />
-      </div>
-    })}</div>
-    {["slack", "github", "gitlab"].includes(event.provider) && eventFieldVisible(event, "sender_type") && <div className="ns-field"><label htmlFor={`${id}-sender`}>{t("automation.sender")}</label><Choice id={`${id}-sender`} label={t("automation.eventSender")} value={typeof event.sender_type === "string" ? event.sender_type : "any"} disabled={disabled} options={[{ value: "any", label: t("automation.anyone") }, { value: "human", label: t("automation.peopleOnly") }, { value: "bot", label: t("automation.botsOnly") }]} onChange={value => onChange(changeAutomationEventField(event, "sender_type", value))} /></div>}
-    {event.provider === "slack" && eventFieldVisible(event, "include_thread_replies") && <CheckField label={t("automation.includeThreadReplies")} checked={event.include_thread_replies === true} disabled={disabled} onChange={value => onChange({ ...event, include_thread_replies: value })} />}
-    {event.provider === "session" && <p className="ns-field-hint">{t("automation.sessionEventHelp")}</p>}
-    {event.provider === "slack" && <p className="ns-field-hint">{t("automation.slackEventHelp")}</p>}
-    {event.provider === "github" && typeof event.repository_id === "number" && <p className="ns-field-hint">{t("automation.savedRepositoryId", { id: formatNumber(event.repository_id, { useGrouping: false }) })}</p>}
-  </div>
 }
 
 export function DefinitionEditor({ existing, identity = null, pinnedGraph = null, authScope, admin = false, eventChoices = {}, environments = [], environmentError = "", environmentLoading = false, onRefreshEnvironments, connections = [], connectionError = "", connectionLoading = false, onRefreshConnections, busy, conflict = false, conflictRemote = null, conflictLoading = false, onConflictRetry, onReconciled, onCancel, onSave }: {
@@ -897,7 +964,7 @@ export function DefinitionEditor({ existing, identity = null, pinnedGraph = null
   const [rebaseHidden, setRebaseHidden] = useState(false)
   const [useGraphModel, setUseGraphModel] = useState(false)
   const savedGraph = automationGraphSeed(definition, useGraphModel)
-  const graph = useAgentGraphSelection(authScope, undefined, true, savedGraph, undefined, pinnedGraph)
+  const graph = useAgentGraphSelection(authScope, undefined, true, savedGraph, undefined, pinnedGraph, true)
   const resetSavedModel = savedGraph?.selection && graph.override && !graph.catalog.loading && sameGraph(graph.reference, savedGraph.graph)
     ? () => { graph.consumeDraft(); setUseGraphModel(true) } : undefined
   const launch = useAutomationLaunchParameters({
@@ -1042,7 +1109,7 @@ export function DefinitionEditor({ existing, identity = null, pinnedGraph = null
       {!connectionLoading && !connectionError && connections.length === 0 && <p className="ns-muted">{t("automation.noConnections")}</p>}
       {connections.map(connection => {
         const selected = definition.connection_ids.includes(connection.id)
-        return <div className="pa-connection" key={connection.id}><CheckField label={`${connection.name} · ${connectionProviderLabel(connection.kind)} · ${connection.shared ? t("settings.shared") : t("connections.private")} · ${connection.read_only ? t("settings.readOnly") : t("connections.readWrite")}`}
+        return <div className="pa-connection" key={connection.id}><CheckField label={`${connectionCaption(connection.name, connection.kind)} · ${connection.shared ? t("settings.shared") : t("connections.private")} · ${connection.read_only ? t("settings.readOnly") : t("connections.readWrite")}`}
           checked={selected} disabled={busy || (!selected && !connection.enabled)} onChange={checked => change({ connection_ids: checked ? [...definition.connection_ids, connection.id] : definition.connection_ids.filter(value => value !== connection.id) })} />
           {!connection.enabled && <p className="pa-warning">{t("settings.disabled")}</p>}
         </div>
@@ -1066,7 +1133,21 @@ export function DefinitionEditor({ existing, identity = null, pinnedGraph = null
     </section>
     <section className="pa-editor-section"><h3>{t("automation.limitsQueueing")}</h3>
       <div className="ns-field"><label htmlFor={`${id}-limit`}>{t("automation.maxRunsHourly")}</label><Input id={`${id}-limit`} type="number" min={1} step={1} disabled={busy} value={definition.max_runs_per_hour ?? ""} placeholder={t("automation.noHourlyCap")} onChange={event => { capEdited.current = true; change({ max_runs_per_hour: event.target.value === "" ? null : Number(event.target.value) }) }} /><p className="ns-field-hint">{t("automation.hourlyCapHelp")}</p></div>
-      <CheckField label={t("automation.queueOverlapping")} checked={definition.queue_events} disabled={busy} onChange={queue_events => change({ queue_events })} /><p className="ns-field-hint">{t("automation.queueHelp")}</p>
+      {!definition.session_id ? <div className="ns-field">
+        <label htmlFor={`${id}-overlap`}>{t("automation.eventHandling")}</label>
+        <Choice id={`${id}-overlap`} label={t("automation.eventHandling")} value={definition.overlap} disabled={busy}
+          options={[
+            { value: "allow_all", label: t("automation.overlapAllowAll") },
+            { value: "skip", label: t("automation.overlapSkip") },
+            { value: "queue", label: t("automation.overlapQueue") },
+          ]}
+          onChange={value => {
+            if (value === "allow_all" || value === "skip" || value === "queue") {
+              change({ overlap: value, queue_events: value === "queue" })
+            }
+          }} />
+        <p className="ns-field-hint">{t("automation.queueHelp")}</p>
+      </div> : <p className="ns-field-hint">{t("automation.waitForChat")}</p>}
     </section>
     {definition.mode !== "modal" && <p className="pa-warning">{t("automation.unsupportedExecutionMode", { mode: definition.mode })}</p>}
     {!existing?.graph && <p className="pa-warning">{t("automation.graphPinHelp")}</p>}

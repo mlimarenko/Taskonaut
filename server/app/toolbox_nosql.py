@@ -6,8 +6,6 @@ resource (a configured key, collection, index or table). All option values
 are strings; the secret is a single ``password``.
 """
 
-from __future__ import annotations
-
 from urllib.parse import quote
 
 from .toolbox_profiles import Field, Profile, Read

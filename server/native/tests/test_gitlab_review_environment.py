@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import GitLab
+from app.integrations.gitlab import GitLab
 from pydantic import ValidationError
 
 SHA = "a" * 40
@@ -55,7 +55,7 @@ class ReviewEnvironmentTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(request.url.path)
 
         original = httpx.AsyncClient
-        patcher = patch("app.gitlab.httpx.AsyncClient",
+        patcher = patch("app.integrations.gitlab.httpx.AsyncClient",
                         side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
         patcher.start()
         self.addCleanup(patcher.stop)

@@ -3,8 +3,6 @@
 Restoration enters a fresh SDK run. Recorded preparations, activity inputs, tool
 results and the old run's workspace object are never rewritten.
 """
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json
@@ -13,18 +11,17 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
-from pydantic_ai.workspaces import WorkspaceRef
+from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import select
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from .answer_settlement import transient_checkpoint_error
-from .contracts import PreparedTurn, RunScope
-from .history_handoff import AgentCheckpoint, CheckpointSave, save_history_checkpoint
+from .contracts import PREPARED_TURN, WORKSPACE_REF, RunScope
+from .history_handoff import AGENT_CHECKPOINT, AgentCheckpoint, CheckpointSave, save_history_checkpoint
 from .models import Event, Session, Turn, now
 from .product_continuation_errors import preparation_blocked
-from .product_drain import DrainDecision, checkpoint_owner
+from .product_drain import DrainDecision, checkpoint_owner, planned_pause
 from .product_drain_models import ProductDrainReceipt, ProductDrainState
 from .workspace_providers import COMPUTER_PROVIDERS
 from .workspace_recovery import (
@@ -201,11 +198,12 @@ async def maintenance_boundary(
         owner = await checkpoint_owner(db, turn, info.workflow_id, runtime.database.graphs, state)
         if owner is None:
             raise preparation_blocked("workspace_checkpoint_missing")
+        paused = state.paused and not planned_pause(state)
         if owner != "parent":
             if owner.invocation_id is not None:
                 # A durable SDK subworkflow child cannot park the root and does
                 # not read the root preparation.
-                return DrainDecision(state.generation, state.paused)
+                return DrainDecision(state.generation, paused)
             if scope is None or scope.graph != owner:
                 raise PermissionError("Maintenance requires the current root visit binding.")
             if scope.turn_id == turn_id:
@@ -214,12 +212,12 @@ async def maintenance_boundary(
                 from .agent_graph_evidence_session import authorize_evidence_workflow
 
                 await authorize_evidence_workflow(db, runtime.database, scope, turn_id, info.workflow_id)
-            return DrainDecision(state.generation, state.paused)
+            return DrainDecision(state.generation, paused)
         if scope is not None or not turn.preparation:
             raise PermissionError("Maintenance requires the original preparation.")
-        prepared = TypeAdapter(PreparedTurn).validate_json(runtime.security.unseal(turn.preparation))
+        prepared = PREPARED_TURN.validate_json(runtime.security.unseal(turn.preparation))
         await runtime.database.authorize_scope(prepared.scope, db=db)
-        if state.paused:
+        if paused:
             await service._park(
                 db, turn.id, state.generation, workflow_id=info.workflow_id,
                 workflow_run_id=info.workflow_run_id, boundary=boundary, phase="blocked",
@@ -231,7 +229,7 @@ async def maintenance_boundary(
                 and session.save_warning in WAIT_MESSAGES.values()
             ):
                 session.save_warning = None
-        return DrainDecision(state.generation, state.paused)
+        return DrainDecision(state.generation, paused)
 
 
 @activity.defn(name="taskonaut_save_maintenance_checkpoint_v1")
@@ -310,7 +308,7 @@ async def preserve(
             raise preparation_blocked("workspace_checkpoint_invalid")
         held = maintenance_workspace(session.snapshot)
         state = await db.get(ProductDrainState, 1)
-        needs_capture = held is None and state is not None and state.paused
+        needs_capture = held is None and state is not None and state.paused and not planned_pause(state)
     if graph.workspace and needs_capture:
         async with asyncio.timeout(30):
             if not await capture_available(runtime, graph.workspace, scope):
@@ -364,7 +362,7 @@ async def preserve(
                 if result is None:
                     raise uncertain_capture()
                 image = json.loads(runtime.security.unseal(result.content))["image_id"]
-        if not state.paused:
+        if not state.paused or planned_pause(state):
             # A lost provider reply stays fenced above. Confirmed capture has no
             # remaining writer, so cancellation can safely resume the live graph.
             if existing is not None:
@@ -391,7 +389,7 @@ async def preserve(
     if reference and dispatch_capture:
         try:
             image = await database.answers.snapshots.capture(
-                TypeAdapter(WorkspaceRef).validate_python(reference), require_live=True,
+                WORKSPACE_REF.validate_python(reference), require_live=True,
             )
         except Exception as error:
             raise uncertain_capture() from error
@@ -405,7 +403,7 @@ async def preserve(
         await database.swarms.authorize(db, turn, scope=scope)
         if state is None or (state.generation == generation and state.request_fingerprint != intent):
             raise preparation_blocked("workspace_checkpoint_invalid")
-        if not state.paused or state.generation != generation:
+        if not state.paused or planned_pause(state) or state.generation != generation:
             raise intent_changed()
         if maintenance_workspace(session.snapshot) == point:
             return await saved_checkpoint(runtime, db, point)
@@ -465,7 +463,7 @@ async def resume(
 ) -> MaintenanceResume:
     database = runtime.database
     point = MaintenanceWorkspace.model_validate_json(await runtime.objects.get(reference))
-    graph = TypeAdapter(AgentCheckpoint).validate_json(await runtime.objects.get(point.agent_checkpoint))
+    graph = AGENT_CHECKPOINT.validate_json(await runtime.objects.get(point.agent_checkpoint))
     scope = graph.prepared.scope
     if (
         point.turn_id != turn_id or scope.turn_id != turn_id or scope.session_id != point.session_id
@@ -511,12 +509,12 @@ async def resume(
         """Reconcile at either boundary without repeating any provider action."""
         saved = json.loads(runtime.security.unseal(event.content))
         expected = continuation(workspace)
-        expected_ref = runtime.security.object_id(TypeAdapter(AgentCheckpoint).dump_json(expected))
+        expected_ref = runtime.security.object_id(AGENT_CHECKPOINT.dump_json(expected))
         if (
             event.kind != RESUME_KIND or event.turn_id != turn_id or event.session_id != scope.session_id
             or saved.get("source") != reference or saved.get("workflow_run_id") != workflow_run_id
             or saved.get("checkpoint") != expected_ref or saved.get("generation") != state.generation
-            or saved.get("intent") != state.request_fingerprint or state.paused
+            or saved.get("intent") != state.request_fingerprint or (state.paused and not planned_pause(state))
             or receipt.resumed_generation != state.generation or receipt.resumed_at is None
             or receipt.workflow_run_id != workflow_run_id
             or (workspace is not None and session.workspace_scope != scope.workspace_key)
@@ -547,7 +545,7 @@ async def resume(
             point.product_context, point.restoration_manifest,
         ):
             raise PermissionError("The preserved workspace authority changed.")
-        if state.paused:
+        if state.paused and not planned_pause(state):
             if state.generation == point.generation and state.request_fingerprint != point.intent_fingerprint:
                 raise preparation_blocked("workspace_checkpoint_missing")
             await service._park(
@@ -562,13 +560,13 @@ async def resume(
     if workspace:
         await capture_available(runtime, workspace, scope)
     continued = continuation(workspace)
-    continued_ref = await runtime.objects.put(TypeAdapter(AgentCheckpoint).dump_json(continued))
+    continued_ref = await runtime.objects.put(AGENT_CHECKPOINT.dump_json(continued))
     async with database.sessions.begin() as db:
         session, state, receipt = await validate(db)
         prior = await db.scalar(select(Event).where(Event.identity == resume_identity))
         if prior is not None:
             return await committed(db, prior, session, state, receipt, workspace)
-        if state.paused or state.generation != generation or state.request_fingerprint != resume_intent:
+        if (state.paused and not planned_pause(state)) or state.generation != generation or state.request_fingerprint != resume_intent:
             raise intent_changed()
         if (
             maintenance_workspace(session.snapshot) != point

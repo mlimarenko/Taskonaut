@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { catalogs, currentLocale, formatDate, formatNumber, formatRelativeTime, i18n, inferenceNonTextInputMessage, inferenceOverloadMessage, inferenceRateLimitMessage, InterfaceError, localizedError, localizedTurnError, setLocale, t } from "./i18n.ts"
+import { catalogs, currentLocale, formatDate, formatNumber, formatRelativeTime, i18n, inferenceAdmissionDeniedMessage, inferenceAuthorityRequestsMessage, inferenceBudgetExhaustedMessage, inferenceBudgetHoldsMessage, inferenceGraphModelStepsMessage, inferenceGraphRequestsMessage, inferenceIncompleteCoverageMessage, inferenceNodeRequestsMessage, inferenceNonTextInputMessage, inferenceOverloadMessage, inferencePriorDispatchMessage, inferenceQuotaExceededMessage, inferenceRateLimitMessage, inferenceUnavailableMessage, InterfaceError, localizedError, localizedTurnError, pendingEffectMessage, runtimeConnectionMessage, runtimeGraphBudgetMessage, runtimeNotFoundMessage, runtimePermissionRefusedMessage, runtimeRefreshRefusedMessage, runtimeTimeoutMessage, runtimeValidationMessage, setLocale, t } from "./i18n.ts"
 import { browserLocale, isLocale, localeStorageKey, readPublicLocale, resolveLocale, writePublicLocale } from "./locale-preference.ts"
 import { toolIdentity, toolLabel } from "./tool-labels.ts"
 import { activityEventLabel } from "./activity-events.ts"
@@ -130,10 +130,31 @@ test("known application-owned turn failure localizes without rewriting unknown d
     assert.equal(localizedTurnError(generic), t("workspace.turnFailureGeneric"))
     assert.equal(localizedTurnError(inferenceRateLimitMessage), t("workspace.turnFailureRateLimit"))
     assert.equal(localizedTurnError(inferenceOverloadMessage), t("workspace.turnFailureOverload"))
+    assert.equal(localizedTurnError(inferenceUnavailableMessage), t("workspace.turnFailureUnavailable"))
+    assert.equal(localizedTurnError(inferenceQuotaExceededMessage), t("workspace.turnFailureQuotaExceeded"))
     assert.equal(localizedTurnError(inferenceNonTextInputMessage), t("workspace.turnFailureNonTextInput"))
+    assert.equal(localizedTurnError(inferenceBudgetExhaustedMessage), t("workspace.turnFailureBudgetExhausted"))
+    assert.equal(localizedTurnError(inferenceBudgetHoldsMessage), t("workspace.turnFailureBudgetHolds"))
+    assert.equal(localizedTurnError(inferenceIncompleteCoverageMessage), t("workspace.turnFailureIncompleteCoverage"))
+    assert.equal(localizedTurnError(inferenceAdmissionDeniedMessage), t("workspace.turnFailureAdmissionDenied"))
+    assert.equal(localizedTurnError(inferencePriorDispatchMessage), t("workspace.turnFailurePriorDispatch"))
+    assert.equal(localizedTurnError(inferenceGraphModelStepsMessage), t("workspace.turnFailureGraphModelSteps"))
+    assert.equal(localizedTurnError(inferenceGraphRequestsMessage), t("workspace.turnFailureGraphRequests"))
+    assert.equal(localizedTurnError(inferenceNodeRequestsMessage), t("workspace.turnFailureNodeRequests"))
+    assert.equal(localizedTurnError(inferenceAuthorityRequestsMessage), t("workspace.turnFailureAuthorityRequests"))
+    assert.equal(localizedTurnError(pendingEffectMessage), t("workspace.turnFailurePendingEffect"))
+    assert.equal(localizedTurnError(runtimeGraphBudgetMessage), t("workspace.turnFailureGraphBudget"))
+    assert.equal(localizedTurnError(runtimeRefreshRefusedMessage), t("workspace.turnFailureRefreshRefused"))
+    assert.equal(localizedTurnError(runtimePermissionRefusedMessage), t("workspace.turnFailurePermissionRefused"))
+    assert.equal(localizedTurnError(runtimeTimeoutMessage), t("workspace.turnFailureTimeout"))
+    assert.equal(localizedTurnError(runtimeValidationMessage), t("workspace.turnFailureValidation"))
+    assert.equal(localizedTurnError(runtimeNotFoundMessage), t("workspace.turnFailureNotFound"))
+    assert.equal(localizedTurnError(runtimeConnectionMessage), t("workspace.turnFailureConnection"))
   }
   setLocale("ru")
   assert.equal(localizedTurnError(generic), "Агент не смог завершить этот запуск. Проверьте сохраненную активность, прежде чем повторять действие, которое, возможно, уже выполнено.")
+  assert.equal(localizedTurnError(pendingEffectMessage), "Предыдущее действие ожидает сверки перед следующей записью. Проверьте «Активность» перед продолжением.")
+  assert.equal(localizedTurnError(inferenceBudgetExhaustedMessage), "Постоянный бюджет на вызовы моделей исчерпан. Следующий запрос не отправлен. Увеличьте бюджет перед повтором.")
   const diagnostic = "provider_code: E123 / turn 3ea61e4b-c365-4dd9-8561-7e562ae5c7d6"
   assert.equal(localizedTurnError(diagnostic), diagnostic)
   assert.equal(localizedTurnError(null), "")
@@ -231,8 +252,10 @@ test("API errors keep diagnostics but show only the localized explanation", () =
   }
 })
 
+const defaultSessionList = { mode: "folders" as const, sort: "recent" as const, time: true, folder: false, counts: true, unread_only: false, order: [] }
+
 test("an account read started before a locale save cannot undo that save", () => {
-  const preferences: GeneralPreferences = { locale: "en", delivery_mode: "when_idle", connection_ids: null, hidden_graph_ids: [] }
+  const preferences: GeneralPreferences = { locale: "en", delivery_mode: "when_idle", connection_ids: null, hidden_graph_ids: [], quick_action_templates: [], folder_deliveries: [], session_list: defaultSessionList }
   const current = { user: { id: "synthetic-account", name: "Before" }, csrf: "synthetic-scope", preferences: { ...preferences, locale: "ru" as const } }
   const incoming = { ...current, user: { ...current.user, name: "After" }, preferences: { ...preferences, delivery_mode: "asap" as const } }
   const adopted = reconcileAccountPreferences(current, incoming, 0, 1)
@@ -243,14 +266,14 @@ test("an account read started before a locale save cannot undo that save", () =>
 })
 
 test("fresh account reads still adopt server preferences", () => {
-  const preferences: GeneralPreferences = { locale: "ru", delivery_mode: "when_idle", connection_ids: null, hidden_graph_ids: [] }
+  const preferences: GeneralPreferences = { locale: "ru", delivery_mode: "when_idle", connection_ids: null, hidden_graph_ids: [], quick_action_templates: [], folder_deliveries: [], session_list: defaultSessionList }
   const current = { user: { id: "synthetic-account" }, csrf: "synthetic-scope", preferences }
   const incoming = { ...current, preferences: { ...preferences, locale: "en" as const } }
   assert.equal(reconcileAccountPreferences(current, incoming, 1, 1), incoming)
 })
 
 test("locale read fencing does not transfer preferences across actors or auth scopes", () => {
-  const preferences: GeneralPreferences = { locale: "ru", delivery_mode: "when_idle", connection_ids: null, hidden_graph_ids: [] }
+  const preferences: GeneralPreferences = { locale: "ru", delivery_mode: "when_idle", connection_ids: null, hidden_graph_ids: [], quick_action_templates: [], folder_deliveries: [], session_list: defaultSessionList }
   const current = { user: { id: "synthetic-account" }, csrf: "synthetic-scope", preferences }
   const otherActor = { ...current, user: { id: "different-account" }, preferences: { ...preferences, locale: "en" as const } }
   const otherScope = { ...current, csrf: "different-scope", preferences: { ...preferences, locale: "en" as const } }

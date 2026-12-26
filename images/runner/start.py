@@ -25,7 +25,7 @@ def admit(mode):
         require_slot_capability()
         validate(slot, Path("/workspace"), Path("/home/taskonaut"), Path("/var/lib/taskonaut-runtime"),
                  Path("/downloads"), mode=mode)
-    elif mode == "desktop":
+    elif mode in {"desktop", "unified"}:
         raise ValueError("Desktop requires prepared storage and explicit assignment")
     if selected is None:
         raise ValueError("Runner input missing")
@@ -44,7 +44,7 @@ def verify_metadata():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", required=True, choices=("shell", "desktop"))
+    parser.add_argument("--mode", required=True, choices=("shell", "desktop", "unified"))
     mode = parser.parse_args().mode
     verify_metadata()
     admit(mode)

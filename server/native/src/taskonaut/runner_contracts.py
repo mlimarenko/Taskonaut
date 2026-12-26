@@ -1,7 +1,5 @@
 """Installation-configured identity for fixed shell and desktop workloads."""
 
-from __future__ import annotations
-
 import hashlib
 import ipaddress
 import json
@@ -13,6 +11,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 RunnerMode = Literal["shell", "desktop"]
+RunnerServiceMode = Literal["shell", "desktop", "unified"]
 RunnerPublicState = Literal["assigned", "unassigned", "retained", "unavailable"]
 
 
@@ -78,6 +77,7 @@ class RunnerIdentity(BaseModel):
 class RunnerBinding(RunnerIdentity):
     shell_url: str
     desktop_url: str | None
+    unified: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @property
     def workspace_id(self) -> str:
@@ -119,7 +119,7 @@ class RunnerBinding(RunnerIdentity):
 
     @model_validator(mode="after")
     def separate_workloads(self) -> RunnerBinding:
-        if self.desktop_url is not None and endpoint_key(self.shell_url) == endpoint_key(self.desktop_url):
+        if not self.unified and self.desktop_url is not None and endpoint_key(self.shell_url) == endpoint_key(self.desktop_url):
             raise ValueError("Shell and desktop require separate configured endpoints")
         return self
 
@@ -159,12 +159,15 @@ class PreparedRunnerSlot(BaseModel):
     home_id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,127}$")
     journal_id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,127}$")
     desktop: PreparedDesktopSlot | None = None
+    unified: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         value = handler(self)
         if self.desktop is None:
             value.pop("desktop", None)
+        if not self.unified:
+            value.pop("unified", None)
         return value
 
     @field_validator("shell_url")
@@ -179,12 +182,16 @@ class PreparedRunnerSlot(BaseModel):
         ids = (self.storage_id, *self.component_ids())
         if len(set(ids)) != len(ids):
             raise ValueError("Runner storage identifiers must be distinct")
+        if self.unified and self.desktop is not None:
+            raise ValueError("Unified slots use a single endpoint and four storage roots")
         if self.desktop is not None and endpoint_key(self.shell_url) == endpoint_key(self.desktop.url):
             raise ValueError("Shell and desktop require separate configured endpoints")
         return self
 
     def supported_modes(self) -> tuple[RunnerMode, ...]:
-        return ("shell", "desktop") if self.desktop is not None else ("shell",)
+        if self.unified or self.desktop is not None:
+            return ("shell", "desktop")
+        return ("shell",)
 
     def component_ids(self) -> tuple[str, ...]:
         ids = (self.projects_id, self.downloads_id, self.home_id, self.journal_id)
@@ -194,13 +201,19 @@ class PreparedRunnerSlot(BaseModel):
         if mode == "shell":
             return self.shell_url
         if mode == "desktop":
+            if self.unified:
+                return self.shell_url
             return self.desktop.url if self.desktop else None
         raise ValueError("Invalid runner mode")
 
     def identity_for(self, scope: RunnerScope) -> RunnerBinding:
+        data = self.model_dump(exclude={"projects_id", "downloads_id", "home_id", "journal_id", "desktop"})
+        if self.unified:
+            return RunnerBinding.model_validate({
+                **data, "scope": scope, "desktop_url": self.shell_url, "unified": True,
+            })
         return RunnerBinding.model_validate({
-            **self.model_dump(exclude={"projects_id", "downloads_id", "home_id", "journal_id", "desktop"}),
-            "scope": scope, "desktop_url": self.desktop.url if self.desktop else None,
+            **data, "scope": scope, "desktop_url": self.desktop.url if self.desktop else None,
         })
 
 
@@ -216,7 +229,7 @@ class RunnerAssignmentUnassigned(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     status: Literal["unassigned"]
-    mode: RunnerMode
+    mode: RunnerServiceMode
     protocol: Literal[2]
 
 
@@ -241,13 +254,14 @@ def slot_digest(slot: PreparedRunnerSlot) -> str:
 
 
 class RunnerHealth(RunnerIdentity):
-    mode: RunnerMode
+    mode: RunnerServiceMode
     status: Literal["ready"]
     protocol: Literal[1, 2] = 1
 
     def require_binding(self, binding: RunnerBinding, mode: RunnerMode) -> None:
         identity = RunnerIdentity.model_validate(self.model_dump(exclude={"mode", "status", "protocol"}))
-        if self.mode != mode or identity != binding.identity:
+        expected_mode: RunnerServiceMode = "unified" if getattr(binding, "unified", False) else mode
+        if self.mode != expected_mode or identity != binding.identity:
             raise PermissionError("Runner identity, storage, image or mode does not match its binding")
 
 

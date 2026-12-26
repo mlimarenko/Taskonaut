@@ -1,11 +1,10 @@
 """Inspect the installed Taskonaut runtime; container startup is checked by docker_smoke.py."""
 
-from __future__ import annotations
-
 import json
 import os
 import shutil
 import subprocess
+import sys
 from importlib import metadata
 from importlib.resources import files
 from pathlib import Path
@@ -37,6 +36,8 @@ def verify_package_resources() -> dict[str, object]:
 
 
 def main() -> None:
+    if sys.version_info[:3] != (3, 15, 3):
+        raise RuntimeError("Server image requires CPython 3.15.3.")
     if os.getuid() != 10001:
         raise RuntimeError("Run the probe through docker_start.py as the workspace user.")
     if shutil.which("uv"):

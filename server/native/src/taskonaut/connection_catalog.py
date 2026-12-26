@@ -1,7 +1,5 @@
 """Bounded schema reuse on workers; live tools and credentials are never cached."""
 
-from __future__ import annotations
-
 import asyncio
 import copy
 import hashlib
@@ -9,9 +7,11 @@ import json
 import math
 import re
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from heapq import merge
+from itertools import islice, zip_longest
 from typing import Any, cast
 
 from pydantic import TypeAdapter
@@ -25,7 +25,11 @@ from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.usage import RunUsage
 from pydantic_core import SchemaValidator, core_schema
 
-from .contracts import RunScope
+from .contracts import RUN_SCOPE, RunScope
+
+_DEFINITIONS = TypeAdapter(list[ToolDefinition])
+_DISCOVERY_ARGUMENTS = SchemaValidator(core_schema.dict_schema())
+_ACCOUNT_PREFIX = re.compile(r"^[a-z]+_[a-z0-9]{8}_")
 
 
 class ConnectionDefinitionChanged(ToolFailed):
@@ -48,7 +52,7 @@ def _is_read_tool(tool: ToolDefinition) -> bool:
 
 def _is_list_operation(name: str) -> bool:
     """A plural operation noun is the catalog's own name for a bounded list read."""
-    operation = re.sub(r"^[a-z]+_[a-z0-9]{8}_", "", name)
+    operation = _ACCOUNT_PREFIX.sub("", name)
     last = operation.rsplit("_", 1)[-1]
     return len(last) > 3 and last.endswith("s") and not last.endswith("ss")
 
@@ -68,12 +72,8 @@ def _browse_admitted(tools: Sequence[ToolDefinition]) -> list[str]:
         sorted(items, key=lambda tool: (not _is_read_tool(tool), not _is_list_operation(tool.name), tool.name))
         for _provider, items in sorted(providers.items())
     ]
-    result: list[str] = []
-    while any(queues):
-        for queue in queues:
-            if queue:
-                result.append(queue.pop(0).name)
-    return result[:64]
+    names = (tool.name for row in zip_longest(*queues) for tool in row if tool is not None)
+    return list(islice(names, 64))
 
 
 def connection_search(
@@ -88,10 +88,7 @@ def connection_search(
     in a bounded, provider-balanced order instead of returning nothing.
     """
     documents = {tool.name: set(_words(f"{tool.name} {tool.description or ''}")) for tool in tools}
-    frequencies: dict[str, int] = {}
-    for terms in documents.values():
-        for term in terms:
-            frequencies[term] = frequencies.get(term, 0) + 1
+    frequencies = Counter(term for terms in documents.values() for term in terms)
     ranked = []
     for query in queries:
         query_words = _words(query)
@@ -103,7 +100,7 @@ def connection_search(
                 continue
             name_words = _words(tool.name)
             score = sum((3 if word in name_words else 1) * math.log(2 + len(tools) / frequencies[word]) for word in overlap)
-            operation = re.sub(r"^[a-z]+_[a-z0-9]{8}_", "", tool.name).removeprefix("github_")
+            operation = _ACCOUNT_PREFIX.sub("", tool.name).removeprefix("github_")
             provider = tool.name.split("_", 1)[0]
             operation_words = _words(operation)
             # Repeated words distinguish operations such as merge_request and merge_merge_request.
@@ -113,18 +110,19 @@ def connection_search(
                 score += 20 * len(query_terms & set(_words(repository[1])))
             # Operation matches precede repository-label matches regardless of
             # the number of words in a repository name.
-            scores.append((exact_operation, score, tool.name))
-        ranked.append(sorted(scores, key=lambda item: (-item[0], -item[1], item[2])))
+            scores.append((not exact_operation, -score, tool.name))
+        ranked.append(sorted(scores))
     if not any(ranked):
         return _browse_admitted(tools)
     result = list(dict.fromkeys(matches[0][2] for matches in ranked if matches))
-    operations = {re.sub(r"^[a-z]+_[a-z0-9]{8}_", "", name) for name in result}
-    rest = sorted((item for matches in ranked for item in matches), key=lambda item: (-item[0], -item[1], item[2]))
+    seen = set(result)
+    operations = {_ACCOUNT_PREFIX.sub("", name) for name in result}
     duplicates = []
-    for _exact_operation, _score, name in rest:
-        if name in result or name in duplicates:
+    for _other, _score, name in merge(*ranked):
+        if name in seen:
             continue
-        operation = re.sub(r"^[a-z]+_[a-z0-9]{8}_", "", name)
+        seen.add(name)
+        operation = _ACCOUNT_PREFIX.sub("", name)
         if operation in operations:
             duplicates.append(name)
         else:
@@ -188,18 +186,12 @@ class ConnectionCatalog:
 
     @staticmethod
     def key(ctx: RunContext[RunScope]) -> str:
-        # Include the complete admitted grant snapshot, not just connection IDs.
-        # Encrypted credential material contributes only to this digest.
-        value = TypeAdapter(RunScope).dump_python(ctx.deps, mode="json")
-        # Execution-version decisions can resolve after initial SDK discovery;
-        # Continue-As-New increments the segment of the same admitted turn.
-        # Neither changes connector authority or definitions.
-        # Keep all admitted identity/grant/provenance fields in the cache key.
-        for field in (
+        # Exclude only execution state. Even encrypted credentials and grant
+        # revisions must still distinguish catalogs for the same turn.
+        value = RUN_SCOPE.dump_python(ctx.deps, mode="json", exclude={
             "interactive_delegation", "workflow_public_events", "history_segment",
             "background_delegation", "background_agents", "agent_messages", "message_watches",
-        ):
-            value.pop(field)
+        })
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
     def discard(self, key: str) -> None:
@@ -224,7 +216,7 @@ class ConnectionCatalog:
             name: Definition(copy.deepcopy(tool.tool_def), tool.max_retries)
             for name, tool in tools.items()
         }
-        size = len(TypeAdapter(list[ToolDefinition]).dump_json(
+        size = len(_DEFINITIONS.dump_json(
             [item.tool_def for item in definitions.values()]
         ))
         if size > self.max_bytes:
@@ -304,7 +296,7 @@ class CatalogToolset(AbstractToolset[RunScope]):
         return {
             name: ToolsetTool(
                 toolset=self, tool_def=item.tool_def, max_retries=item.max_retries,
-                args_validator=SchemaValidator(core_schema.dict_schema()),
+                args_validator=_DISCOVERY_ARGUMENTS,
             )
             for name, item in cached.items()
         }

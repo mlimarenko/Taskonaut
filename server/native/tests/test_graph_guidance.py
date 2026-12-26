@@ -62,6 +62,9 @@ class _Database:
     async def authorize_scope(self, *_args, **_kwargs):
         return None
 
+    async def _authorize_scope(self, *_args, **_kwargs):
+        return [], None, None
+
 
 def policy(*names):
     node = AgentNode(
@@ -158,7 +161,7 @@ class GraphGuidanceTests(unittest.IsolatedAsyncioTestCase):
                 FunctionModel(driver), deps_type=RunScope,
                 capabilities=[
                     LocalWorkspace(directory),
-                    Coder(repo_context=False, sub_agents=False, caching=False),
+                    Coder(repo_context=False, sub_agents=False, caching=False, skills=False),
                     skills(node_policy), connection_tools(SimpleNamespace()), node_policy,
                 ],
             )
@@ -167,10 +170,12 @@ class GraphGuidanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests), 3)
 
     async def test_execution_filter_still_refuses_unadmitted_tools(self):
+        from pydantic_ai.exceptions import ToolFailed
+
         node_policy = policy("read_file")
         ctx = RunContext(deps=scope(), model=FunctionModel(lambda *_: None), usage=RunUsage())
         for name in ("load_capability", "execute", "gitlab_get_project", "desktop_action"):
-            with self.subTest(name=name), self.assertRaises(PermissionError):
+            with self.subTest(name=name), self.assertRaises(ToolFailed):
                 await node_policy.before_tool_execute(
                     ctx, call=ToolCallPart(name, {}), tool_def=ToolDefinition(name=name), args={},
                 )

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from pydantic import SecretStr
 
@@ -457,7 +457,8 @@ class VerifyOnlyApplyUpgradeTests(unittest.IsolatedAsyncioTestCase):
         verify = AsyncMock()
         provision = AsyncMock()
 
-        async def verify_inside_fence(_values):
+        async def verify_inside_fence(_values, *, upgrade_harness):
+            self.assertFalse(upgrade_harness)
             self.assertTrue(self.fence["inside"])
             return {"app_schema": "verified"}
 

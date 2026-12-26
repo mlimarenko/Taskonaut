@@ -17,7 +17,7 @@ class GraphFrontier(BaseModel):
     reason: str | None = None
 
     @model_validator(mode="after")
-    def validate_serial(self) -> "GraphFrontier":
+    def validate_serial(self) -> GraphFrontier:
         if self.status == "serial" and self.ready_visits:
             raise ValueError("A serial frontier has no ready visits.")
         return self

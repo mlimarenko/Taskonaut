@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import React, { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react"
 import {
   $createLineBreakNode, $createParagraphNode, $createTextNode, $getNodeByKey, $getRoot, $getSelection,
   $isNodeSelection, $isRangeSelection, $isTextNode, COMMAND_PRIORITY_HIGH, COPY_COMMAND, CUT_COMMAND,
@@ -18,7 +18,7 @@ import { listInvocableSkills, type InvocableSkillPage } from "./generated/api"
 import { remoteListSearchLimit, remoteListSearchTooLong } from "./product-list-search"
 import { SkillIcon, skillDisplayName, skillScopeName, type ComposerSkill } from "./skill-content"
 import { $createSkillNode, SkillNode } from "./skill-node"
-import { skillDisplayText, skillMentions, skillQueryAllowed, transcriptSkills } from "./skill-mentions"
+import { skillDisplayText, skillMentions, skillQueryAllowed } from "./skill-mentions"
 import { useI18n } from "./i18n"
 import "./skill-composer.css"
 
@@ -40,17 +40,17 @@ function $textNodes(text: string): LexicalNode[] {
     ...(index ? [$createLineBreakNode()] : []), ...(line ? [$createTextNode(line)] : []),
   ])
 }
-function $contentNodes(value: string, legacy = false): LexicalNode[] {
+function $contentNodes(value: string): LexicalNode[] {
   const nodes: LexicalNode[] = []
   let offset = 0
-  for (const skill of legacy ? transcriptSkills(value) : skillMentions(value)) {
+  for (const skill of skillMentions(value)) {
     nodes.push(...$textNodes(value.slice(offset, skill.start)), $createSkillNode(skill))
     offset = skill.end
   }
   nodes.push(...$textNodes(value.slice(offset)))
   return nodes
 }
-function $setContent(value: string) { $getRoot().clear().append($createParagraphNode().append(...$contentNodes(value, true))) }
+function $setContent(value: string) { $getRoot().clear().append($createParagraphNode().append(...$contentNodes(value))) }
 
 function caretOverflow(input: HTMLDivElement) {
   const selection = input.ownerDocument.getSelection()
@@ -127,7 +127,9 @@ export const SkillComposer = React.forwardRef<HTMLDivElement, Props>(function Sk
 function InlineComposer({ value, onChange, onSend, onGoalSelect, onPaste, placeholder, shared = false, disabled = false, sessionId, focusRequest = 0, inputRef }: Props & { inputRef: React.ForwardedRef<HTMLDivElement> }) {
   const { t } = useI18n()
   const [editor] = useLexicalComposerContext()
-  const input = useRef<HTMLDivElement | null>(null), latest = useRef({ onChange, onSend })
+  const input = useRef<HTMLDivElement | null>(null)
+  const changeEvent = useEffectEvent(onChange)
+  const sendEvent = useEffectEvent(onSend)
   const anchor = useRef<HTMLDivElement>(null)
   const action = useRef<HTMLAnchorElement | HTMLButtonElement | null>(null)
   const bindAction = useCallback((node: typeof action.current) => { action.current = node }, [])
@@ -137,7 +139,6 @@ function InlineComposer({ value, onChange, onSend, onGoalSelect, onPaste, placeh
     if (typeof inputRef === "function") inputRef(node)
     else if (inputRef) inputRef.current = node
   }, [inputRef])
-  latest.current = { onChange, onSend }
   const id = useId(), auth = csrfToken()
   const [focused, setFocused] = useState(false), [dismissed, setDismissed] = useState(false)
   const [query, setQuery] = useState<Query | null>(null), [version, setVersion] = useState(0), [active, setActive] = useState(0)
@@ -158,7 +159,7 @@ function InlineComposer({ value, onChange, onSend, onGoalSelect, onPaste, placeh
       setQuery(previous => previous?.key === nextQuery?.key && previous?.start === nextQuery?.start
         && previous?.end === nextQuery?.end && previous?.text === nextQuery?.text ? previous : nextQuery)
       if (!tags.has("external-value") && emitted.current !== next) {
-        emitted.current = next; latest.current.onChange(next)
+        emitted.current = next; changeEvent(next)
       }
     })
   }), [editor])
@@ -237,7 +238,7 @@ function InlineComposer({ value, onChange, onSend, onGoalSelect, onPaste, placeh
     }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault()
-      if (!open || page) latest.current.onSend($getRoot().getTextContent())
+      if (!open || page) sendEvent($getRoot().getTextContent())
       return true
     }
     return false

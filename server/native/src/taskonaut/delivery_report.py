@@ -6,8 +6,6 @@ creation failed visible instead of silently absent. It reads the same retained
 tool outcomes as work progress and never replays a tool call.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 from dataclasses import dataclass
@@ -15,7 +13,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from cryptography.fernet import InvalidToken
 from pydantic import BaseModel, ConfigDict
-from pydantic_ai.messages import RetryPromptPart, ToolCallPart
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.step_persistence import StepEvent
 from sqlalchemy import select
 
@@ -164,7 +162,8 @@ def save_outcome(snapshot, run_id: str, call_id: str) -> tuple[str | None, dict 
     The produced result is the retained tool return, not a later lookup that
     could attribute a different revision to this request.
     """
-    from .work_progress import retained_failed, retained_returns
+    from .history_handoff import retained_failed
+    from .work_progress import retained_returns
 
     path: str | None = None
     produced: dict | None = None
@@ -174,7 +173,7 @@ def save_outcome(snapshot, run_id: str, call_id: str) -> tuple[str | None, dict 
             args = part.args
             path = args.get("path") if isinstance(args, dict) and isinstance(args.get("path"), str) else None
             continue
-        if retained_failed(part) or isinstance(part, RetryPromptPart):
+        if retained_failed(part):
             outcome = "failed"
             continue
         content = part.content

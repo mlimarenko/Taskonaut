@@ -1,13 +1,21 @@
 import type {
   AgentGraphDefinitionOutput, ConnectionView, EventTriggerOutput, ProductAutomationInventory, TimingOutput,
 } from "./generated/api"
-import { initialWebhookMapping, type AutomationEvent } from "./product-automation-data"
+import { connectorEventSummary, initialWebhookMapping, triggerFiltersOutput, webhookAuthConfigOutput, webhookConnectorOutput, webhookEnvelopeMappingOutput, type AutomationEvent } from "./product-automation-data"
 
 export type GraphEntry = AgentGraphDefinitionOutput["entries"][number]
 export type GraphEntryKind = GraphEntry["kind"]
 export type GraphEventProvider = EventTriggerOutput["provider"]
 /** Server-provided event vocabulary: provider → [event id, label]. */
 export type GraphEventChoices = Readonly<ProductAutomationInventory["event_choices"]>
+
+export function externalWaitChoices(choices: GraphEventChoices): GraphEventChoices {
+  return Object.fromEntries(Object.entries(choices).flatMap(([provider, events]) => {
+    if (provider === "session" || provider === "webhook") return []
+    const concrete = events.filter(([event]) => event && event !== "*")
+    return concrete.length ? [[provider, concrete]] : []
+  }))
+}
 
 /** One label source for entry kinds in the panel and the row list. */
 export const entryKindLabelKeys = {
@@ -42,9 +50,17 @@ export function graphEvent(event: AutomationEvent): EventTriggerOutput {
     const value = (event as Record<string, unknown>)[key]
     if (value !== undefined && value !== null) base[key] = value
   }
+  const connector = event.webhook_connector ?? null
   return {
     ...base as EventTriggerOutput,
-    ...(event.webhook_mapping ? { webhook_mapping: { ...initialWebhookMapping(), ...event.webhook_mapping } } : {}),
+    ...(event.filters ? { filters: triggerFiltersOutput(event.filters) } : {}),
+    ...(event.webhook_auth ? { webhook_auth: webhookAuthConfigOutput(event.webhook_auth) } : {}),
+    ...(connector
+      ? { webhook_connector: webhookConnectorOutput(connector) }
+      : {
+        ...(event.webhook_envelope ? { webhook_envelope: webhookEnvelopeMappingOutput(event.webhook_envelope) } : {}),
+        ...(event.webhook_mapping ? { webhook_mapping: { ...initialWebhookMapping(), ...event.webhook_mapping } } : {}),
+      }),
   }
 }
 
@@ -128,7 +144,7 @@ export function entryConnection(entry: GraphEntry, connections: readonly Connect
 
 export function eventLabel(event: EventTriggerOutput | null, choices: GraphEventChoices): string {
   if (!event) return ""
-  return choices[event.provider]?.find(([value]) => value === event.event)?.[1] ?? event.event
+  return connectorEventSummary(event) ?? choices[event.provider]?.find(([value]) => value === event.event)?.[1] ?? event.event
 }
 
 /** Connections that can produce a provider event, in the server's own vocabulary. */

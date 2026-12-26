@@ -81,11 +81,16 @@ class ProtectedEvidenceTests(unittest.TestCase):
                     count += 1
                     if count == 2:
                         path.write_bytes(b"[]")
-                        return real_fstat(fd)
+                        os.utime(path, ns=(result.st_atime_ns, result.st_mtime_ns - 1_000_000_000))
+                        updated = real_fstat(fd)
+                        self.assertEqual(updated.st_size, result.st_size)
+                        self.assertNotEqual(updated.st_mtime_ns, result.st_mtime_ns)
+                        return updated
                 return result
 
             with patch("taskonaut.runtime_operator.os.fstat", side_effect=changed), self.assertRaises(InstallationError):
                 read_runtime_evidence(path, digest(b"{}"))
+            self.assertEqual(count, 2)
 
     def test_untrusted_tmpdir_and_invalid_evidence(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as root:

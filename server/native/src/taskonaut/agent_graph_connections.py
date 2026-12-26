@@ -9,8 +9,6 @@ including an admitted empty set. Capability policy stays at admission and
 dispatch.
 """
 
-from __future__ import annotations
-
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -36,8 +34,8 @@ from .agent_graph_models import AgentGraphPublicationRow
 from .connection_policy import ConnectionPolicy
 from .contracts import ExecutionContext, Grant
 from .general_preferences import general_preferences
+from .integrations.youtrack_issue_scope import check_issue_grant, supports_youtrack_issue_scope
 from .models import Connection, User
-from .youtrack_issue_scope import check_issue_grant, supports_youtrack_issue_scope
 
 if TYPE_CHECKING:
     from .database import Database

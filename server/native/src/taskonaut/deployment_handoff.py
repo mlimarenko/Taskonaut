@@ -1,7 +1,5 @@
 """Explicit requests to move a pinned agent at its next settled checkpoint."""
 
-from __future__ import annotations
-
 import re
 from dataclasses import dataclass
 

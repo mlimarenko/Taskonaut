@@ -22,7 +22,6 @@ from temporalio.exceptions import (
     ChildWorkflowError,
     WorkflowAlreadyStartedError,
 )
-from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
 from taskonaut.agent_graph_contracts import (
@@ -423,7 +422,7 @@ class RootVisitUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(harness.failed[0][1], INFERENCE_GRAPH_MODEL_STEPS_MESSAGE)
 
     async def test_two_terminal_leaves_settle_once_in_either_completion_order(self):
-        async def run(order: tuple[int, ...]) -> tuple[str, str, "CoordinatorHarness"]:
+        async def run(order: tuple[int, ...]) -> tuple[str, str, CoordinatorHarness]:
             harness = CoordinatorHarness("turn")
             pending = list(order)
 
@@ -707,7 +706,7 @@ async def terminal_delivery(turn_id: str) -> str | None:
 
 class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
     async def test_ready_visits_run_as_distinct_children_and_settle_once(self):
-        from test_connector_sandbox import _test_server_download_dir
+        from test_connector_sandbox import _start_time_skipping
 
         from taskonaut import runtime as runtime_module
 
@@ -768,9 +767,8 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
         ConversationTypeAdapter.rebuild()
         ModelMessagesTypeAdapter.rebuild()
         with patch.object(runtime_module, "_runtime", runtime):
-            async with await WorkflowEnvironment.start_time_skipping(
+            async with await _start_time_skipping(
                 data_converter=pydantic_data_converter,
-                download_dest_dir=_test_server_download_dir(),
             ) as env:
                 queue = f"root-dag-{uuid.uuid4()}"
                 async with Worker(
@@ -800,7 +798,7 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
         ConversationTypeAdapter.validate_json(state.answered[0].conversation)
 
     async def test_pause_between_parallel_wave_and_join(self):
-        from test_connector_sandbox import _test_server_download_dir
+        from test_connector_sandbox import _start_time_skipping
 
         from taskonaut import runtime as runtime_module
 
@@ -873,9 +871,8 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
             complete, one_request, save, save_computer, fail, terminal_delivery, preserve_failed_workspace,
         ]
         with patch.object(runtime_module, "_runtime", runtime):
-            async with await WorkflowEnvironment.start_time_skipping(
+            async with await _start_time_skipping(
                 data_converter=pydantic_data_converter,
-                download_dest_dir=_test_server_download_dir(),
             ) as env:
                 queue = f"root-drain-{uuid.uuid4()}"
                 async with Worker(env.client, task_queue=queue, workflows=[TurnWorkflow],
@@ -916,7 +913,7 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_settlement_releases_a_parked_stream_poll(self):
         """Terminal settlement detaches read-only polls instead of waiting forever."""
-        from test_connector_sandbox import _test_server_download_dir
+        from test_connector_sandbox import _start_time_skipping
 
         turn_id = str(uuid.uuid4())
         state = DagState()
@@ -958,9 +955,8 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
         ConversationTypeAdapter.rebuild()
         ModelMessagesTypeAdapter.rebuild()
 
-        async with await WorkflowEnvironment.start_time_skipping(
+        async with await _start_time_skipping(
             data_converter=pydantic_data_converter,
-            download_dest_dir=_test_server_download_dir(),
         ) as env:
             queue = f"root-dag-stream-{uuid.uuid4()}"
             async with Worker(
@@ -991,7 +987,7 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.failed, [])
 
     async def test_serial_visits_keep_public_events_readable_before_terminal(self):
-        from test_connector_sandbox import _test_server_download_dir
+        from test_connector_sandbox import _start_time_skipping
 
         from taskonaut import runtime as runtime_module
 
@@ -1051,9 +1047,8 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
         runtime = SimpleNamespace(agent=agent, models={MODEL: object()})
 
         with patch.object(runtime_module, "_runtime", runtime):
-            async with await WorkflowEnvironment.start_time_skipping(
+            async with await _start_time_skipping(
                 data_converter=pydantic_data_converter,
-                download_dest_dir=_test_server_download_dir(),
             ) as env:
                 queue = f"serial-stream-{uuid.uuid4()}"
                 async with Worker(

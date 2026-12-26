@@ -4,8 +4,6 @@ Personal Slack agent tools stay in Harness's Slack capability. Bot messages use
 Slack's ordinary API and never inherit a personal account's credential.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import hmac

@@ -5,8 +5,6 @@ Provider I/O happens later, before the native model's first request. Per-user
 legacy images are never attached as native workspaces.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re

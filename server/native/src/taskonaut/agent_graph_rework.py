@@ -1,7 +1,5 @@
 """Rewind a bounded, read-only segment without replacing any settled visit."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 

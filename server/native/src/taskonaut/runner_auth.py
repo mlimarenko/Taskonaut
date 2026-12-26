@@ -1,7 +1,5 @@
 """Offline verification of the worker's projected runner-control identity."""
 
-from __future__ import annotations
-
 import json
 import stat
 import time

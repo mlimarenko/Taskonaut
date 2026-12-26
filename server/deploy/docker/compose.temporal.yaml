@@ -4,7 +4,7 @@ services:
       temporal-namespace:
         condition: service_completed_successfully
   temporal-db:
-    image: postgres:19-alpine@sha256:8e81a484097154610d0b72f2fd1b70e1f8c31fd6b743b6d0da8b2a8c1ab2ea1d
+    image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
     environment:
       POSTGRES_USER: temporal
       POSTGRES_PASSWORD: ${TASKONAUT_TEMPORAL_DATABASE_PASSWORD:?Set a dedicated Temporal database password}
@@ -20,7 +20,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 60s
   temporal-schema:
-    image: temporalio/admin-tools:1.32.1@sha256:9ef0dc5b063bf4ffd5c1512de72e0e73e225bd2c7006a18ce69bd592a8862a83
+    image: temporalio/admin-tools:1.33.0@sha256:6a92ffde3fd4d949204e3216b0c749bcc536b2902ec808ea665059762fcca27f
     entrypoint: ["/bin/sh", "/setup/temporal-schema.sh"]
     environment:
       SQL_PASSWORD: ${TASKONAUT_TEMPORAL_DATABASE_PASSWORD:?Set a dedicated Temporal database password}
@@ -31,7 +31,7 @@ services:
         condition: service_healthy
     restart: "no"
   temporal:
-    image: temporalio/server:1.32.1@sha256:acecbab5b0b8ae9cf4012b508866ca97feda3709577bf157b537239f40029049
+    image: temporalio/server:1.33.0@sha256:186e82429c2c22489a82cd1ef38f22b101d3b9e06a4e1d88b662061587182518
     environment:
       DB: postgres12
       DB_PORT: "5432"

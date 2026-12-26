@@ -1,7 +1,5 @@
 """Product sign-in and canonical user roles around the new execution core."""
 
-from __future__ import annotations
-
 import asyncio
 import secrets
 from typing import TYPE_CHECKING, Literal
@@ -18,6 +16,8 @@ from .settings_views import SettingsAccount
 if TYPE_CHECKING:
     from .runtime import Runtime
 
+
+LOCAL_USER_PREFIX = "local:"
 
 class RoleEdit(BaseModel):
     email: str = Field(min_length=3, max_length=254)
@@ -84,7 +84,7 @@ async def user_directory(runtime: Runtime) -> ProductUserDirectory:
     assert product is not None
     directory = await asyncio.to_thread(product.roles.directory)
     async with runtime.database.sessions() as db:
-        accounts = await db.scalars(select(User).where(User.id.startswith("local:")).order_by(User.username))
+        accounts = await db.scalars(select(User).where(User.id.startswith(LOCAL_USER_PREFIX)).order_by(User.username))
         local_users = [SettingsAccount.model_validate(row, from_attributes=True) for row in accounts]
     return ProductUserDirectory.model_validate({
         **directory,
@@ -103,7 +103,7 @@ async def user_directory(runtime: Runtime) -> ProductUserDirectory:
 async def register_local(db: AsyncSession, schema: str, row: User) -> None:
     from app.database import identifier
 
-    row.id = "local:" + new_id()
+    row.id = LOCAL_USER_PREFIX + new_id()
     await db.execute(text(
         f"INSERT INTO {identifier(schema)}.users(id,kind,email,name,created_at,updated_at) "
         "VALUES(:id,'local','',:name,:stamp,:stamp)"
@@ -121,7 +121,7 @@ async def seed_local_admin(db: AsyncSession, schema: str, login: str, password: 
                      {"schema": schema})
     existing = await db.scalar(select(User).where(User.username == login))
     if existing is not None:
-        if existing.id.startswith("local:") and existing.enabled and existing.role == "admin":
+        if existing.id.startswith(LOCAL_USER_PREFIX) and existing.enabled and existing.role == "admin":
             return existing.id
         raise ValueError("The administrator login is already in use.")
     if await db.scalar(text(f"SELECT 1 FROM {identifier(schema)}.users WHERE kind='local' LIMIT 1")):
@@ -134,7 +134,7 @@ async def seed_local_admin(db: AsyncSession, schema: str, login: str, password: 
 
 async def _verified_account(runtime: Runtime, login: str, password: str) -> User:
     async with runtime.database.sessions() as db:
-        row = await db.scalar(select(User).where(User.username == login, User.id.startswith("local:")))
+        row = await db.scalar(select(User).where(User.username == login, User.id.startswith(LOCAL_USER_PREFIX)))
     # Keep the password hash cost for an unknown login.
     valid = await asyncio.to_thread(check_password, password, row.password if row else "scrypt:" + "00" * 16 + ":")
     if not valid or row is None or not row.enabled:

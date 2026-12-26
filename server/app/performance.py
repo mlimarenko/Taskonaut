@@ -1,7 +1,7 @@
 """Content-free web-chat milestones and bounded admin latency projections."""
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 import math
 from statistics import median
 
@@ -14,14 +14,8 @@ TERMINAL = {'failed', 'cancelled', 'interrupted', 'deleted', 'completed', 'steer
 @contextmanager
 def web_request(received_at):
     # Scope only the synchronous enqueue call, never background execution tasks.
-    token = request_received.set(received_at)
-    try:
+    with request_received.set(received_at):
         yield
-    finally:
-        request_received.reset(token)
-
-
-from .schema_initializers import initialize_performance as initialize_schema
 
 
 def submitted_in(conn, run_id, message_id, kind, persisted_at, *, received_at=None,
@@ -91,8 +85,8 @@ def computer_ready(store, run_id, message_id, stamp):
 
 def timestamp(value):
     try:
-        result = datetime.fromisoformat(value.replace('Z', '+00:00'))
-        return result.astimezone(timezone.utc) if result.tzinfo else None
+        result = datetime.fromisoformat(value)
+        return result.astimezone(UTC) if result.tzinfo else None
     except (TypeError, ValueError, AttributeError):
         return None
 
@@ -133,7 +127,7 @@ def metric(rows, start, end):
 
 
 def report(store, *, hours=24, kind='all', model='', send_kind='all', current=None):
-    current = current or datetime.now(timezone.utc)
+    current = current or datetime.now(UTC)
     start = current - timedelta(hours=hours)
     lower, upper = start.isoformat(), current.isoformat()
     filters, args = [], []

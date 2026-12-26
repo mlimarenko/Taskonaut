@@ -18,8 +18,6 @@ and to ``uvicorn``/``uvicorn.error``/``uvicorn.access``. Legacy loggers below
 ``uvicorn.error.taskonaut.*`` propagate into the same JSON handler.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import logging
@@ -41,6 +39,8 @@ DEDUP_WINDOW_SECONDS = 5.0
 MAX_FIELD_CHARS = 2000
 MAX_STACK_FRAMES = 40
 _FINGERPRINT_FRAMES = 8
+SERVICE_NAME_FIELD = "service.name"
+SERVICE_VERSION_FIELD = "service.version"
 
 LEVEL_NAMES = {
     logging.DEBUG: "debug",
@@ -77,8 +77,8 @@ def resource_attributes(environment: Mapping[str, str] | None = None) -> dict[st
         return value if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", value) else fallback
 
     attributes = {
-        "service.name": safe(deployment_service(values), "taskonaut"),
-        "service.version": safe(deployment_release(values), "dev"),
+        SERVICE_NAME_FIELD: safe(deployment_service(values), "taskonaut"),
+        SERVICE_VERSION_FIELD: safe(deployment_release(values), "dev"),
     }
     allowed = {"deployment.environment.name", "host.name", "service.instance.id"}
     for entry in values.get("OTEL_RESOURCE_ATTRIBUTES", "").split(","):
@@ -213,15 +213,15 @@ class JsonFormatter(logging.Formatter):
         payload = {
             "timestamp": utc_timestamp(),
             "level": LEVEL_NAMES.get(record.levelno, "info"),
-            "service.name": identity["service.name"],
-            "release": identity["service.version"],
+            SERVICE_NAME_FIELD: identity[SERVICE_NAME_FIELD],
+            "release": identity[SERVICE_VERSION_FIELD],
             "event": _bound(event),
             "message": message[:MAX_FIELD_CHARS],
             "trace_id": trace_id,
             "span_id": span_id,
         }
         payload.update({key: value for key, value in identity.items()
-                        if key not in {"service.name", "service.version"}})
+                        if key not in {SERVICE_NAME_FIELD, SERVICE_VERSION_FIELD}})
         if request_id.get():
             payload["request_id"] = request_id.get()
         payload.update({str(key): _bound(value) for key, value in fields.items()
@@ -230,8 +230,8 @@ class JsonFormatter(logging.Formatter):
             return json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
         except Exception:  # noqa: BLE001 - a log record must still produce one line
             return json.dumps({
-                "timestamp": utc_timestamp(), "level": "error", "service.name": identity["service.name"],
-                "release": identity["service.version"], "event": "log", "message": "log serialization failed",
+                "timestamp": utc_timestamp(), "level": "error", SERVICE_NAME_FIELD: identity[SERVICE_NAME_FIELD],
+                "release": identity[SERVICE_VERSION_FIELD], "event": "log", "message": "log serialization failed",
                 "trace_id": "", "span_id": "",
             }, separators=(",", ":"))
 

@@ -4,10 +4,8 @@ The source Store owns admission and the non-reconnecting PostgreSQL owner
 session. These adapters do not elect owners or publish a second role policy.
 """
 
-from __future__ import annotations
-
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -277,7 +275,7 @@ class OwnedHarnessPool:
         self.pool, self.authority = pool, authority
 
     @asynccontextmanager
-    async def acquire(self) -> AsyncIterator[Any]:
+    async def acquire(self) -> AsyncGenerator[Any]:
         async with self.pool.acquire() as connection, connection.transaction():
             await self.authority.check_asyncpg(connection)
             yield connection

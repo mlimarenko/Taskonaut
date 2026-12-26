@@ -1,14 +1,12 @@
 """Bind selected accounts to Harness's native service capabilities."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, assert_never
 
 from app.connectors import CONTEXT_OPERATIONS, SCOPED_ADAPTERS
-from app.ironrag import PROVIDER_METERED
+from app.integrations.catalog import PROVIDER_METERED
 from app.mcp_tools import MCP_NAMES, is_catalog_request, mcp_operation, toolbox_operation
 from pydantic import MISSING, BaseModel, ValidationError
 from pydantic_ai import RunContext, Tool
@@ -57,7 +55,7 @@ class GraphConnectorCall:
             db, scope, operation=self.operation, grant_id=self.grant.id, tool_definition=self.definition,
         )
         if policy.youtrack_issue is not None:
-            from .youtrack_issue_scope import check_issue_dispatch
+            from .integrations.youtrack_issue_scope import check_issue_dispatch
 
             check_issue_dispatch(policy.youtrack_issue, self.grant, self.operation, self.arguments)
 
@@ -122,7 +120,7 @@ def resolve_scoped_name(scope: RunScope, name: str) -> tuple[SelectedConnection,
 def _catalog_operation(operation: str) -> CapabilityDescriptor | None:
     from app.capabilities import descriptor_for
 
-    from .remediation_admission import requires_host_only
+    from .integrations.remediation_admission import requires_host_only
 
     if operation in CONTEXT_OPERATIONS or requires_host_only(operation):
         return None

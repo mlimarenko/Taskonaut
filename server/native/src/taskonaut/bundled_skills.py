@@ -1,7 +1,5 @@
 """Immutable packaged skill files for Harness's separate catalog workspace."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 

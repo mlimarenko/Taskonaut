@@ -2,7 +2,7 @@ import React, { useEffect, useId, useState } from "react"
 import { Check, ChevronRight, CircleDashed, CircleStop, CircleX, Clock, Minus, Play } from "lucide-react"
 import { Button } from "@/components/ui"
 import type { GraphRunStatus, GraphStep } from "./generated/api"
-import { dollars } from "./analytics-format"
+import { UsdAmount } from "./usd-amount"
 import { formatDate, formatNumber, useI18n } from "./i18n"
 import { closeLayerOnEscape } from "./disclosure"
 import { formatDuration, type VisitLabel } from "./agent-graph-run-presentation"
@@ -108,7 +108,7 @@ export function RunPath({ steps, state, current, running, expanded, labelFor, ac
               </span>
               {showCost && <span className="run-path-cost">
                 <span className="visually-hidden">{t("graphs.visitCost")}: </span>
-                {cost.knownUsd !== null ? <>{dollars(Number(cost.knownUsd))}
+                {cost.knownUsd !== null ? <><UsdAmount value={cost.knownUsd} />
                   {cost.incomplete && <span title={t("graphRun.costPartialHint")}>+<span className="visually-hidden">{t("graphs.usage.state.partial")}</span></span>}
                 </> : cost.pending ? t("graphs.usage.status.pending") : unknown}
               </span>}

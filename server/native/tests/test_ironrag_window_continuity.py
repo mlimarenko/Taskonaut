@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx2
 from app.connector_errors import ConnectorError
-from app.ironrag import (
+from app.integrations.ironrag import (
     MAX_RESPONSE_BYTES,
     READ_TEXT_REVISION,
     IronRAG,

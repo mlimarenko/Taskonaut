@@ -1,8 +1,8 @@
 import React, { useEffect, useId, useRef, useState } from "react"
-import { AlertTriangle, ArrowLeft, Check, Copy, FileInput, Pencil, Plus, RefreshCw, RotateCcw, Save, Settings2, Star, Trash2, Upload, X } from "lucide-react"
+import { AlertTriangle, ArrowLeft, Check, Copy, Download, FileInput, Pencil, Plus, RefreshCw, RotateCcw, Save, Settings2, Star, Trash2, Upload, X } from "lucide-react"
 import { Tabs as TabsPrimitive } from "radix-ui"
 import { Label } from "@/components/ui/label"
-import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, TableCell, TableRow, TextField } from "@/components/ui"
+import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, TableCell, TableRow, Textarea, TextField } from "@/components/ui"
 import { Card } from "@/components/ui/card"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { GraphLoadNotice, useGraphRetry, useMcpCatalogs } from "./agent-graph-retry"
@@ -11,15 +11,19 @@ import {
   createAgentGraph, getAgentGraphDraft, getDefaultAgentGraph, listAgentGraphDrafts, listAgentGraphTools,
   listAgentGraphRevisions, listAgentGraphUsers, listConnections, listModelCatalog, listProductAutomations, listPublishedAgentGraphs, publishAgentGraph, retireAgentGraph, saveAgentGraphDraft, setDefaultAgentGraph, validateAgentGraph,
   type AgentGraphDefinitionOutput, type AgentNodeOutput, type ConnectionView, type GraphAccess, type GraphDraft, type GraphLimitsOutput,
-  type GraphPublication, type GraphCatalogPublication, type ModelDescriptor, type GraphUser, type GraphValidation,
+  type GraphPublication, type GraphCatalogPublication, type GraphRevisionSummary, type ModelDescriptor, type GraphUser, type GraphValidation,
 } from "./generated/api"
+import { diffAgentGraphs, type GraphDiff } from "./agent-graph-diff"
 import { AgentGraphTopology, graphNodeGlyphs, type TopologyTransition } from "./agent-graph-topology"
 import { useMutation, useResource } from "./settings-state"
 import { ProductListEmpty, ProductListSearch, ProductRecordTable, ProductStatus, RefreshButton, useListSearch } from "./product-list"
 import { useI18n, formatNumber, formatDate } from "./i18n"
-import { ApiError } from "./api"
+import { ApiError, readJson, sendJson } from "./api"
+import { DecisionChoices } from "./agent-graph-decision"
+import { GraphTaskPreview } from "./agent-graph-task-preview"
 import { GraphNodeFields } from "./agent-graph-fields"
 import { usePendingFieldReport } from "./agent-graph-pending-fields"
+import { GraphConnectorRetry, retainUsedRetryOverrides } from "./agent-graph-connector-retry"
 import { GraphNumberField } from "./graph-number-field"
 import { GraphStepSettings } from "./agent-graph-step-settings"
 import { NodeDataPanel, NodeTransitionsPanel } from "./agent-graph-node-wiring"
@@ -37,18 +41,19 @@ import {
   templateDraft, uneditableNumberPaths, waitReasonFieldId, withEmbeddedDeliveryTarget, type ValidationRecord,
 } from "./agent-graph-editor-state"
 import { clearGraphEditorDraft, readGraphEditorDraft, writeGraphEditorDraft } from "./agent-graph-editor-draft"
-import { agentModelOptions, defaultAgentModel } from "./model-selection"
+import { agentModelOptions, defaultAgentModel, supportsStep } from "./model-selection"
 import { downloadGraphDocument, readGraphPublication } from "./agent-graph-portable-data"
 import { WorkflowErrors } from "./workflow-errors"
 import { GraphVisibilityFields } from "./agent-graph-lifecycle"
 import { GraphAccessPanel, graphUserLabel } from "./agent-graph-access"
 import { GraphExecutionStages } from "./agent-graph-execution"
 import { graphLibraryFilters, graphMatchesFilter, graphVisibilityKey, type GraphLibraryFilter } from "./agent-graph-access-model"
-import { GraphImportDialog } from "./agent-graph-portable"
+import { GraphExportDialog, GraphImportDialog } from "./agent-graph-portable"
 import { PROCESS_STARTER_TEMPLATES, duplicateGraphNode, type ProcessStarterTemplate } from "./agent-graph-templates"
 import { SubworkflowSummary, SubworkflowViewer } from "./agent-graph-subworkflow"
 import "./agent-graph-node-wiring.css"
 import "./agent-graphs.css"
+import "./product-automations.css"
 
 type Tool = AgentNodeOutput["tools"][number]
 const graphLimits: GraphLimitsOutput = { visits: 32, transitions: 32, model_steps: 100, inference_requests: 100, tool_calls: 256, deadline_seconds: 3600 }
@@ -166,6 +171,8 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
   const parsedRevision = revision !== undefined && /^[1-9]\d*$/.test(revision) ? Number(revision) : NaN
   const directPublication = useResource(graphId && Number.isSafeInteger(parsedRevision) ? `graph-publication:${graphId}:${parsedRevision}` : null,
     signal => readGraphPublication({ id: graphId!, revision: parsedRevision }, signal))
+  const revisionHistory = useResource(graphId && Number.isSafeInteger(parsedRevision) ? `graph-revisions:${graphId}` : null,
+    signal => listAgentGraphRevisions({ path: { graph_id: graphId! }, signal }).then(result => result.data))
   const events = useResource(productMode === "existing" ? "agent-graph-event-choices" : null,
     signal => listProductAutomations({ query: { limit: 1, offset: 0, instance_events: true }, signal }).then(result => result.data.event_choices))
   const startedNew = useRef(false)
@@ -197,12 +204,23 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
         {hasDraft && <Button onClick={() => navigate(`agent-graphs/${graphId}`)}><Pencil />{t("graphs.editDraft")}</Button>}
       </div>
     </div>
+    const matchedDraft = directDraft.data ?? data.drafts.find(item => item.definition.id === graphId)
     const siblings = [publication]
     return <PublishedRevisionView key={`${graphId}:${publication.graph.revision}`}
-      publication={publication} siblings={siblings} models={models.data ?? []} grants={data.grants}
+      publication={publication} siblings={siblings} revisions={revisionHistory.data ?? []}
+      draft={matchedDraft} models={models.data ?? []} grants={data.grants}
       hasDraft={hasDraft} headingRef={headingRef}
       onOpenRevision={rev => navigate(`agent-graphs/${graphId}/revisions/${rev}`)}
       onEditDraft={() => navigate(`agent-graphs/${graphId}`)}
+      onRestored={(published, newRevision) => {
+        catalog.refresh()
+        if (published && newRevision) {
+          revisionHistory.refresh()
+          navigate(`agent-graphs/${graphId}/revisions/${newRevision}`)
+        } else {
+          navigate(`agent-graphs/${graphId}`)
+        }
+      }}
       onBack={() => navigate("agent-graphs")} />
   }
   if (graphId) {
@@ -381,8 +399,12 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
       <div className="agent-graphs-toolbar-actions">
         <RefreshButton size="icon-sm" aria-label={t("graphs.refresh")} title={t("graphs.refresh")} onClick={catalog.refresh} loading={catalog.loading} />
         <Button onClick={() => navigate("agent-graphs/+new")}><Plus />{t("graphs.create")}</Button>
+        <GraphExportDialog rows={allRows.map(row => ({
+          id: row.id, name: row.name, publishedRevision: row.publishedRevision,
+          internal: row.internal, retired: row.retired, editable: row.access?.can_edit === true,
+        }))} admin={role === "admin"} trigger={<Button variant="outline"><Download />{t("graphs.exportShort")}</Button>} />
         <GraphImportDialog drafts={data.drafts} onImported={(draft, asCopy) => {
-          if (asCopy) openNewDraft(draft.definition.id)
+          if (draft && asCopy) openNewDraft(draft.definition.id)
           else catalog.refresh()
         }} trigger={<Button variant="outline"><FileInput />{t("graphs.importShort")}</Button>} />
       </div>
@@ -490,7 +512,10 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   // A settings route change remounts this editor; keep the authored draft so
   // returning to the graph restores the same work instead of the saved revision.
   const restored = initial ? readGraphEditorDraft(initial.definition.id, initial.version) : null
-  const [definition, setDefinition] = useState<AgentGraphDefinitionOutput>(() => restored ? structuredClone(restored.definition) : initial ? structuredClone(initial.definition) : emptyGraph(defaultAgentModel(models)))
+  const [definition, setDraft] = useState<AgentGraphDefinitionOutput>(() => restored ? structuredClone(restored.definition) : initial ? structuredClone(initial.definition) : emptyGraph(defaultAgentModel(models)))
+  const setDefinition = React.useCallback((next: React.SetStateAction<AgentGraphDefinitionOutput>) => {
+    setDraft(previous => retainUsedRetryOverrides(typeof next === "function" ? next(previous) : next))
+  }, [])
   const [version, setVersion] = useState(restored?.version ?? initial?.version ?? 0)
   const [access, setAccess] = useState<GraphAccess>(() => initial?.access ?? {
     owner_id: userId, last_editor_id: null,
@@ -545,24 +570,25 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   const locked = mutation.busy || Boolean(rebase) || uneditable.length > 0 || !canEdit
   const modelsAvailable = !modelsLoading && !modelsError && models.length > 0
   const agentModelsAvailable = modelsAvailable && agentModelOptions(models).length > 0
+  const decisionModels = modelsAvailable ? models.filter(model => model.selectable && supportsStep(model, "decision")) : []
   const missingModels = definition.nodes.flatMap(node => {
-    if (node.kind !== "agent") return []
-    return [node.selection.model, node.fallback_model].flatMap(alias =>
-      alias && !models.some(model => model.alias === alias && model.protocol !== "decisions") ? [alias] : [],
+    if (node.kind !== "agent" && node.kind !== "decision") return []
+    return [node.selection.model, node.kind === "agent" && node.fallback_model].flatMap(alias =>
+      alias && !models.some(model => model.alias === alias && supportsStep(model, node.kind)) ? [alias] : [],
     )
   })
-  // Only agent steps consume model routes. A condition, wait, workspace or
-  // deterministic process stays editable and publishable while the catalog is down.
-  const needsModelRoutes = definition.nodes.some(node => node.kind === "agent")
+  const needsModelRoutes = definition.nodes.some(node => node.kind === "agent" || node.kind === "decision")
   const revisionHeading = useRef<HTMLHeadingElement>(null)
   const inputsHeading = useRef<HTMLHeadingElement>(null)
   const modelRetry = useGraphRetry(!modelsAvailable && !modelsLoading && needsModelRoutes, modelsLoading, retryModels, headingRef)
-  const modelSelectionsAvailable = missingModels.length === 0
+  const modelSelectionsAvailable = !needsModelRoutes || (modelsAvailable && missingModels.length === 0)
   const compact = useCompact(workbenchCompact)
   const touch = useCompact("(any-pointer: coarse)")
   const requestFocus = (target: EditorFocus) => { focusAfter.current = target; setFocusRequest(value => value + 1) }
   const current = definition.nodes.find(item => item.id === selected) ?? definition.nodes[0]
   const CurrentGlyph = graphNodeGlyphs[current.kind]
+  const agentStep = current.kind === "agent"
+  const decisionStep = current.kind === "decision"
   // The last external declaration is the fail-closed guard against the legacy
   // "any external source starts at the dialog step" protocol.
   const removalBlocked = nodeRemovalBlock(definition, current.id) !== null
@@ -570,12 +596,13 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   const selectNode = (id: string, view: "diagram" | "list") => {
     if (pendingFields) return
     const subprocess = definition.nodes.some(node => node.id === id && node.kind === "subworkflow")
-    if (subprocess) { setBlockTab("settings"); setRequestedTransition(null) }
+    if (id !== selected || subprocess) { setBlockTab("settings"); setRequestedTransition(null) }
     setSelected(id); setScope("block")
     if (compact && (view === "list" || subprocess)) { setPane("inspector"); requestFocus("block") }
   }
   const revealNode = (id: string) => {
     if (pendingFields) return
+    setBlockTab("settings"); setRequestedTransition(null)
     setSelected(id); setScope("block"); setPane("inspector"); requestFocus("block")
   }
   const history = useGraphHistory(definition, pendingFields || locked, (next, id, reveal) => {
@@ -593,7 +620,7 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   const openTransition = (source: string, outcome: string, routeKey?: string, field?: string) => {
     const index = definition.nodes.find(node => node.id === source)?.outcomes.indexOf(outcome) ?? -1
     if (pendingFields || locked || index < 0) return
-    setSelected(source); setScope("block"); setBlockTab("transitions"); setPane("inspector")
+    setSelected(source); setScope("block"); setBlockTab(definition.nodes.find(item => item.id === source)?.kind === "decision" ? "settings" : "transitions"); setPane("inspector")
     setRequestedTransition(prev => ({ nodeId: source, outcome, routeKey, field, nonce: (prev?.nonce ?? 0) + 1 }))
   }
   const returnToCondition = () => {
@@ -635,18 +662,20 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
       requestFocus(field ? { field } : "stage")
       return
     }
-    setScope("block"); setBlockTab("settings"); setPane("inspector")
+    const owner = pendingField?.id && document.getElementById(pendingField.id)?.closest<HTMLElement>("[data-editor-panel]")
+    setScope("block"); setBlockTab(owner && owner.dataset.editorPanel === "data" ? "data" : "settings"); setPane("inspector")
     requestFocus(pendingField?.id ? { field: pendingField.id } : "block")
   }
-  const entryLabel = definition.nodes.find(item => item.id === definition.entry_node_id)?.label ?? definition.entry_node_id
   const unconfiguredRoutes = definition.nodes.flatMap(node => unconfiguredNodeOutcomes(definition, node.id).map(outcome => ({ node, outcome })))
   const stageNodes = definition.nodes.map(item => ({
     step: item,
+    inputCount: Object.keys(item.inputs).length + definition.needs.filter(need => need.node_id === item.id).reduce((count, need) => count + need.artifact_ids.length, 0),
+    outputCount: new Set([...item.outputs, ...definition.artifact_outputs.filter(output => output.node_id === item.id).map(output => output.id)]).size,
     childSteps: item.kind === "subworkflow" ? publications.find(publication => publication.graph.id === item.graph_id && publication.graph.revision === item.revision)?.definition.nodes.length : undefined,
     id: item.id,
     kind: item.kind,
     label: item.label,
-    modelLabel: item.kind === "decision" ? item.selection.model : "selection" in item && item.selection ? (models.find(model => model.alias === item.selection?.model)?.label ?? item.selection.model) : t(nodeKindLabelKeys[item.kind]),
+    modelLabel: "selection" in item && item.selection ? (models.find(model => model.alias === item.selection?.model)?.label ?? item.selection.model) : t(nodeKindLabelKeys[item.kind]),
     delivery: item.kind === "evidence_gate" && item.delivery ? item.delivery.process_id : undefined,
     unconfiguredOutcomes: stageView === "transitions" ? unconfiguredNodeOutcomes(definition, item.id) : [],
   }))
@@ -690,12 +719,14 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   }
   const addBlock = (kind: NodeKind, source?: string) => {
     if (pendingFields || locked || definition.nodes.length >= 64 || kind === "agent" && !agentModelsAvailable) return
+    if (kind === "decision" && !decisionModels.length) return
     let id: string = kind; for (let index = 2; definition.nodes.some(item => item.id === id); index++) id = `${kind}-${index}`
     const parent = definition.nodes.find(item => item.id === source) ?? current
     const currentModel = "selection" in parent && parent.selection ? parent.selection.model : ""
-    const agentModelChoices = agentModelOptions(models)
-    const defaultModel = agentModelChoices.some(model => model.alias === currentModel) ? currentModel : agentModelChoices[0]?.alias ?? ""
+    const choices = kind === "decision" ? decisionModels : agentModelOptions(models)
+    const defaultModel = choices.some(model => model.alias === currentModel) ? currentModel : choices[0]?.alias ?? ""
     const created = createGraphNode(kind, id, defaultModel)
+    if (created.kind === "decision") created.choices = { yes: t("task.yes"), no: t("task.no") }
     // A new block starts inside the current whole-run limits and carries its kind as a readable name.
     const next = { ...created, label: t(nodeKindLabelKeys[kind]),
       limits: { visits: Math.min(created.limits.visits, definition.limits.visits),
@@ -710,7 +741,7 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   }
   const palette = (source?: string, tabIndex?: number) => <GraphBlockPalette
     trigger={source ? undefined : paletteTrigger} tabIndex={tabIndex} source={source && labelOf(source)}
-    disabled={pendingFields || locked} atLimit={definition.nodes.length >= 64} agentAvailable={agentModelsAvailable}
+    disabled={pendingFields || locked} atLimit={definition.nodes.length >= 64} agentAvailable={agentModelsAvailable} decisionAvailable={decisionModels.length > 0}
     modelNotice={modelsAvailable ? null : modelsLoading ? t("nav.loading") : modelsError ? t("chat.modelUnavailable") : t("graphs.noModelRoutes")}
     onPick={kind => addBlock(kind, source)} />
   const removalError = (id: string) => {
@@ -1034,19 +1065,21 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
       validate()
     }}>
       <section className="agent-graph-stage" aria-labelledby={`${formId}-stage`}>
-        <div className="agent-graph-stage-bar">
-          <h2 id={`${formId}-stage`}>{t("editor.stepStructure")}</h2>
-          <Button type="button" variant="ghost" size="sm" className="agent-graph-stage-open" aria-label={t("editor.openInspector")} title={t("editor.openInspector")}
-            onClick={() => { setScope("block"); setPane("inspector"); requestFocus("block") }}><Settings2 aria-hidden="true" size={16} /><span>{t("editor.openInspector")}</span></Button>
-          {palette()}
-          <p className="agent-graph-stage-meta">{t("graphs.nodes", { count: definition.nodes.length })} · {t("graphs.entry")}: {entryLabel}</p>
-          <div className="agent-graph-stage-views" role="group" aria-label={t("editor.stepStructure")}>
-            <Button type="button" size="sm" variant="outline" aria-pressed={stageView === "transitions"} onClick={() => setStageView("transitions")}>{t("editor.transitions")}</Button>
-            <Button type="button" size="sm" variant="outline" aria-pressed={stageView === "data"} onClick={() => setStageView("data")}>{t("graphs.dataView")}</Button>
-          </div>
-        </div>
+        <h2 id={`${formId}-stage`} className="visually-hidden">{t("editor.stepStructure")}</h2>
         <AgentGraphTopology nodes={stageNodes}
           mode={stageView}
+          toolbarStart={<>
+            {palette()}
+            <Button type="button" variant="ghost" size="sm" className="agent-graph-stage-open" aria-label={t("editor.openInspector")} title={t("editor.openInspector")}
+              onClick={() => { setScope("block"); setPane("inspector"); requestFocus("block") }}><Settings2 aria-hidden="true" size={16} /><span>{t("editor.openInspector")}</span></Button>
+          </>}
+          toolbarEnd={<>
+            <div className="agent-graph-stage-views" role="group" aria-label={t("editor.stepStructure")}>
+              <Button type="button" size="sm" variant="outline" aria-pressed={stageView === "transitions"} onClick={() => setStageView("transitions")}>{t("editor.transitions")}</Button>
+              <Button type="button" size="sm" variant="outline" aria-pressed={stageView === "data"} onClick={() => setStageView("data")}>{t("graphs.dataView")}</Button>
+            </div>
+            <span className="agent-graph-stage-meta">{t("graphs.nodes", { count: definition.nodes.length })}</span>
+          </>}
           actions={{ touch: compact || touch, add: palette, connect, connectionError, remove: requestRemoveBlock, removalError }}
           historyControls={history.controls}
           edges={stageView === "transitions"
@@ -1085,6 +1118,7 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
               <p className="agent-graph-block-meta">{t(nodeKindLabelKeys[current.kind])}{current.id === definition.entry_node_id ? ` · ${t("graphs.entry")}` : ""}</p>
             </div>
             <div className="agent-graph-block-actions">
+              {agentStep && <GraphTaskPreview compact node={current} definition={definition} />}
               <Button type="button" variant="ghost" size="icon-sm" aria-label={t("editor.duplicateNode")}
                 title={t("editor.duplicateNode")}
                 disabled={pendingFields || locked || definition.nodes.length >= 64} onClick={duplicateBlock}><Copy /></Button>
@@ -1101,9 +1135,10 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
             setBlockTab(value === "transitions" ? "transitions" : value === "data" ? "data" : "settings")
           }} className="agent-graph-block-content">
           <TabsPrimitive.List className="agent-graph-block-tabs" aria-label={t("editor.stepPanel")}>
-             <TabsPrimitive.Trigger asChild value="settings"><Button type="button" variant="ghost" size="sm">{t("editor.blockSettings")}</Button></TabsPrimitive.Trigger>
-             <TabsPrimitive.Trigger asChild value="data" disabled={pendingFields}><Button type="button" variant="ghost" size="sm">{t("graphs.nodeData")}</Button></TabsPrimitive.Trigger>
-             <TabsPrimitive.Trigger asChild value="transitions" disabled={pendingFields}><Button type="button" variant="ghost" size="sm">{t("graphs.outgoingRoutes")}</Button></TabsPrimitive.Trigger>
+            <TabsPrimitive.Trigger asChild value="settings"><Button type="button" variant="ghost" size="sm">{t(agentStep || decisionStep ? "task.tab" : "editor.blockSettings")}</Button></TabsPrimitive.Trigger>
+            {!agentStep && <TabsPrimitive.Trigger asChild value="data" disabled={pendingFields}><Button type="button" variant="ghost" size="sm">{t("graphs.nodeData")}</Button></TabsPrimitive.Trigger>}
+            <TabsPrimitive.Trigger asChild value="transitions" disabled={pendingFields}><Button type="button" variant="ghost" size="sm">{t("graphs.outgoingRoutes")}</Button></TabsPrimitive.Trigger>
+            {agentStep && <TabsPrimitive.Trigger asChild value="data" disabled={pendingFields}><Button type="button" variant="ghost" size="sm">{t("editor.blockSettings")}</Button></TabsPrimitive.Trigger>}
           </TabsPrimitive.List>
           <TabsPrimitive.Content forceMount value="settings" hidden={blockTab !== "settings"} tabIndex={-1} data-editor-panel="settings" className="agent-graph-inspector-panel">
             {current.kind === "subworkflow" && <SubworkflowSummary node={current} definition={definition}
@@ -1111,16 +1146,27 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
             <fieldset disabled={locked} className="agent-graph-fields">
               <legend className="visually-hidden">{t("editor.stepPanel")}</legend>
               <GraphNodeFields key={`${current.id}:${fieldRevision}`} node={current} nodes={definition.nodes} definition={definition} graphLimits={definition.limits} models={modelsLoading || modelsError ? null : models} tools={tools} grants={grants} deliveryGrants={deliveryGrants} publications={publications} onChange={updateNode}
-                catalogs={catalogs}
+                catalogs={catalogs} eventChoices={eventChoices} disabled={locked}
                 onOpenTransition={(outcome, opener) => openTransition(current.id, outcome, undefined, opener.id)}
                 onDefinitionChange={setDefinition} onPendingChange={(pending, id) => setPendingField(pending ? { id } : null)} />
             </fieldset>
+
+            {decisionStep && <DecisionChoices key={current.id} node={current} definition={definition} disabled={locked || pendingFields}
+              requested={requestedTransition?.nodeId === current.id ? requestedTransition : null}
+              onClose={() => { returnFocusToEdge(requestedTransition?.routeKey); setRequestedTransition(null) }}
+              onChange={after => history.record({ kind: "transition", label: current.label, after, beforeSelection: current.id, afterSelection: current.id })} />}
           </TabsPrimitive.Content>
           <TabsPrimitive.Content forceMount value="data" hidden={blockTab !== "data"} tabIndex={-1} data-editor-panel="data" className="agent-graph-inspector-panel">
-            <NodeDataPanel definition={definition} nodeId={current.id} onChange={setDefinition} disabled={locked || pendingFields} />
+            {agentStep ? <fieldset disabled={locked} className="agent-graph-fields">
+              <legend className="visually-hidden">{t("editor.blockSettings")}</legend>
+              <GraphNodeFields key={`${current.id}:${fieldRevision}`} node={current} nodes={definition.nodes} definition={definition} graphLimits={definition.limits}
+                models={modelsLoading || modelsError ? null : models} tools={tools} grants={grants} catalogs={catalogs} onChange={updateNode} agentSettings
+                onDefinitionChange={setDefinition} onPendingChange={(pending, id) => setPendingField(pending ? { id } : null)} />
+            </fieldset> : <NodeDataPanel definition={definition} nodeId={current.id} onChange={setDefinition} disabled={locked || pendingFields} />}
           </TabsPrimitive.Content>
           <TabsPrimitive.Content forceMount value="transitions" hidden={blockTab !== "transitions"} tabIndex={-1} id={`${formId}-transitions-panel`} data-editor-panel="transitions" className="agent-graph-inspector-panel">
-            <NodeTransitionsPanel key={`${current.id}:${fieldRevision}`} definition={definition} nodeId={current.id}
+            {decisionStep ? <DecisionChoices node={current} definition={definition} disabled={locked || pendingFields}
+              onChange={after => history.record({ kind: "transition", label: current.label, after, beforeSelection: current.id, afterSelection: current.id })} /> : <NodeTransitionsPanel key={`${current.id}:${fieldRevision}`} definition={definition} nodeId={current.id}
               onChange={after => {
                 if (locked || pendingField || pendingLimitField || JSON.stringify(after) === currentSource) return
                 history.record({ kind: "transition", label: current.label, after, beforeSelection: current.id, afterSelection: current.id })
@@ -1130,7 +1176,7 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
               requestedOutcome={requestedTransition && requestedTransition.nodeId === current.id ? { outcome: requestedTransition.outcome, nonce: requestedTransition.nonce } : null}
               onCloseRoute={requestedTransition?.field ? returnToCondition : undefined}
               onEscapeRoute={requestedTransition?.field ? returnToCondition : requestedTransition?.routeKey
-                ? () => returnFocusToEdge(requestedTransition.routeKey) : undefined} />
+                ? () => returnFocusToEdge(requestedTransition.routeKey) : undefined} />}
           </TabsPrimitive.Content>
           </TabsPrimitive.Root>
         </TabsPrimitive.Content>
@@ -1152,6 +1198,7 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
               <p className="ns-muted">{t("graphs.executionDescription")}</p>
             </fieldset>
           </section>
+          <fieldset disabled={locked} className="agent-graph-fields"><legend className="visually-hidden">{t("retry.title")}</legend><GraphConnectorRetry definition={definition} grants={grants} onChange={setDefinition} report={reportLimitPending} /></fieldset>
           <GraphExecutionStages definition={definition} />
           <GraphAccessPanel access={access} users={users} usersLoading={usersLoading} usersError={usersError} retryUsers={retryUsers}
             graphId={definition.id} graphVersion={version} canManage={canManage} isDefault={isDefault} busy={mutation.busy}
@@ -1209,7 +1256,7 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
               </fieldset>
             </div>
           </details>
-          <details className="agent-graph-panel agent-graph-disclosure">
+          <details className="agent-graph-panel agent-graph-disclosure" onInvalidCapture={event => { event.currentTarget.open = true }}>
             <summary>{t("editor.startersTitle")}{definition.starters?.length ? ` (${definition.starters.length})` : ""}</summary>
             <div className="agent-graph-panel-body">
               <p className="ns-muted">{t("editor.startersDescription")}</p>
@@ -1217,6 +1264,7 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
                 <div key={index} className="agent-graph-starter-row">
                   <TextField
                     label={t("editor.starterLabel")}
+                    required
                     value={starter.label}
                     maxLength={80}
                     disabled={locked}
@@ -1225,16 +1273,18 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
                       starters: (previous.starters ?? []).map((item, i) => i === index ? { ...item, label: event.target.value } : item),
                     }))}
                   />
-                  <TextField
-                    label={t("editor.starterPrompt")}
-                    value={starter.prompt}
-                    maxLength={1000}
-                    disabled={locked}
-                    onChange={event => setDefinition(previous => ({
-                      ...previous,
-                      starters: (previous.starters ?? []).map((item, i) => i === index ? { ...item, prompt: event.target.value } : item),
-                    }))}
-                  />
+                  <div className="ns-field">
+                    <Label htmlFor={`${formId}-action-${index}`}>{t("editor.starterPrompt")}</Label>
+                    <Textarea id={`${formId}-action-${index}`} rows={3} required value={starter.prompt}
+                      maxLength={1000} disabled={locked}
+                      onChange={event => {
+                        const prompt = event.currentTarget.value
+                        setDefinition(previous => ({
+                          ...previous,
+                          starters: (previous.starters ?? []).map((item, i) => i === index ? { ...item, prompt } : item),
+                        }))
+                      }} />
+                  </div>
                   <Button type="button" variant="ghost" size="sm" disabled={locked}
                     onClick={() => setDefinition(previous => ({
                       ...previous,
@@ -1422,16 +1472,19 @@ function RevisionDataView({ definition, onSelect }: {
  * the mutable draft when authorized.
  */
 function PublishedRevisionView({
-  publication, siblings, models, grants, hasDraft, headingRef, onOpenRevision, onEditDraft, onBack,
+  publication, siblings, revisions, draft, models, grants, hasDraft, headingRef, onOpenRevision, onEditDraft, onRestored, onBack,
 }: {
   publication: GraphPublication
   siblings: readonly GraphPublication[]
+  revisions: readonly GraphRevisionSummary[]
+  draft?: GraphDraft
   models: readonly ModelDescriptor[]
   grants: readonly ConnectionView[]
   hasDraft: boolean
   headingRef?: React.RefObject<HTMLHeadingElement | null>
   onOpenRevision: (revision: number) => void
   onEditDraft: () => void
+  onRestored?: (published: boolean, newRevision?: number) => void
   onBack: () => void
 }) {
   const { t } = useI18n()
@@ -1440,6 +1493,12 @@ function PublishedRevisionView({
   const [selected, setSelected] = useState(definition.entry_node_id)
   const [view, setView] = useState<"diagram" | "list" | "data">("diagram")
   const [pane, setPane] = useState<EditorPane>("stage")
+  const [compareRevision, setCompareRevision] = useState<number | null>(null)
+  const [compareResult, setCompareResult] = useState<{ revision: number; diff: GraphDiff } | null>(null)
+  const [compareError, setCompareError] = useState("")
+  const [compareLoading, setCompareLoading] = useState(false)
+  const [rollbackNotice, setRollbackNotice] = useState("")
+  const [rollbackError, setRollbackError] = useState("")
   const compact = useCompact(workbenchCompact)
   const inspectorTitle = useRef<HTMLHeadingElement>(null)
   const inspectorBody = useRef<HTMLDivElement>(null)
@@ -1454,9 +1513,7 @@ function PublishedRevisionView({
     id: item.id,
     kind: item.kind,
     label: item.label,
-    modelLabel: item.kind === "decision"
-      ? item.selection.model
-      : "selection" in item && item.selection
+    modelLabel: "selection" in item && item.selection
         ? (models.find(model => model.alias === item.selection?.model)?.label ?? item.selection.model)
         : t(nodeKindLabelKeys[item.kind]),
     delivery: item.kind === "evidence_gate" && item.delivery ? item.delivery.process_id : undefined,
@@ -1493,6 +1550,70 @@ function PublishedRevisionView({
     void mutation.run(() => downloadGraphDocument(graph), () => {})
   }
 
+  const otherRevisions = revisions.filter(item => item.graph.revision !== graph.revision)
+
+  useEffect(() => {
+    if (compareRevision === null) {
+      setCompareResult(null)
+      setCompareError("")
+      return
+    }
+    const controller = new AbortController()
+    setCompareLoading(true)
+    setCompareError("")
+    void readGraphPublication({ id: graph.id, revision: compareRevision }, controller.signal)
+      .then(other => {
+        if (controller.signal.aborted) return
+        setCompareResult({ revision: compareRevision, diff: diffAgentGraphs(other.definition, definition) })
+      })
+      .catch(reason => {
+        if (controller.signal.aborted) return
+        setCompareResult(null)
+        setCompareError(reason instanceof Error ? reason.message : t("editor.diff.loadFailed"))
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setCompareLoading(false)
+      })
+    return () => controller.abort()
+  }, [compareRevision, definition, graph.id, t])
+
+  const restoreRevision = async (publish: boolean) => {
+    if (!draft) return
+    const prompt = publish
+      ? t("editor.rollback.confirmPublish", { revision: graph.revision })
+      : t("editor.rollback.confirmDraft", { revision: graph.revision })
+    if (!window.confirm(prompt)) return
+    setRollbackNotice("")
+    setRollbackError("")
+    let outcome: { draft: GraphDraft; publication?: GraphPublication | null } | null = null
+    await mutation.run(
+      async () => {
+        const response = await sendJson(
+          `/api/settings/agent-graphs/${encodeURIComponent(graph.id)}/revisions/${graph.revision}/rollback`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ expected_version: draft.version, publish }),
+          },
+        )
+        outcome = await readJson(response) as { draft: GraphDraft; publication?: GraphPublication | null }
+      },
+      () => {
+        const result = outcome
+        if (publish && result?.publication) {
+          setRollbackNotice(t("editor.rollback.donePublish", { revision: graph.revision, newRevision: result.publication.graph.revision }))
+          onRestored?.(true, result.publication.graph.revision)
+        } else {
+          setRollbackNotice(t("editor.rollback.doneDraft", { revision: graph.revision }))
+          onRestored?.(false)
+        }
+      },
+    )
+    if (mutation.error) {
+      setRollbackError(mutation.error)
+    }
+  }
+
   return <div className="agent-graphs-page agent-graph-editor agent-graph-revision-view">
     <div className="agent-graph-parent-view" hidden={openChild !== null}>
     <header className="agent-graph-bar">
@@ -1507,10 +1628,90 @@ function PublishedRevisionView({
         </div>
       </div>
       <div className="agent-graph-bar-actions">
+        {otherRevisions.length > 0 && (
+          <label className="agent-graph-compare-picker">
+            <span className="sr-only">{t("editor.diff.compareWith")}</span>
+            <select
+              aria-label={t("editor.diff.compareWith")}
+              value={compareRevision ?? ""}
+              onChange={event => {
+                const raw = event.target.value
+                setCompareRevision(raw ? Number(raw) : null)
+              }}
+            >
+              <option value="">{t("editor.diff.compareWith")}</option>
+              {otherRevisions.map(item => (
+                <option key={item.graph.revision} value={item.graph.revision}>
+                  {t("graphs.revision", { number: formatNumber(item.graph.revision) })}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <Button type="button" variant="outline" size="sm" disabled={mutation.busy} onClick={exportCurrent}>{t("editor.export")}</Button>
+        {draft && draft.access.can_edit && (
+          <Button type="button" variant="outline" size="sm" disabled={mutation.busy} onClick={() => void restoreRevision(false)}>
+            <RotateCcw size={14} aria-hidden="true" /><span>{t("editor.rollback.toDraft")}</span>
+          </Button>
+        )}
+        {draft && draft.access.can_manage && (
+          <Button type="button" variant="outline" size="sm" disabled={mutation.busy} onClick={() => void restoreRevision(true)}>
+            <RotateCcw size={14} aria-hidden="true" /><span>{t("editor.rollback.andPublish")}</span>
+          </Button>
+        )}
         {hasDraft && <Button type="button" size="sm" onClick={onEditDraft}><Pencil size={14} aria-hidden="true" /><span>{t("graphs.editDraft")}</span></Button>}
       </div>
     </header>
+    {rollbackNotice && <p className="agent-graph-editor-state" role="status">{rollbackNotice}</p>}
+    {(rollbackError || mutation.error) && <p className="error" role="alert">{rollbackError || mutation.error}</p>}
+    {compareRevision !== null && (
+      <section className="agent-graph-diff-panel" aria-label={t("editor.diff.compareWith")}>
+        {compareLoading && <p role="status">{t("graphs.loading")}</p>}
+        {compareError && <p className="error" role="alert">{compareError}</p>}
+        {compareResult && !compareResult.diff.hasChanges && <p>{t("editor.diff.noChanges")}</p>}
+        {compareResult && compareResult.diff.hasChanges && (
+          <div className="agent-graph-diff-body">
+            {compareResult.diff.metadata.length > 0 && (
+              <div>
+                <strong>{t("editor.diff.metadata")}:</strong>{" "}
+                {compareResult.diff.metadata.map(item => item.field).join(", ")}
+              </div>
+            )}
+            {compareResult.diff.nodes.length > 0 && (
+              <div>
+                <strong>{t("editor.diff.nodes")}:</strong>
+                <ul>
+                  {compareResult.diff.nodes.map(node => (
+                    <li key={node.id}>
+                      <code>{node.id}</code> ({node.label}) — {t(`editor.diff.${node.status}`)}
+                      {node.changes.length > 0 ? `: ${node.changes.map(c => c.field).join(", ")}` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {compareResult.diff.edges.length > 0 && (
+              <div>
+                <strong>{t("editor.diff.edges")}:</strong>{" "}
+                {compareResult.diff.edges.map(edge => `${edge.source_node_id}:${edge.on_outcome} (${t(`editor.diff.${edge.status}`)})`).join(", ")}
+              </div>
+            )}
+            {compareResult.diff.needs.length > 0 && (
+              <div>
+                <strong>{t("editor.diff.needs")}:</strong>{" "}
+                {compareResult.diff.needs.map(item => `${item.key} (${t(`editor.diff.${item.status}`)})`).join(", ")}
+              </div>
+            )}
+            {compareResult.diff.artifact_outputs.length > 0 && (
+              <div>
+                <strong>{t("editor.diff.artifacts")}:</strong>{" "}
+                {compareResult.diff.artifact_outputs.map(item => `${item.key} (${t(`editor.diff.${item.status}`)})`).join(", ")}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    )}
     <div className="agent-graph-workbench" data-pane={pane}>
       <section className="agent-graph-stage" aria-label={t("editor.stepStructure")}>
         <div className="agent-graph-stage-bar">

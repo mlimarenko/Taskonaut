@@ -1,7 +1,5 @@
 """Durable, bounded waits for an admitted graph visit."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
@@ -188,10 +186,16 @@ class GraphWaits:
 
     async def authorize_input(
         self, db: AsyncSession, scope: RunScope, node: WaitNode, input_id: str, receipt: Event | None,
+        *, scope_checked: bool = False,
     ) -> None:
         # A retained timer settles an admitted clock without dispatching from the prompt.
         retained_timer = node.wait.kind == "timer" and receipt is not None and receipt.kind == "graph_wait"
-        await self.database.authorize_scope(scope, input_id=None if retained_timer else input_id, db=db)
+        required_input = None if retained_timer else input_id
+        if scope_checked:
+            if required_input is not None:
+                await self.database._check_input_guidance(db, scope.turn_id, required_input)
+        else:
+            await self.database.authorize_scope(scope, input_id=required_input, db=db)
         if not retained_timer and input_id != await self.database.goals.acceptance_input_frontier(db, scope.turn_id):
             raise PermissionError("New guidance superseded this wait's input.")
 
@@ -213,13 +217,15 @@ class GraphWaits:
                 raise PermissionError("The graph wait deadline must include a timezone.")
         async with self.database.sessions.begin() as db:
             await graphs.lock_run(db, binding.run_id)
-            node = await graphs.authorize(db, scope)
+            _, node, authority = await self.database._authorize_scope(scope, db=db)
+            if node is None:
+                node = await graphs.authorize(db, scope)
             if not isinstance(node, WaitNode):
                 raise PermissionError("The active graph visit is not a wait.")
             if requested_deadline is not None and node.wait.kind != "read_predicate":
                 raise PermissionError("Only a read predicate wait accepts an absolute deadline.")
             row = await db.scalar(select(Event).where(Event.identity == identity))
-            await self.authorize_input(db, scope, node, input_id, row)
+            await self.authorize_input(db, scope, node, input_id, row, scope_checked=True)
             actor = await db.get(User, scope.actor_id, populate_existing=True)
             if actor is None or not actor.enabled:
                 raise PermissionError("The wait requester is unavailable.")
@@ -261,17 +267,21 @@ class GraphWaits:
                             outcome=node.timeout_outcome, summary="Wait timeout.", data={},
                         ), progress=progress,
                     )
-                remaining = await graphs.remaining_seconds(db, scope, node)
+                remaining = await graphs._remaining_seconds(db, scope, node, authority)
                 if goal_deadline is not None:
                     remaining = min(remaining, (goal_deadline - datetime.now(UTC)).total_seconds())
+                hard_deadline = current + timedelta(seconds=remaining)
+                bounded_deadline = max(current, hard_deadline - timedelta(milliseconds=1))
                 if requested_deadline is not None:
-                    wait_deadline = requested_deadline
-                    if (wait_deadline - current).total_seconds() >= remaining:
-                        raise PermissionError("The wait expiry must precede the hard graph deadline.")
+                    wait_deadline = (
+                        min(requested_deadline, bounded_deadline)
+                        if requested_deadline > current else requested_deadline
+                    )
+                    requested_deadline = wait_deadline
                 else:
-                    if node.timeout_seconds >= remaining:
-                        raise PermissionError("The wait expiry must precede the hard graph deadline.")
-                    wait_deadline = current + timedelta(seconds=node.timeout_seconds)
+                    wait_deadline = min(
+                        current + timedelta(seconds=node.timeout_seconds), bounded_deadline,
+                    )
                 wait = node.wait
                 cycles = 0
                 correlation = None
@@ -457,13 +467,17 @@ class GraphWaits:
             if scope.authority_id is None:
                 await graphs.reserve(db, scope, "tool", operation_identity)
             else:
-                await graphs.authorize_authority(db, scope, operation=node.wait.operation, grant_id=grant.id)
+                if authority is None:
+                    raise PermissionError("The wait requires retained authority.")
+                await graphs.check_operation(db, scope, node, authority, node.wait.operation, grant.id, None)
                 fingerprint = json.dumps([node.wait.operation, grant.id, inputs], sort_keys=True,
                                          separators=(",", ":"), ensure_ascii=False, allow_nan=False)
                 output_identity = operation_identity + ":output"
                 output_hold = await graphs.output_allowance(db, scope)
-                await graphs.reserve(db, scope, "tool", operation_identity, fingerprint=fingerprint)
-                await graphs.reserve(db, scope, "output", output_identity, fingerprint=fingerprint, units=output_hold)
+                await graphs.reserve_dispatch_locked(
+                    db, scope, "tool", operation_identity, output_identity,
+                    fingerprint=fingerprint, hold=output_hold, input_id=input_id,
+                )
             progress = progress.model_copy(update={"attempts": attempt})
             from .source_captures import host_call_id
 
@@ -479,13 +493,18 @@ class GraphWaits:
                               tool_name=f"{grant.kind}_{grant.id[:8]}_" + node.wait.operation.removeprefix(grant.kind + "_"),
                               arguments=inputs)
         value: Any = None
+        if scope.authority_id is not None and (
+            fingerprint is None or output_identity is None or output_hold is None
+        ):
+            raise RuntimeError("The wait output reservation is missing.")
         try:
             connections = runtime_current().product_connections
             if connections is None:
                 raise RuntimeError("Connections unavailable.")
             value = await connections.execution.tool(scope, grant, node.wait.operation, inputs, host_invocation=host)
             if scope.authority_id is not None:
-                assert fingerprint is not None and output_identity is not None and output_hold is not None
+                if fingerprint is None or output_identity is None or output_hold is None:
+                    raise RuntimeError("The wait output reservation is missing.")
                 encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
                 if len(encoded) > output_hold:
                     from .agent_graph_service import GraphBudgetExceeded
@@ -502,8 +521,9 @@ class GraphWaits:
             matched = None
         async with self.database.sessions.begin() as db:
             await graphs.lock_run(db, binding.run_id)
-            await self.database.authorize_scope(scope, input_id=input_id, db=db)
-            await graphs.authorize(db, scope)
+            _, active_node, _ = await self.database._authorize_scope(scope, input_id=input_id, db=db)
+            if active_node is None:
+                await graphs.authorize(db, scope)
             if goal_deadline is not None and datetime.now(UTC) >= goal_deadline:
                 raise PermissionError("The finite goal deadline is exhausted.")
             actor = await db.get(User, scope.actor_id, populate_existing=True)

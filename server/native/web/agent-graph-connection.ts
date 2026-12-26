@@ -4,6 +4,16 @@ type Point = { x: number; y: number }
 type Connection = { source: string; target?: string; point?: Point }
 type Gesture = { id: number; source: string; start: Point; moved: boolean }
 
+/**
+ * Map a client point to canvas-local coordinates. The rendered rect is
+ * post-transform, so the overview scale derived from the layout width divides
+ * the offset back into the unscaled drawing space of the preview path.
+ */
+export function canvasLocalPoint(pos: Point, rect: { left: number; top: number; width: number }, offsetWidth: number): Point {
+  const scale = offsetWidth > 0 ? rect.width / offsetWidth : 1
+  return { x: (pos.x - rect.left) / scale, y: (pos.y - rect.top) / scale }
+}
+
 /** Click and drag both pick a pair of existing steps. Only the editor can change a route. */
 export function useGraphConnection(
   canvas: RefObject<HTMLDivElement | null>,
@@ -83,7 +93,7 @@ export function useGraphConnection(
     const left = area.scrollLeft, top = area.scrollTop
     if (dx || dy) area.scrollBy(dx, dy)
     const rect = plane.getBoundingClientRect()
-    setLink({ source: drag.source, target: hit(pos), point: { x: pos.x - rect.left, y: pos.y - rect.top } })
+    setLink({ source: drag.source, target: hit(pos), point: canvasLocalPoint(pos, rect, plane.offsetWidth) })
     if (area.scrollTop !== top || area.scrollLeft !== left) frame.current = requestAnimationFrame(preview)
   }
 

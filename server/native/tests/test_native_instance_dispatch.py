@@ -341,6 +341,42 @@ class NativeInstanceDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mints, [])
         self.assertEqual([token for _, _, token in self.requests], ["Bearer xoxp-personal"])
 
+    async def test_personal_grant_binding_and_credentials_need_no_connection_row(self):
+        from dataclasses import replace
+        from unittest.mock import AsyncMock
+
+        from taskonaut.product_connections import instance_binding_for_grant, reuse_grant_binding
+
+        personal = self.service.connectors.personal_slack
+        instance = personal.create("actor", "Personal binding")
+        personal.save("actor", instance["instance_id"],
+                      {"access_token": "xoxp-personal-binding", "kind": "oauth"}, "Personal",
+                      personal.grant("actor", instance["instance_id"])["revision"])
+        grant, = await catalog_grants(self.service, "actor", instance["instance_id"])
+        self.assertEqual(self.store.rows(
+            "SELECT * FROM connections WHERE instance_id=?", (instance["instance_id"],),
+        ), [])
+
+        instance_id, binding = await instance_binding_for_grant(self.service, grant)
+        self.assertEqual(instance_id, instance["instance_id"])
+        self.assertIsNotNone(binding)
+        self.assertEqual(binding.grant, grant)
+        self.assertIsNone(binding.connection)
+        with reuse_grant_binding(binding):
+            reused = await self.service.credentials_for_grant(grant, authorize=AsyncMock())
+        self.assertEqual(reused["access_token"], "xoxp-personal-binding")
+        direct = await self.service.credentials_for_grant(grant, authorize=AsyncMock())
+        self.assertEqual(direct["access_token"], "xoxp-personal-binding")
+
+        tampered = replace(grant, policy={**grant.policy, "require_approval": True})
+        with reuse_grant_binding(binding), self.assertRaises(PermissionError):
+            await self.service.credentials_for_grant(tampered, authorize=AsyncMock())
+
+        scope = await self.open_scope(grant, surface="web", name="personal-binding")
+        await self.dispatch(scope, grant, "slack_channel", {"channel": "C0OVERLAP"})
+        self.assertEqual(self.mints, [])
+        self.assertEqual([token for _, _, token in self.requests], ["Bearer xoxp-personal-binding"])
+
 
 if __name__ == "__main__":
     unittest.main()

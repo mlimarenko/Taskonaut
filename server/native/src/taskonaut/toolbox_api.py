@@ -62,7 +62,7 @@ class Enrollment:
     save: Callable[[dict[str, Any]], Awaitable[str]]
 
 
-def add_toolbox_routes(router: APIRouter, service: "ProductConnections", instance_guard: Any) -> None:
+def add_toolbox_routes(router: APIRouter, service: ProductConnections, instance_guard: Any) -> None:
     connectors, security = service.connectors, service.security
 
     async def context(request: Request, instance_id: str) -> Enrollment:
@@ -159,7 +159,7 @@ def _view(row: Connection) -> OrganizationConnection:
     )
 
 
-def standalone_routes(runtime: "Runtime", actor: Callable[[Request], Awaitable[User]]) -> APIRouter:
+def standalone_routes(runtime: Runtime, actor: Callable[[Request], Awaitable[User]]) -> APIRouter:
     """Use the native encrypted connection store when the organization store is not installed."""
     from .settings_api import admin
 

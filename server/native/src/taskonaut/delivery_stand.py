@@ -1,7 +1,5 @@
 """Host observation of the optional stand of a reviewed delivery."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import re

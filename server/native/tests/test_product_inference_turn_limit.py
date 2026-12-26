@@ -141,12 +141,9 @@ class TurnLimitTests(unittest.IsolatedAsyncioTestCase):
         activity = InferenceActivity(self.database, self.scope, "ninth", logical_identity="ninth")
         request = httpx.Request("POST", "https://example.invalid/responses", json={"model": "test"})
         before = await stored_state()
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
+        with INFERENCE_ACTIVITY.set(activity):
             with self.assertRaisesRegex(InferenceAdmissionError, "turn allowance"):
                 await transport.handle_async_request(request)
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
         self.assertEqual(underlying.calls, 0)
         self.assertEqual(await self.counts(), (8, 8))
         self.assertEqual(await stored_state(), before)

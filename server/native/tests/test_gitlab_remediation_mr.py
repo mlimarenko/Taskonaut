@@ -8,8 +8,16 @@ from urllib.parse import unquote
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import Create, CreateCommit, GitLab, RemediationAdmit
-from app.remediation import (
+from app.integrations.gitlab import (
+    Create,
+    CreateCommit,
+    GitLab,
+    RemediationAdmit,
+    Update,
+    mr_fingerprint,
+    mr_image,
+)
+from app.integrations.remediation import (
     destination_identity,
     finding_identity,
     remediation_target,
@@ -134,13 +142,36 @@ class Fixture:
         if method == "POST" and path == f"/projects/{PROJECT}/merge_requests":
             body = json.loads(request.content)
             self.mr_bodies.append(body)
+            assignees = [{"id": uid} for uid in body.get("assignee_ids", [])]
+            reviewers = [{"id": uid} for uid in body.get("reviewer_ids", [])]
+            labels = [s for s in body["labels"].split(",") if s] if isinstance(body.get("labels"), str) else list(body.get("labels") or [])
             mr = {"id": 1000, "iid": 1, "project_id": int(PROJECT), "title": body["title"],
-              "description": body.get("description", ""), "updated_at": "2026-12-03T00:00:00Z",
-                   "source_branch": body["source_branch"], "target_branch": body["target_branch"],
-                   "state": "opened", "source_project_id": int(PROJECT), "target_project_id": int(PROJECT),
-                   "sha": self.branches.get(body["source_branch"])}
+                  "description": body.get("description", ""), "updated_at": "2026-12-03T00:00:00Z",
+                  "source_branch": body["source_branch"], "target_branch": body["target_branch"],
+                  "state": "opened", "source_project_id": int(PROJECT), "target_project_id": int(PROJECT),
+                  "sha": self.branches.get(body["source_branch"]),
+                  "assignees": assignees, "reviewers": reviewers, "labels": labels}
             self.merge_requests.append(mr)
             return httpx.Response(201, json=mr)
+        if method == "PUT" and path.startswith(f"/projects/{PROJECT}/merge_requests/"):
+            iid = int(path.rsplit("/", 1)[1])
+            body = json.loads(request.content)
+            self.mr_bodies.append(body)
+            mr = next((row for row in self.merge_requests if row["iid"] == iid), None)
+            if mr is None:
+                return httpx.Response(404)
+            if "title" in body:
+                mr["title"] = body["title"]
+            if "description" in body:
+                mr["description"] = body["description"]
+            if "assignee_ids" in body:
+                mr["assignees"] = [{"id": uid} for uid in body["assignee_ids"]]
+            if "reviewer_ids" in body:
+                mr["reviewers"] = [{"id": uid} for uid in body["reviewer_ids"]]
+            if "labels" in body:
+                mr["labels"] = [s for s in body["labels"].split(",") if s] if isinstance(body["labels"], str) else list(body["labels"])
+            mr["updated_at"] = "2026-12-03T00:01:00Z"
+            return httpx.Response(200, json=mr)
         raise AssertionError(f"Unexpected operation: {method} {path}")
 
 
@@ -153,7 +184,7 @@ class RemediationMergeRequestTests(unittest.IsolatedAsyncioTestCase):
         adapter = GitLab(SimpleNamespace(credentials=credentials))
         original = httpx.AsyncClient
         transport = httpx.MockTransport(fixture.respond)
-        return adapter, patch("app.gitlab.httpx.AsyncClient",
+        return adapter, patch("app.integrations.gitlab.httpx.AsyncClient",
                  side_effect=lambda **kw: original(transport=transport, **kw))
 
     async def test_native_publication_rejects_moved_source_without_replacing_its_receipt(self):
@@ -371,6 +402,90 @@ class RemediationMergeRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fixture.post_mrs, 1)
         self.assertEqual(merge_request["source_branch"], "feature/existing")
 
+    async def test_create_and_update_mr_metadata_and_reconcile(self):
+        fixture = Fixture()
+        adapter, client_patch = self.adapter(fixture)
+        with client_patch:
+            created = await adapter_call(adapter, "gitlab_create_merge_request", {
+                **mr_args(source_branch="feature/meta"),
+                "assignee_ids": [5, 2, 5],
+                "reviewer_ids": [2],
+                "labels": ["security", "taskonaut", "security"],
+            })
+        self.assertEqual(fixture.mr_bodies[0]["assignee_ids"], [5, 2])
+        self.assertEqual(fixture.mr_bodies[0]["reviewer_ids"], [2])
+        self.assertEqual(fixture.mr_bodies[0]["labels"], "security,taskonaut")
+        self.assertEqual(created["assignee_ids"], [2, 5])
+        self.assertEqual(created["reviewer_ids"], [2])
+        self.assertEqual(created["labels"], ["security", "taskonaut"])
+
+        before = mr_fingerprint(mr_image(fixture.merge_requests[0], PROJECT, 1))
+        with client_patch:
+            updated = await adapter_call(adapter, "gitlab_update_merge_request", {
+                "project_id": PROJECT,
+                "iid": 1,
+                "before_image": before,
+                "reviewer_ids": [2, 7],
+                "labels": [],
+            })
+        self.assertEqual(fixture.mr_bodies[1], {"reviewer_ids": [2, 7], "labels": ""})
+        self.assertEqual(updated["reviewer_ids"], [2, 7])
+        self.assertEqual(updated["labels"], [])
+
+    async def test_mr_metadata_validation_and_token_guard(self):
+        base = {"project_id": PROJECT, "source_branch": "feature/meta", "target_branch": "main", "title": "Fix"}
+        for bad in (
+            {"assignee_ids": [True]},
+            {"reviewer_ids": [0]},
+            {"labels": ["a,b"]},
+            {"labels": ["  "]},
+            {"labels": ["ok\nbad"]},
+            {"labels": ["x" * 101]},
+            {"labels": [f"l{i}" for i in range(21)]},
+            {"reviewer_ids": list(range(1, 22))},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                Create(**base, **bad)
+        with self.assertRaises(ValidationError):
+            Update(project_id=PROJECT, iid=1, before_image="0" * 64, labels=None)
+        with self.assertRaises(ValidationError):
+            Update(project_id=PROJECT, iid=1, before_image="0" * 64)
+        fixture = Fixture()
+        adapter, client_patch = self.adapter(fixture)
+        with client_patch, self.assertRaises(ConnectorError) as caught:
+            await adapter_call(adapter, "gitlab_create_merge_request", {
+                **mr_args(source_branch="feature/meta"),
+                "labels": ["fixture-token"],
+            })
+        self.assertIs(caught.exception.dispatched, False)
+        self.assertEqual(fixture.post_mrs, 0)
+
+    async def test_create_mr_reconcile_reports_conflict_on_missing_reviewer(self):
+        fixture = Fixture()
+        original_respond = fixture.respond
+
+        def drop_reviewer(request):
+            resp = original_respond(request)
+            if request.method == "GET" and request.url.path.endswith("/merge_requests/1"):
+                data = json.loads(resp.content)
+                data["reviewers"] = []
+                return httpx.Response(200, json=data)
+            return resp
+
+        adapter, _ = self.adapter(fixture)
+        original = httpx.AsyncClient
+        transport = httpx.MockTransport(drop_reviewer)
+        with (
+            patch("app.integrations.gitlab.httpx.AsyncClient",
+                  side_effect=lambda **kw: original(transport=transport, **kw)),
+            self.assertRaises(ConnectorError) as caught,
+        ):
+            await adapter_call(adapter, "gitlab_create_merge_request", {
+                **mr_args(source_branch="feature/meta"),
+                "reviewer_ids": [2],
+            })
+        self.assertEqual(caught.exception.code, "outcome_conflict")
+
 
 class RemediationInputTests(unittest.TestCase):
     def test_normal_model_tools_reject_a_finding_key_or_commit_override(self):
@@ -446,7 +561,7 @@ class RemediationAdmissionContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(destination, destination_identity("https://other.example.test", packet))
 
     def test_host_only_operation_is_not_a_model_tool_path(self):
-        from taskonaut.remediation_admission import requires_host_only
+        from taskonaut.integrations.remediation_admission import requires_host_only
 
         self.assertTrue(requires_host_only("gitlab_remediation_admit"))
         self.assertFalse(requires_host_only("gitlab_create_commit"))

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { layoutGraphTopology, planGraphTopology, captionTouchTarget, type TopologyLayout, type TopologyPlan } from "./agent-graph-topology-layout.ts"
+import { layoutGraphTopology, planGraphTopology, captionTouchTarget, overviewFitScale, type TopologyLayout, type TopologyPlan } from "./agent-graph-topology-layout.ts"
 
 const node = (id: string) => ({ id })
 const block = (id: string, label: string) => ({ id, label })
@@ -491,4 +491,18 @@ test("editor-sized cards keep every caption clear at narrow and wide widths", ()
       assertCaptionsClear(plan, available, touch)
     }
   }
+})
+
+test("overview fits both axes even for long runs and tolerates unknown sizes", () => {
+  // The graph already fits: it stays at 1:1 instead of growing.
+  assert.equal(overviewFitScale(400, 300, 800, 600), 1)
+  // Exact fit at half scale on both axes.
+  assert.equal(overviewFitScale(800, 600, 400, 300), 0.5)
+  // The tighter axis dominates.
+  assert.equal(overviewFitScale(1000, 500, 500, 500), 0.5)
+  assert.equal(overviewFitScale(4000, 3000, 400, 300), 0.1)
+  assert.equal(overviewFitScale(900, 8400, 900, 420), 0.05)
+  // Unknown sizes (before measurement) stay neutral.
+  assert.equal(overviewFitScale(0, 300, 400, 300), 1)
+  assert.equal(overviewFitScale(800, 600, 0, 300), 1)
 })

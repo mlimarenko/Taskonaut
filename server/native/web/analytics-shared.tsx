@@ -2,11 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from "react"
 import parse, { Element } from "html-react-parser"
 import { CalendarDays, Check, ChevronDown } from "lucide-react"
 import { Button, Input, Popover, PopoverContent, PopoverTrigger, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow } from "@/components/ui"
-import { analyticsChart, analyticsLegend, analyticsMetrics } from "./analytics-render.js"
+import { analyticsChart, analyticsLegend } from "./analytics-render.js"
 import type { ChartOptions, ChartRow, ChartSeries } from "./analytics-render.js"
 import { analyticsPresets, customAnalyticsRange, presetAnalyticsRange, rangeDates, rangeLabel } from "./analytics-dates"
 import type { AnalyticsRange } from "./analytics-dates"
-import { dollars, finiteValue, spendCount } from "./analytics-format"
+import { finiteValue, spendCount } from "./analytics-format"
+import { UsdAmount } from "./usd-amount"
 import { availableOffset, pageBounds } from "./analytics-paging"
 import { PageControls } from "./page-controls"
 import { localizedError, t, useI18n } from "./i18n"
@@ -52,9 +53,8 @@ export function AnalyticsDatePicker({ value, onChange, disabled = false }: {
   </Popover>
 }
 
-export function AnalyticsMetrics({ items }: { items: [string, string, string?][] }) {
-  // The existing helper escapes every label, value, and note.
-  return <>{parse(analyticsMetrics(items))}</>
+export function AnalyticsMetrics({ items }: { items: [string, React.ReactNode, string?][] }) {
+  return <div className="analytics-metrics">{items.map(([label, value, note]) => <div key={label}><span>{label}</span><strong>{value}</strong>{note && <small>{note}</small>}</div>)}</div>
 }
 
 export function ReportPager({ label, offset, limit, total, shown, onOffset, loading }: {
@@ -147,13 +147,13 @@ export function AnalyticsChart({ rows, series, title, money = false, area = fals
   const { t, locale } = useI18n()
   const markup = useMemo(() => renderAnalyticsChart(rows, series, { title, money, area, cumulative, line }), [rows, series, title, money, area, cumulative, line, locale])
   const cells = [...series, ...(line ? [line] : [])]
-  const format = money ? dollars : spendCount
+  const format = (value: unknown) => money ? <UsdAmount value={value} /> : spendCount(value)
   return <div className="native-analytics-chart">
     {markup}
     {money && cumulative && <p className="analytics-footnote">{t("billing.cumulativeHelp")}</p>}
     <details className="analytics-breakdown"><summary>{t("billing.viewDailyValues")}</summary><TableRegion className="analytics-table-frame" aria-label={t("billing.dailyValuesFor", { title })}><Table>
       <TableHeader><TableRow><TableHead scope="col">{t("billing.dateUtc")}</TableHead>{cells.map(item => <TableHead scope="col" key={item.key}>{item.label}</TableHead>)}{cumulativeKey && <TableHead scope="col">{t("billing.cumulativeCost")}</TableHead>}</TableRow></TableHeader>
-      <TableBody>{rows.map((row, index) => <TableRow key={`${row.date}:${index}`}><TableCell>{row.date}</TableCell>{cells.map(item => <TableCell key={item.key}>{format(row[item.key])}</TableCell>)}{cumulativeKey && <TableCell>{dollars(row[cumulativeKey])}</TableCell>}</TableRow>)}</TableBody>
+      <TableBody>{rows.map((row, index) => <TableRow key={`${row.date}:${index}`}><TableCell>{row.date}</TableCell>{cells.map(item => <TableCell key={item.key}>{format(row[item.key])}</TableCell>)}{cumulativeKey && <TableCell><UsdAmount value={row[cumulativeKey]} /></TableCell>}</TableRow>)}</TableBody>
     </Table></TableRegion></details>
   </div>
 }

@@ -31,10 +31,11 @@ test("a monogram keeps whole graphemes and a stable fallback", () => {
   assert.equal(boundedMonogram("a"), "a")
 })
 
-test("a preview accepts 7 presets, legacy plum, custom #rrggbb hex and safe image data URLs", () => {
+test("a preview accepts 7 presets, custom #rrggbb hex and safe image data URLs", () => {
   assert.deepEqual(sanitizeBrandPreview({ name: "  Acme  ", monogram: "ac", accent: "teal" }),
     { name: "Acme", monogram: "ac", accent: "teal" })
   assert.equal(sanitizeBrandPreview({ name: "Acme", monogram: "a", accent: "violet" })?.accent, "violet")
+  assert.equal(sanitizeBrandPreview({ name: "Acme", monogram: "a", accent: "plum" })?.accent, "#794079")
   assert.equal(sanitizeBrandPreview({ name: "Acme", monogram: "a", accent: "#894EEF" })?.accent, "#894eef")
   assert.equal(sanitizeBrandPreview({ name: "Acme", monogram: "a", accent: "green" })?.accent, "blue")
   assert.equal(sanitizeBrandPreview({ name: "a".repeat(80), monogram: "a" })?.name.length, 48)
@@ -74,7 +75,7 @@ test("derived light and dark palettes meet WCAG AA 4.5:1 contrast for all 7 pres
 })
 
 test("an incomplete installation identity still starts from a valid preview", () => {
-  assert.deepEqual(brandPreviewFromIdentity("", "plum"), { name: "Taskonaut", monogram: "T", accent: "plum" })
+  assert.deepEqual(brandPreviewFromIdentity("", "plum"), { name: "Taskonaut", monogram: "T", accent: "#794079" })
   assert.deepEqual(brandPreviewFromIdentity("Acme", "#894EEF"), { name: "Acme", monogram: "A", accent: "#894eef" })
   assert.deepEqual(brandPreviewFromIdentity("Acme", "nonsense"), { name: "Acme", monogram: "A", accent: "blue" })
 })

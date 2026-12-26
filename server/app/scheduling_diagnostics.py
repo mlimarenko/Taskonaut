@@ -1,6 +1,6 @@
 """Body-free startup and stall timings. No SQL, prompts, tokens or locals."""
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import logging
 from pathlib import Path
 import threading
@@ -24,12 +24,12 @@ def elapsed_ms(started):
 
 def age_ms(stamp):
     try:
-        return round(max(0, (datetime.now(timezone.utc) - datetime.fromisoformat(stamp)).total_seconds()) * 1000, 2)
+        return round(max(0, (datetime.now(UTC) - datetime.fromisoformat(stamp)).total_seconds()) * 1000, 2)
     except (ValueError, TypeError):
         return None
 
 
-def slow_database(started, *, backend):
+def slow_database(started, *, backend, checkout_ms=None):
     global _database_warning_at
     duration = elapsed_ms(started)
     if duration < 100:
@@ -48,8 +48,12 @@ def slow_database(started, *, backend):
         on_event_loop = False
     stack = [{'file': Path(frame.filename).name, 'function': frame.name, 'line': frame.lineno}
              for frame in traceback.extract_stack(limit=8)[:-1]]
-    log_event('db.slow_query', 'slow database query', level='warn', backend=backend,
-              duration_ms=duration, on_event_loop=on_event_loop, stack=stack)
+    fields = {'backend': backend, 'duration_ms': duration, 'on_event_loop': on_event_loop, 'stack': stack}
+    if backend == 'postgresql':
+        # If context entry failed, the whole scope was spent acquiring the connection.
+        fields['checkout_ms'] = duration if checkout_ms is None else checkout_ms
+        fields['checkout_ok'] = checkout_ms is not None
+    log_event('db.slow_query', 'slow database query', level='warn', **fields)
 
 
 async def watch_event_loop(*, interval=1.0, threshold=0.5):

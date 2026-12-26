@@ -19,17 +19,21 @@ import { clearHomeDraft, emptyHomeDraft, homeSessionStorage, readHomeDraft, writ
 import { readChatVisibility, rememberChatVisibility } from "./chat-visibility-preference"
 import { LaunchBlockerNotice, ProcessLaunchControl, useLaunchBlocker, useLaunchParameters, type LaunchFocusTarget } from "./process-launch"
 import { useTaskConnections } from "./task-connections"
-import { homeSubmission, isLaunchBlockerError, launchBlockerError, processStarters } from "./process-launch-state"
+import { applyStarter, homeSubmission, isLaunchBlockerError, launchBlockerError, processStarters, type ProcessStarter } from "./process-launch-state"
+import { QuickActions } from "./quick-actions"
 import { acceptUnconfirmedFirstGoal, acknowledgeGoalRead, submitConversationMessage, useConversationDraft } from "./conversation-draft"
 import { beginHomeSubmission, homeSubmissionKey, readHomeSubmission, setHomeAccepted, setHomeSession, takeHomeAccepted, useHomeSubmission } from "./home-submission"
 import { authoritativeFirstGoalOutcome, isDefinitiveSubmissionFailure } from "./first-goal-submission"
 import { useI18n, InterfaceError, localizedError } from "./i18n"
 
-export function Home({ userId, authScope, admin = false, initiallyPrivate = false, individual = true, connectionVersion = "", preferences, workspaceError, attachments: pictures, onRegisterAttachmentError, onRetryWorkspace, onCreated, onStarted }: {
+const NO_QUICK_ACTIONS: ProcessStarter[] = []
+
+export function Home({ userId, authScope, admin = false, initiallyPrivate = false, individual = true, connectionVersion = "", preferences, workspaceError, attachments: pictures, onRegisterAttachmentError, onRetryWorkspace, onCreated, onStarted, onSaveQuickActions }: {
   userId: string; authScope: string; admin?: boolean; initiallyPrivate?: boolean; individual?: boolean; connectionVersion?: string; preferences?: GeneralPreferences
   workspaceError?: unknown; attachments: ReturnType<typeof useAttachments>; onRegisterAttachmentError: (handler: ((reason: unknown) => void) | null) => void
   onRetryWorkspace: () => void
   onCreated: () => Promise<void>; onStarted: (conversation: NewConversation) => void
+  onSaveQuickActions: (templates: ProcessStarter[]) => Promise<ProcessStarter[]>
 }) {
   const { t } = useI18n()
   const homeKey = homeSubmissionKey(userId)
@@ -317,14 +321,13 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
            </>}
         />
       </form>
-      {starters.length > 0 && !draft.trim() && !goalMode && <div className="home-starters" role="group" aria-label={t('chat.startPrompt')}>
-        {starters.map((starter, index) => <Button key={`${index}:${starter.label}`} type="button" variant="ghost" disabled={busy || unavailable}
-          onClick={() => {
-            if (draft.trim()) return
-            setDraft(starter.prompt)
-            setComposerFocus(value => value + 1)
-          }}><span>{starter.label}</span></Button>)}
-      </div>}
+      <QuickActions key={userId} starters={starters} templates={preferences?.quick_action_templates ?? NO_QUICK_ACTIONS}
+        saveTemplates={onSaveQuickActions} disabled={busy || unavailable || Boolean(unconfirmedGoal)}
+        onReturnToEditor={() => setComposerFocus(value => value + 1)}
+        onApply={prompt => {
+          setDraft(current => applyStarter(current, prompt))
+          setComposerFocus(value => value + 1)
+        }} />
     </div>
   </section>
 }

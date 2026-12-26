@@ -1,7 +1,5 @@
 """Translate a staged workspace tree into the existing checked publication path."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import tempfile
